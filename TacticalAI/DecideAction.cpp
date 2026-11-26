@@ -3725,7 +3725,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 		INT8 disturbanceLevel = -1;
 		sClosestDisturbance = ClosestReachableDisturbance(pSoldier, &fClimb, &disturbanceLevel);
 		if (!fClimb)
-			SetAITraceRouteThreat(pSoldier, sClosestDisturbance, disturbanceLevel);
+			SetAIRouteThreat(pSoldier, sClosestDisturbance, disturbanceLevel);
 
 		DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: check to continue flanking");
 		// continue flanking
@@ -3737,7 +3737,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 			// Taro: infantry's stored flank grid has no level; record the ground-level assumption.
 			if (pSoldier->numFlanks > 0 && !TileIsOutOfBounds(sFlankGridNo))
 			{
-				SetAITraceRouteThreat(pSoldier, sFlankGridNo, 0);
+				SetAIRouteThreat(pSoldier, sFlankGridNo, 0);
 				TraceAIDecision(pSoldier, "ROUTE_THREAT", "source=last_flank grid=%d levelAssumed=0", sFlankGridNo);
 			}
 		}
@@ -6323,7 +6323,7 @@ INT16 ubMinAPCost;
 		if (flankAction != AI_ACTION_NONE)
 		{
 			// Taro: the remembered flank goal is a grid only; assume ground for this probe.
-			SetAITraceRouteThreat(pSoldier, pSoldier->lastFlankSpot, 0);
+			SetAIRouteThreat(pSoldier, pSoldier->lastFlankSpot, 0);
 			TraceAIDecision(pSoldier, "ROUTE_THREAT", "source=last_flank grid=%d levelAssumed=0",
 				static_cast<int>(pSoldier->lastFlankSpot));
 			TraceAIDecision(pSoldier, "BLACK_FLANK", "action=%d goal=%d endpoint=%d",

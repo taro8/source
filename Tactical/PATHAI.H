@@ -37,6 +37,8 @@ public:
 	//int			f;//F is also calculated on the fly
 	//int			APCost;//the APs spent to get here // Isn't this the same as "cost"?
 	int			extraGCoverCost;//an extra cost that makes stopping in midpath at a node with little cover worse
+	// Taro: accumulate route exposure separately from the movement/AP cost.
+	int			routeExposureCost = 0;
 	INT32		parent;
 	eAStar		status;
 	//int			prevCost;

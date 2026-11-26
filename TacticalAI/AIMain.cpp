@@ -228,6 +228,7 @@ namespace
         INT8 level = -1;
     };
     RouteTraceThreat routeTraceThreats[TOTAL_SOLDIERS];
+    thread_local const SOLDIERTYPE* exposurePathSoldier = nullptr;
 
     int ReadAITraceSoldier()
     {
@@ -381,7 +382,7 @@ namespace
             firstVisible, visibleSteps, static_cast<int>(visible));
         if (alternative == NOWHERE)
         {
-            TraceAIDecision(soldier, "ROUTE_COMPARE", "recommend=stock rule=no_unexposed_prefix");
+            TraceAIDecision(soldier, "ROUTE_COMPARE", "status=no_unexposed_prefix");
             return;
         }
 
@@ -389,8 +390,9 @@ namespace
             "option=early_stop tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=-1 exposedSteps=0 endpointVisible=0",
             alternative, alternativeSteps, alternativeAP, startingAP - alternativeAP,
             startDistance - PythSpacesAway(alternative, threat.grid));
-        TraceAIDecision(soldier, "ROUTE_COMPARE", "recommend=%s rule=%s",
-            visible ? "early_stop" : "stock", visible ? "avoid_exposed_endpoint" : "stock_endpoint_out_of_sight");
+        // Taro: an unseen waypoint can still be exposed ground, so visibility alone cannot recommend a stop.
+        TraceAIDecision(soldier, "ROUTE_COMPARE", "status=visibility_only stockEndpointVisible=%d waypointCover=unmeasured",
+            static_cast<int>(visible));
     }
 
     void TraceAIAction(const char* event, const SOLDIERTYPE* soldier)
@@ -412,11 +414,44 @@ namespace
     }
 }
 
-// Taro: retain the believed contact for this traced decision only.
-void SetAITraceRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level)
+// Taro: scope route exposure to the current soldier's turn-based movement.
+void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level)
 {
-    if (AITraceDecisionId(soldier->ubID.i))
+    if (soldier->ubID.i < TOTAL_SOLDIERS)
         routeTraceThreats[soldier->ubID.i] = {grid, level};
+}
+
+ScopedAIPathExposure::ScopedAIPathExposure(const SOLDIERTYPE* soldier, INT8 action, INT32 planningGoal)
+    : previous(exposurePathSoldier)
+{
+    exposurePathSoldier = nullptr;
+    if (gfTurnBasedAI && soldier->bTeam == ENEMY_TEAM && IS_MERC_BODY_TYPE(soldier) &&
+        soldier->ubID.i < TOTAL_SOLDIERS &&
+        (action == AI_ACTION_SEEK_OPPONENT || action == AI_ACTION_FLANK_LEFT || action == AI_ACTION_FLANK_RIGHT))
+        exposurePathSoldier = soldier;
+}
+
+ScopedAIPathExposure::~ScopedAIPathExposure()
+{
+    exposurePathSoldier = previous;
+}
+
+bool AIPathTileVisible(const SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT16 movementMode)
+{
+    if (soldier != exposurePathSoldier)
+        return false;
+
+    const RouteTraceThreat& threat = routeTraceThreats[soldier->ubID.i];
+    if (TileIsOutOfBounds(threat.grid) || threat.level < 0 || threat.level > 1)
+        return false;
+
+    const int range = MaxNormalDistanceVisible();
+    const auto height = gAnimControl[movementMode].ubHeight;
+    const FLOAT targetHeight = height == ANIM_PRONE ? PRONE_LOS_POS :
+        (height == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+    return (grid == threat.grid && level == threat.level) ||
+        (range > 0 && LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, level,
+            TRUE, range, STANDING_LOS_POS, targetHeight) != 0);
 }
 
 void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* format, ...)
@@ -451,6 +486,10 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
 
 void TraceAILoadedSave(int slot)
 {
+    // Taro: remembered route goals belong to the current loaded battle.
+    for (auto& threat : routeTraceThreats)
+        threat = {};
+
     if (AITraceSoldier() == -1)
         return;
 
@@ -1910,11 +1949,12 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 		pSoldier->pathing.bPathStored = FALSE;
 
         const unsigned traceSoldierId = pSoldier->ubID.i;
-        if (traceSoldierId < TOTAL_SOLDIERS &&
-            (AITraceSoldier() == TraceAllSoldiers || AITraceSoldier() == static_cast<int>(traceSoldierId)))
+        if (traceSoldierId < TOTAL_SOLDIERS)
         {
-            traceDecisionBySoldier[traceSoldierId] = ++traceDecisionSequence;
+            // Taro: re-evaluate the threat on each fresh action decision.
             routeTraceThreats[traceSoldierId] = {};
+            if (AITraceSoldier() == TraceAllSoldiers || AITraceSoldier() == static_cast<int>(traceSoldierId))
+                traceDecisionBySoldier[traceSoldierId] = ++traceDecisionSequence;
         }
 
 		// decide on the next action
@@ -2464,7 +2504,11 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
             // Taro: NewDest can spend AP starting movement, so capture the pre-move budget.
             const int routeStartingAP = pSoldier->bActionPoints;
             const UINT16 routeStartingAnimation = pSoldier->usAnimState;
-            NewDest(pSoldier,pSoldier->aiData.usActionData);    // set new->pathing.sDestination to actionData
+            {
+                // Taro: use the same visibility penalty if execution needs to plot the route again.
+                const ScopedAIPathExposure exposure(pSoldier, pSoldier->aiData.bAction);
+                NewDest(pSoldier,pSoldier->aiData.usActionData);    // set new->pathing.sDestination to actionData
+            }
 
             // make sure it worked (check that pSoldier->pathing.sDestination == pSoldier->aiData.usActionData)
             if (pSoldier->pathing.sFinalDestination != pSoldier->aiData.usActionData)

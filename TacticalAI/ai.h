@@ -197,8 +197,20 @@ void EndAIDeadlock(void);
 void EndAIGuysTurn( SOLDIERTYPE *pSoldier );
 void TraceAILoadedSave(int slot);
 void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* format, ...);
-// Taro: supply the believed disturbance to the read-only route trace.
-void SetAITraceRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level);
+// Taro: use the soldier's believed disturbance when ranking seek and flank paths.
+void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level);
+class ScopedAIPathExposure
+{
+public:
+    ScopedAIPathExposure(const SOLDIERTYPE* soldier, INT8 action, INT32 planningGoal = -1);
+    ~ScopedAIPathExposure();
+    ScopedAIPathExposure(const ScopedAIPathExposure&) = delete;
+    ScopedAIPathExposure& operator=(const ScopedAIPathExposure&) = delete;
+
+private:
+    const SOLDIERTYPE* previous;
+};
+bool AIPathTileVisible(const SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT16 movementMode);
 void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     INT32 targetGrid, INT8 targetLevel, INT8 previous);
 

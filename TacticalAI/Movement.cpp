@@ -431,6 +431,8 @@ INT8 RandomPointPatrolAI(SOLDIERTYPE *pSoldier)
 
 INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, INT16 bReserveAPs, INT8 bAction, INT8 fFlags )
 {
+	// Taro: let the route search prefer tiles out of the believed threat's sight.
+	const ScopedAIPathExposure exposure(pSoldier, bAction, sDesGrid);
 #ifdef DEBUGDECISIONS
  STR16 tempstr;
 #endif

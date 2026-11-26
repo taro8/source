@@ -912,6 +912,7 @@ INT16 AStarPathfinder::AStar()
 	SetAStarParent(StartNode, -1);
 	SetNumSteps(StartNode, 0);
 	SetAStarG( StartNode, CalcStartingAP());
+	AStarData[StartNode].routeExposureCost = 0;
 
 	for (;;) 
 	{
@@ -1138,9 +1139,12 @@ void AStarPathfinder::ExecuteAStarLogic()
 		}
 
 		INT16 AStarG = baseGCost + movementG;
+		// Taro: one flat-tile cost per visible step, independent of the AP budget.
+		const int routeExposureCost = AStarData[ParentNode].routeExposureCost +
+			(!fCopyReachable && AIPathTileVisible(pSoldier, CurrentNode, onRooftop, movementMode) ? TRAVELCOST_FLAT : 0);
 		//if the node is more costly in this path than in another open path, continue
 		if (GetAStarStatus(CurrentNode) == AStar_Open
-			&& AStarG >= GetAStarG(CurrentNode))
+			&& AStarG + routeExposureCost >= GetAStarG(CurrentNode) + AStarData[CurrentNode].routeExposureCost)
 		{
 			continue;
 		}
@@ -1178,7 +1182,7 @@ void AStarPathfinder::ExecuteAStarLogic()
 		}
 #endif
 		int AStarH = CalcH();
-		int AStarF = (AStarG + extraGCoverCost) + AStarH;
+		int AStarF = (AStarG + routeExposureCost + extraGCoverCost) + AStarH;
 
 #if defined( PATHAI_VISIBLE_DEBUG )
 		if (gfDisplayCoverValues && gfDrawPathPoints) 
@@ -1214,6 +1218,7 @@ void AStarPathfinder::ExecuteAStarLogic()
 		SetAStarStatus(CurrentNode, AStar_Open);
 		//SetAStarF(CurrentNode, AStarF);
 		SetAStarG(CurrentNode, AStarG);
+		AStarData[CurrentNode].routeExposureCost = routeExposureCost;
 		//SetActionPoints(CurrentNode, APCost);
 		SetAStarParent(CurrentNode, ParentNode);
 		SetLoopState(CurrentNode, bLoopState);
@@ -3546,6 +3551,10 @@ if(!GridNoOnVisibleWorldTile(iDestination))
 					}
 				}
 			}
+
+			// Taro: prefer less visible routes without increasing the AP charged for movement.
+			if (bCopy == COPYROUTE && AIPathTileVisible(s, newLoc, bLevel, usMovementMode))
+				nextCost += TRAVELCOST_FLAT;
 
 			newTotCost = curCost + nextCost;
 
