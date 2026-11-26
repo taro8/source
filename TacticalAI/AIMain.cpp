@@ -218,6 +218,7 @@ UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 #include <functional>
 #include <utility>
 #include <tuple>
+#include <string>
 #include <unordered_map>
 #include <vector>
 #include "worlddef.h"
@@ -316,8 +317,8 @@ namespace
         bool concealed = false;
     };
 
-    SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 goal, const RouteTraceThreat& threat,
-        int availableAP, UINT16 startingAnimation)
+    SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, const RouteTraceThreat& threat,
+        int availableAP, UINT16 startingAnimation, bool preferProgress)
     {
 
         struct Node
@@ -331,7 +332,6 @@ namespace
             bool closed = false;
         };
 
-        const INT32 start = soldier->sGridNo;
         if (TileIsOutOfBounds(start) || TileIsOutOfBounds(goal) || availableAP <= 0)
             return {};
 
@@ -367,7 +367,7 @@ namespace
         pending.emplace(0, start);
         SafeLeg best;
         INT32 bestGrid = NOWHERE;
-        std::tuple<bool, int, int, int, int> bestRank;
+        std::tuple<int, int, int, int, int> bestRank;
 
         while (!pending.empty())
         {
@@ -393,7 +393,9 @@ namespace
 
                     const bool concealed = !visibleFromThreat(grid, stances[stanceIndex]);
                     // Taro: among equally exposed stops, make progress before saving spare AP.
-                    const auto rank = std::make_tuple(!concealed, current.longest, current.exposed, distance, totalAP);
+                    const auto rank = preferProgress
+                        ? std::make_tuple(distance, totalAP, static_cast<int>(!concealed), current.longest, current.exposed)
+                        : std::make_tuple(static_cast<int>(!concealed), current.longest, current.exposed, distance, totalAP);
                     if (bestGrid != NOWHERE && bestRank <= rank)
                         continue;
 
@@ -430,7 +432,7 @@ namespace
 
                 const bool visible = visibleFromThreat(next, movementStance);
                 const int streak = visible ? current.streak + 1 : 0;
-                const int score = current.score + stepAP + streak;
+                const int score = current.score + stepAP + (preferProgress ? 0 : streak);
                 if (score >= candidate.score)
                     continue;
 
@@ -445,6 +447,80 @@ namespace
         return best;
     }
 
+    // Taro: chain affordable legs to the same goal without changing the live soldier.
+    struct SafeRoute
+    {
+        std::vector<SafeLeg> legs;
+        const char* status = "leg_limit";
+    };
+
+    SafeRoute CalculateSafeGroundRoute(SOLDIERTYPE* soldier, INT32 start, INT32 goal,
+        const RouteTraceThreat& threat, int firstTurnAP, int futureTurnAP, UINT16 startingAnimation,
+        bool preferProgress)
+    {
+        constexpr unsigned maxLegs = 20;
+        SafeRoute route;
+        for (unsigned index = 0; index < maxLegs && start != goal; ++index)
+        {
+            const int availableAP = index == 0 ? firstTurnAP : futureTurnAP;
+            SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, threat, availableAP,
+                startingAnimation, preferProgress);
+            if (leg.tiles.empty())
+            {
+                route.status = "no_progress";
+                return route;
+            }
+
+            start = leg.tiles.front();
+            startingAnimation = leg.endStance == ANIM_PRONE ? PRONE :
+                (leg.endStance == ANIM_CROUCH ? CROUCHING : STANDING);
+            route.legs.push_back(std::move(leg));
+        }
+        if (start == goal)
+            route.status = "reached_goal";
+        return route;
+    }
+
+    void TraceSafeGroundRoute(SOLDIERTYPE* soldier, const SafeRoute& route, const char* preference,
+        INT32 goal, int firstTurnAP, int futureTurnAP)
+    {
+        int totalAP = 0;
+        int exposedSteps = 0;
+        int exposedStops = 0;
+        int longestExposure = 0;
+        INT32 stop = soldier->sGridNo;
+        unsigned number = 0;
+
+        for (const SafeLeg& leg : route.legs)
+        {
+            const int budget = number == 0 ? firstTurnAP : futureTurnAP;
+            ++number;
+            const int legAP = leg.movementAP + leg.stanceAP;
+            totalAP += legAP;
+            exposedSteps += leg.exposedSteps;
+            exposedStops += static_cast<int>(!leg.concealed);
+            longestExposure = max(longestExposure, leg.longestExposure);
+            stop = leg.tiles.front();
+
+            std::string tiles;
+            for (auto tile = leg.tiles.rbegin(); tile != leg.tiles.rend(); ++tile)
+            {
+                if (!tiles.empty())
+                    tiles += ',';
+                tiles += std::to_string(*tile);
+            }
+            TraceAIDecision(soldier, "SAFE_ROUTE_LEG",
+                "preference=%s leg=%u from=%d stop=%d budget=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d tiles=%s",
+                preference, number, leg.tiles.back(), stop, budget, leg.movementAP, leg.endStance,
+                leg.stanceAP, budget - legAP, static_cast<int>(leg.concealed),
+                leg.exposedSteps, leg.longestExposure, tiles.c_str());
+        }
+
+        TraceAIDecision(soldier, "SAFE_ROUTE",
+            "preference=%s status=%s goal=%d stop=%d legs=%u totalAP=%d exposedSteps=%d exposedStops=%d longestExposure=%d projectileCover=unmeasured",
+            preference, route.status, goal, stop, number, totalAP, exposedSteps, exposedStops, longestExposure);
+    }
+
     void TraceSafeGroundLeg(SOLDIERTYPE* soldier, const RouteTraceThreat& threat,
         int availableAP, UINT16 startingAnimation)
     {
@@ -452,14 +528,24 @@ namespace
             soldier->pathing.bLevel != 0)
             return;
 
+        const INT32 start = soldier->sGridNo;
         const INT32 goal = soldier->pathing.sFinalDestination;
-        const SafeLeg leg = FindSafeGroundLeg(soldier, goal, threat, availableAP, startingAnimation);
-        if (leg.tiles.empty())
+        // Taro: estimate future turns from the soldier's current full-turn AP budget.
+        const int futureAP = soldier->bInitialActionPoints > 0 ? soldier->bInitialActionPoints : availableAP;
+        const SafeRoute concealed = CalculateSafeGroundRoute(soldier, start, goal, threat,
+            availableAP, futureAP, startingAnimation, false);
+        const SafeRoute progress = CalculateSafeGroundRoute(soldier, start, goal, threat,
+            availableAP, futureAP, startingAnimation, true);
+        TraceSafeGroundRoute(soldier, concealed, "concealment", goal, availableAP, futureAP);
+        TraceSafeGroundRoute(soldier, progress, "progress", goal, availableAP, futureAP);
+
+        if (concealed.legs.empty())
         {
             TraceAIDecision(soldier, "SAFE_LEG", "status=no_feasible_ground_stop goal=%d", goal);
             return;
         }
 
+        const SafeLeg& leg = concealed.legs.front();
         TraceAIDecision(soldier, "SAFE_LEG",
             "goal=%d stop=%d goalProgress=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d projectileCover=unmeasured",
             goal, leg.tiles.front(), PythSpacesAway(leg.tiles.back(), goal) - PythSpacesAway(leg.tiles.front(), goal),
