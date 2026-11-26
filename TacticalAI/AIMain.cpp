@@ -214,6 +214,12 @@ UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <queue>
+#include <functional>
+#include <utility>
+#include <unordered_map>
+#include <vector>
+#include "worlddef.h"
 
 namespace
 {
@@ -296,6 +302,173 @@ namespace
         return soldierId < TOTAL_SOLDIERS ? traceDecisionBySoldier[soldierId] : 0;
     }
 
+    // Taro: use available AP to bound the search for a less exposed first leg.
+    // The search reads engine edges and AP costs without plotting into the live path buffer.
+    struct SafeLeg
+    {
+        std::vector<INT32> tiles;
+        int movementAP = 0;
+        int stanceAP = 0;
+        int endStance = ANIM_STAND;
+        int exposedSteps = 0;
+        int longestExposure = 0;
+        bool concealed = false;
+    };
+
+    SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 goal, const RouteTraceThreat& threat,
+        int availableAP, UINT16 startingAnimation)
+    {
+
+        struct Node
+        {
+            int score = (std::numeric_limits<int>::max)();
+            INT32 parent = NOWHERE;
+            int ap = 0;
+            int exposed = 0;
+            int streak = 0;
+            int longest = 0;
+            bool closed = false;
+        };
+
+        const INT32 start = soldier->sGridNo;
+        if (TileIsOutOfBounds(start) || TileIsOutOfBounds(goal) || availableAP <= 0)
+            return {};
+
+
+        const UINT16 mode = soldier->usUIMovementMode;
+        const auto movementStance = gAnimControl[mode].ubHeight;
+        const int range = MaxNormalDistanceVisible();
+        const auto visibleFromThreat = [&](INT32 grid, int stance)
+        {
+            const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
+                (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+            return (grid == threat.grid && threat.level == 0) ||
+                (range > 0 && LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, 0,
+                    TRUE, range, STANDING_LOS_POS, height) != 0);
+        };
+
+
+        const int crouchAP = GetAPsCrouch(soldier, TRUE);
+        const int proneAP = GetAPsProne(soldier, TRUE);
+        const int stanceAP[] = {
+            0,
+            movementStance == ANIM_STAND ? crouchAP : 0,
+            (movementStance == ANIM_STAND ? crouchAP : 0) +
+                (movementStance == ANIM_PRONE ? 0 : proneAP)
+        };
+        const int stances[] = {movementStance, ANIM_CROUCH, ANIM_PRONE};
+        const int initialDistance = PythSpacesAway(start, goal);
+
+        std::unordered_map<INT32, Node> nodes;
+        using QueueEntry = std::pair<int, INT32>;
+        std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> pending;
+        nodes[start].score = 0;
+        pending.emplace(0, start);
+        SafeLeg best;
+        INT32 bestGrid = NOWHERE;
+        int bestRank = (std::numeric_limits<int>::max)();
+
+        while (!pending.empty())
+        {
+            const QueueEntry entry = pending.top();
+            pending.pop();
+            const INT32 grid = entry.second;
+            Node& current = nodes.at(grid);
+            if (current.closed || entry.first != current.score)
+                continue;
+
+            current.closed = true;
+            const int distance = PythSpacesAway(grid, goal);
+            if (grid != start && distance < initialDistance)
+            {
+                for (int stanceIndex = 0; stanceIndex < 3; ++stanceIndex)
+                {
+                    if ((stanceIndex == 1 && movementStance != ANIM_STAND) ||
+                        (stanceIndex == 2 && movementStance == ANIM_PRONE))
+                        continue;
+                    const int totalAP = current.ap + stanceAP[stanceIndex];
+                    if (totalAP > availableAP)
+                        continue;
+
+                    const bool concealed = !visibleFromThreat(grid, stances[stanceIndex]);
+                    const int rank = current.score + stanceAP[stanceIndex] + 4 * distance;
+                    if (bestGrid != NOWHERE && (best.concealed > concealed ||
+                        (best.concealed == concealed && bestRank <= rank)))
+                        continue;
+
+                    bestGrid = grid;
+                    bestRank = rank;
+                    best.movementAP = current.ap;
+                    best.stanceAP = stanceAP[stanceIndex];
+                    best.endStance = stances[stanceIndex];
+                    best.exposedSteps = current.exposed;
+                    best.longestExposure = current.longest;
+                    best.concealed = concealed;
+                }
+            }
+
+            for (UINT8 direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
+            {
+                const INT32 next = NewGridNo(grid, DirectionInc(direction));
+                if (next == grid || TileIsOutOfBounds(next))
+                    continue;
+                const auto edge = gubWorldMovementCosts[next][direction][0];
+                if (edge < TRAVELCOST_DIRTROAD || edge > TRAVELCOST_DEBRIS ||
+                    !NewOKDestination(soldier, next, FALSE, 0))
+                    continue;
+
+                const int stepAP = ActionPointCost(soldier, next, direction, mode,
+                    grid == start ? startingAnimation : mode);
+                if (stepAP <= 0 || current.ap + stepAP > availableAP)
+                    continue;
+
+                // Taro: insert only tiles reachable within this turn's movement AP.
+                Node& candidate = nodes[next];
+                if (candidate.closed)
+                    continue;
+
+                const bool visible = visibleFromThreat(next, movementStance);
+                const int streak = visible ? current.streak + 1 : 0;
+                const int score = current.score + stepAP + streak;
+                if (score >= candidate.score)
+                    continue;
+
+                candidate = {score, grid, current.ap + stepAP, current.exposed + static_cast<int>(visible),
+                    streak, max(current.longest, streak), false};
+                pending.emplace(score, next);
+            }
+        }
+
+        for (INT32 grid = bestGrid; grid != NOWHERE; grid = nodes.at(grid).parent)
+            best.tiles.push_back(grid);
+        return best;
+    }
+
+    void TraceSafeGroundLeg(SOLDIERTYPE* soldier, const RouteTraceThreat& threat,
+        int availableAP, UINT16 startingAnimation)
+    {
+        if (!gfTurnBasedAI || soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
+            soldier->pathing.bLevel != 0)
+            return;
+
+        const INT32 goal = soldier->pathing.sFinalDestination;
+        const SafeLeg leg = FindSafeGroundLeg(soldier, goal, threat, availableAP, startingAnimation);
+        if (leg.tiles.empty())
+        {
+            TraceAIDecision(soldier, "SAFE_LEG", "status=no_feasible_ground_stop goal=%d", goal);
+            return;
+        }
+
+        TraceAIDecision(soldier, "SAFE_LEG",
+            "goal=%d stop=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d projectileCover=unmeasured",
+            goal, leg.tiles.front(), leg.movementAP, leg.endStance, leg.stanceAP,
+            availableAP - leg.movementAP - leg.stanceAP, static_cast<int>(leg.concealed),
+            leg.exposedSteps, leg.longestExposure);
+        int step = 0;
+        for (auto tile = leg.tiles.rbegin(); tile != leg.tiles.rend(); ++tile)
+            TraceAIDecision(soldier, "SAFE_LEG_TILE", "step=%d tile=%d", step++, *tile);
+    }
+
     // Taro: read the movement path already prepared by NewDest without replanning.
     void TraceAIRouteVisibility(SOLDIERTYPE* soldier, int startingAP, UINT16 startingAnimation)
     {
@@ -313,6 +486,8 @@ namespace
             TraceAIDecision(soldier, "ROUTE_VIS", "status=no_disturbance action=%d", action);
             return;
         }
+
+        TraceSafeGroundLeg(soldier, threat, startingAP, startingAnimation);
 
         const int sightRange = MaxNormalDistanceVisible();
         const auto height = gAnimControl[soldier->usUIMovementMode].ubHeight;
