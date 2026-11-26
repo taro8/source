@@ -595,6 +595,7 @@ void BeginTeamTurn( UINT8 ubTeam )
 			// ( they could have blead to death above )
 			if ( ( gTacticalStatus.uiFlags & INCOMBAT ) )
 			{
+				TraceAITeamTurn(ubTeam);
 				StartPlayerTeamTurn( TRUE, FALSE );
 			/*	if(is_server && !net_turn) send_EndTurn(ubTeam);
 				if(net_turn == true) net_turn = false;*/
@@ -646,6 +647,7 @@ void BeginTeamTurn( UINT8 ubTeam )
 					{
 						AddTopMessage( COMPUTER_TURN_MESSAGE, TeamTurnString[ ubTeam ] );
 					}
+					TraceAITeamTurn(ubTeam);
 					StartNPCAI( ubID );
 					/*if(is_server && !net_turn) send_EndTurn(ubTeam);
 					if(net_turn == true) net_turn = false;*/

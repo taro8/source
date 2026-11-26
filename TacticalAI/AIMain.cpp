@@ -209,6 +209,74 @@ STR szAction[] = {
 // sevenfm
 UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 //UINT8 gubAISelectedSoldier = NOBODY;
+#include <cstdio>
+#include <cstdlib>
+#include <limits>
+
+namespace
+{
+    int ReadAITraceSoldier()
+    {
+        const char* value = std::getenv("JA2_AI_TRACE_SOLDIER");
+        if (!value || *value < '0' || *value > '9')
+            return -1;
+
+        char* end = nullptr;
+        const long id = std::strtol(value, &end, 10);
+        return *end == '\0' && id >= 0 && id <= (std::numeric_limits<UINT16>::max)()
+            ? static_cast<int>(id) : -1;
+    }
+
+    int AITraceSoldier()
+    {
+        static const int soldier = ReadAITraceSoldier();
+        return soldier;
+    }
+
+    std::FILE* OpenAITrace()
+    {
+        static bool wroteSessionHeader = false;
+        std::FILE* file = std::fopen("AI_ActionTrace.txt", "a");
+        if (file && !wroteSessionHeader)
+        {
+            std::fprintf(file, "\n--- JA2 AI SESSION START time=%lld soldier=%d ---\n",
+                static_cast<long long>(time(0)), AITraceSoldier());
+            wroteSessionHeader = true;
+        }
+        return file;
+    }
+
+    void TraceAIAction(const char* event, const SOLDIERTYPE* soldier)
+    {
+        const int traceSoldier = AITraceSoldier();
+        if (traceSoldier < 0 || soldier->ubID.i != traceSoldier)
+            return;
+
+        std::FILE* file = OpenAITrace();
+        if (!file)
+            return;
+
+        std::fprintf(file, "JA2 AI %s id=%u grid=%d level=%d ap=%d action=%d data=%d\n",
+            event, static_cast<unsigned>(soldier->ubID.i),
+            static_cast<int>(soldier->sGridNo), static_cast<int>(soldier->pathing.bLevel),
+            static_cast<int>(soldier->bActionPoints), static_cast<int>(soldier->aiData.bAction),
+            static_cast<int>(soldier->aiData.usActionData));
+        std::fclose(file);
+    }
+}
+
+void TraceAILoadedSave(int slot)
+{
+    if (AITraceSoldier() < 0)
+        return;
+
+    if (std::FILE* file = OpenAITrace())
+    {
+        std::fprintf(file, "\n--- JA2 AI SAVE LOADED slot=%d ---\n", slot);
+        std::fclose(file);
+    }
+}
+
 BOOLEAN gfLogsEnabled = TRUE;
 
 void DebugAI( INT8 bMsgType, SOLDIERTYPE *pSoldier, STR szOutput, INT8 bAction )
@@ -871,6 +939,20 @@ void HandleSoldierAI( SOLDIERTYPE *pSoldier ) // FIXME - this function is named 
 
 #define NOSCORE 99
 
+void TraceAITeamTurn(UINT8 team)
+{
+    if (AITraceSoldier() < 0)
+        return;
+
+    if (std::FILE* file = OpenAITrace())
+    {
+        static unsigned teamTurn = 0;
+        std::fprintf(file, "\n--- JA2 AI TEAM TURN START sequence=%u team=%u ---\n",
+            ++teamTurn, static_cast<unsigned>(team));
+        std::fclose(file);
+    }
+}
+
 void EndAIGuysTurn( SOLDIERTYPE *pSoldier )
 {
 	if (gfTurnBasedAI)
@@ -1024,6 +1106,7 @@ void StartNPCAI(SOLDIERTYPE *pSoldier)
 
 
 	pSoldier->flags.fTurnInProgress = TRUE;
+	TraceAIAction("ACTIVATE", pSoldier);
 
 	pSoldier->sLastTwoLocations[0] = NOWHERE;
 	pSoldier->sLastTwoLocations[1] = NOWHERE;
@@ -1358,6 +1441,7 @@ void ActionDone(SOLDIERTYPE *pSoldier)
 		//}
 
 		// cancel current action
+		TraceAIAction("CLEAR", pSoldier);
 		pSoldier->aiData.bLastAction		= pSoldier->aiData.bAction;
 		pSoldier->aiData.bAction			= AI_ACTION_NONE;
 		pSoldier->aiData.usActionData		= NOWHERE;
@@ -1741,11 +1825,13 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 		}
 		// to get here, we MUST have an action selected, but not in progress...
 		// see if we can afford to do this action
+		TraceAIAction("SELECTED", pSoldier);
 		if (IsActionAffordable(pSoldier))
 		{
 			NPCDoesAct(pSoldier);
 
 			// perform the chosen action
+			TraceAIAction("DISPATCH", pSoldier);
 			pSoldier->aiData.bActionInProgress = ExecuteAction(pSoldier); // if started, mark us as busy
 			
 			if ( !pSoldier->aiData.bActionInProgress && !TileIsOutOfBounds(pSoldier->sAbsoluteFinalDestination))

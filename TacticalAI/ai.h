@@ -195,6 +195,7 @@ INT16 DistanceToClosestFriend( SOLDIERTYPE * pSoldier );
 
 void EndAIDeadlock(void);
 void EndAIGuysTurn( SOLDIERTYPE *pSoldier );
+void TraceAILoadedSave(int slot);
 
 INT8	ExecuteAction(SOLDIERTYPE *pSoldier);
 
@@ -257,6 +258,7 @@ void SetNewSituation( SOLDIERTYPE * pSoldier );
 
 UINT8 SoldierDifficultyLevel( SOLDIERTYPE * pSoldier );
 void SoldierTriesToContinueAlongPath(SOLDIERTYPE *pSoldier);
+void TraceAITeamTurn(UINT8 team);
 void StartNPCAI(SOLDIERTYPE *pSoldier);
 void TempHurt(SOLDIERTYPE *pVictim, SOLDIERTYPE *pAttacker);
 int TryToResumeMovement(SOLDIERTYPE *pSoldier, INT32 sGridNo);

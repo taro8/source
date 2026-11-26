@@ -8235,6 +8235,7 @@ BOOLEAN LoadSavedGame( int ubSavedGameID )
 #endif
 
 	DebugQuestInfo("\n--------- Game loaded ---------");
+	TraceAILoadedSave(ubSavedGameID);
 
 	return( TRUE );
 }

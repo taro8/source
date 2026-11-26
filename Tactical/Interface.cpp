@@ -1,3 +1,4 @@
+	#include <cstdlib>
 	#include <stdio.h>
 	#include <stdarg.h>
 	#include "sgp.h"
@@ -1812,6 +1813,26 @@ void DrawSelectedUIAboveGuy( SoldierID usSoldierID )
 	if ( gDisplayEnemyRoles && pSoldier->bTeam == ENEMY_TEAM || pSoldier->bTeam == CIV_TEAM )
 	{
 		ShowSoldierRoleSymbol(pSoldier);
+	}
+
+	// Opt-in label for the same soldier ID used by the tactical AI trace.
+	static const bool showSoldierIds = []()
+	{
+		const char* value = std::getenv("JA2_SHOW_SOLDIER_IDS");
+		return value && value[0] == '1' && value[1] == '\0';
+	}();
+	if ( showSoldierIds && !(pSoldier->flags.uiStatusFlags & SOLDIER_DEAD) &&
+		 !(gAnimControl[pSoldier->usAnimState].uiFlags & ANIM_NOSHOW_MARKER) )
+	{
+		GetSoldierAboveGuyPositions( pSoldier, &sXPos, &sYPos, FALSE );
+		swprintf( NameStr, L"ID %u", static_cast<unsigned>(pSoldier->ubID.i) );
+		SetFont( TINYFONT1 );
+		SetFontBackground( FONT_MCOLOR_BLACK );
+		SetFontForeground( FONT_MCOLOR_WHITE );
+		FindFontCenterCoordinates( sXPos, static_cast<INT16>(sYPos - GetFontHeight(TINYFONT1) - 2),
+			80, 1, NameStr, TINYFONT1, &sX, &sY );
+		gprintfdirty( sX, sY, NameStr );
+		mprintf( sX, sY, NameStr );
 	}
 
 	if ( !pSoldier->flags.fShowLocator )
