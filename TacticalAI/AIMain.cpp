@@ -328,7 +328,10 @@ namespace
         int alternativeAP = 0;
         int alternativeSteps = 0;
         int estimatedAP = 0;
+        // Taro: report continuous exposure separately from the number of visible tiles.
         int visibleSteps = 0;
+        int exposureStreak = 0;
+        int longestExposure = 0;
         int step = 0;
         bool visible = false;
         for (unsigned index = path.usPathIndex; ; ++index)
@@ -339,7 +342,13 @@ namespace
             if (visible && firstVisible == NOWHERE)
                 firstVisible = grid;
             if (visible && step > 0)
+            {
                 ++visibleSteps;
+                ++exposureStreak;
+                longestExposure = max(longestExposure, exposureStreak);
+            }
+            else
+                exposureStreak = 0;
 
             if (step > 0 && grid != endpoint && firstVisible == NOWHERE && estimatedAP <= startingAP &&
                 NewOKDestination(soldier, grid, FALSE, path.bLevel))
@@ -377,9 +386,9 @@ namespace
 
         const int startDistance = PythSpacesAway(startGrid, threat.grid);
         TraceAIDecision(soldier, "ROUTE_CANDIDATE",
-            "option=stock tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=%d exposedSteps=%d endpointVisible=%d",
+            "option=stock tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=%d exposedSteps=%d longestExposure=%d endpointVisible=%d",
             endpoint, step, estimatedAP, startingAP - estimatedAP, startDistance - PythSpacesAway(endpoint, threat.grid),
-            firstVisible, visibleSteps, static_cast<int>(visible));
+            firstVisible, visibleSteps, longestExposure, static_cast<int>(visible));
         if (alternative == NOWHERE)
         {
             TraceAIDecision(soldier, "ROUTE_COMPARE", "status=no_unexposed_prefix");
@@ -387,7 +396,7 @@ namespace
         }
 
         TraceAIDecision(soldier, "ROUTE_CANDIDATE",
-            "option=early_stop tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=-1 exposedSteps=0 endpointVisible=0",
+            "option=early_stop tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=-1 exposedSteps=0 longestExposure=0 endpointVisible=0",
             alternative, alternativeSteps, alternativeAP, startingAP - alternativeAP,
             startDistance - PythSpacesAway(alternative, threat.grid));
         // Taro: an unseen waypoint can still be exposed ground, so visibility alone cannot recommend a stop.

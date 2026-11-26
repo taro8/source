@@ -39,6 +39,7 @@ public:
 	int			extraGCoverCost;//an extra cost that makes stopping in midpath at a node with little cover worse
 	// Taro: accumulate route exposure separately from the movement/AP cost.
 	int			routeExposureCost = 0;
+	UINT8		routeExposureStreak = 0;
 	INT32		parent;
 	eAStar		status;
 	//int			prevCost;

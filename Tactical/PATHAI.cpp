@@ -108,8 +108,16 @@ struct trail_s
 	INT8	stepDir;
 	INT8	fFlags;
 	INT32 sGridNo;
+	UINT8 routeExposureStreak;
 };
 typedef struct trail_s trail_t;
+
+// Taro: add one path point per consecutive visible tile, up to 60 per step.
+static UINT8 NextRouteExposureStreak(UINT8 previous, bool visible)
+{
+	constexpr UINT8 maxExposureStreak = 60;
+	return visible ? static_cast<UINT8>(min(previous + 1, static_cast<int>(maxExposureStreak))) : 0;
+}
 
 enum
 {
@@ -913,6 +921,7 @@ INT16 AStarPathfinder::AStar()
 	SetNumSteps(StartNode, 0);
 	SetAStarG( StartNode, CalcStartingAP());
 	AStarData[StartNode].routeExposureCost = 0;
+	AStarData[StartNode].routeExposureStreak = 0;
 
 	for (;;) 
 	{
@@ -1139,9 +1148,10 @@ void AStarPathfinder::ExecuteAStarLogic()
 		}
 
 		INT16 AStarG = baseGCost + movementG;
-		// Taro: one flat-tile cost per visible step, independent of the AP budget.
-		const int routeExposureCost = AStarData[ParentNode].routeExposureCost +
-			(!fCopyReachable && AIPathTileVisible(pSoldier, CurrentNode, onRooftop, movementMode) ? TRAVELCOST_FLAT : 0);
+		// Taro: consecutive visible steps increase route cost independently of AP.
+		const UINT8 exposureStreak = NextRouteExposureStreak(AStarData[ParentNode].routeExposureStreak,
+			!fCopyReachable && AIPathTileVisible(pSoldier, CurrentNode, onRooftop, movementMode));
+		const int routeExposureCost = AStarData[ParentNode].routeExposureCost + exposureStreak;
 		//if the node is more costly in this path than in another open path, continue
 		if (GetAStarStatus(CurrentNode) == AStar_Open
 			&& AStarG + routeExposureCost >= GetAStarG(CurrentNode) + AStarData[CurrentNode].routeExposureCost)
@@ -1219,6 +1229,7 @@ void AStarPathfinder::ExecuteAStarLogic()
 		//SetAStarF(CurrentNode, AStarF);
 		SetAStarG(CurrentNode, AStarG);
 		AStarData[CurrentNode].routeExposureCost = routeExposureCost;
+		AStarData[CurrentNode].routeExposureStreak = exposureStreak;
 		//SetActionPoints(CurrentNode, APCost);
 		SetAStarParent(CurrentNode, ParentNode);
 		SetLoopState(CurrentNode, bLoopState);
@@ -2576,6 +2587,7 @@ if(!GridNoOnVisibleWorldTile(iDestination))
 
 	trailTreeNdx						=	0;
 	trailCost[iOrigination]	=	0;
+	trailTree[trailTreeNdx].routeExposureStreak = 0;
 	pCurrPtr											= pQueueHead->pNext[0];
 	pCurrPtr->sPathNdx						= trailTreeNdx;
 	trailTreeNdx++;
@@ -3552,11 +3564,11 @@ if(!GridNoOnVisibleWorldTile(iDestination))
 				}
 			}
 
-			// Taro: prefer less visible routes without increasing the AP charged for movement.
-			if (bCopy == COPYROUTE && AIPathTileVisible(s, newLoc, bLevel, usMovementMode))
-				nextCost += TRAVELCOST_FLAT;
+			// Taro: make continuous exposure cost more than isolated visible steps.
+			const UINT8 exposureStreak = NextRouteExposureStreak(trailTree[sCurPathNdx].routeExposureStreak,
+				bCopy == COPYROUTE && AIPathTileVisible(s, newLoc, bLevel, usMovementMode));
 
-			newTotCost = curCost + nextCost;
+			newTotCost = curCost + nextCost + exposureStreak;
 
 			// have we found a path to the current location that
 			// costs less than the best so far to the same location?
@@ -3620,6 +3632,7 @@ if(!GridNoOnVisibleWorldTile(iDestination))
 
 				//make new path to current location
 				trailTree[trailTreeNdx].nextLink	= sCurPathNdx;
+				trailTree[trailTreeNdx].routeExposureStreak = exposureStreak;
 				trailTree[trailTreeNdx].stepDir	= (INT8) iCnt;
 				if ( bLoopState == LOOPING_REVERSE )
 				{
