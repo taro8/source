@@ -2035,7 +2035,8 @@ void GetKeyboardInput( UINT32 *puiNewEvent )
 							// Decrease global busy	counter...
 							gTacticalStatus.ubAttackBusyCount = 0;
 #ifdef DEBUG_ATTACKBUSY
-							OutputDebugString( "Resetting attack busy due to keyboard interrupt.\n");
+							// Taro: include attack-busy resets in the optional disk capture.
+							DebugAttackBusyOutput( "Resetting attack busy due to keyboard interrupt.\n" );
 #endif
 							guiPendingOverrideEvent = LU_ENDUILOCK;
 							UIHandleLUIEndLock( NULL );
@@ -6316,7 +6317,8 @@ void EscapeUILock( )
 	// Decrease global busy	counter...
 	gTacticalStatus.ubAttackBusyCount = 0;
 #ifdef DEBUG_ATTACKBUSY
-	OutputDebugString( "Resetting attack busy due to escape of UI lock.\n");
+	// Taro: include attack-busy resets in the optional disk capture.
+	DebugAttackBusyOutput( "Resetting attack busy due to escape of UI lock.\n" );
 #endif
 	guiPendingOverrideEvent = LU_ENDUILOCK;
 	UIHandleLUIEndLock( NULL );

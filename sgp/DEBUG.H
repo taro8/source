@@ -149,6 +149,10 @@ extern CHAR8			gubAssertString[512];//for long filenames
 extern bool DbgInitialize();
 extern void DbgShutdown();
 
+// Taro: allow DebugMsg to write a game-directory dump in Debug builds.
+bool DebugMessageFileEnabled();
+void DebugMessageOutput(unsigned topic, unsigned level, const char* message);
+
 
 #ifdef SGP_DEBUG
 // If DEBUG_ is defined, we need to initialize all the debug macros. Otherwise all the
@@ -175,7 +179,7 @@ extern bool	gfDebugTopics[MAX_TOPICS_ALLOTED];
 
 #define RegisterJA2DebugTopic(a, b)		DbgTopicRegistration( TOPIC_REGISTER, (a), (b) )
 #define RegisterDebugTopic(a, b)		((void *)0)
-#define DebugMsg(a, b, c)				DbgMessageReal( (a), TOPIC_MESSAGE, (b), (c) )
+#define DebugMsg(a, b, c)				DebugMessageOutput((a), (b), (c))
 
 // public interface to debug methods:
 extern void DbgMessageReal(unsigned uiTopicId, unsigned uiCommand, unsigned uiDebugLevel, const char *strMessage);
@@ -205,14 +209,21 @@ extern	void	_DebugMessage(const char *pSourceFile, unsigned uiLineNum, const cha
 #define DbgMessage(a, b, c)						((void *)0)
 
 #define RegisterJA2DebugTopic(a, b)				((void *)0)
+#if defined(_DEBUG)
+#define DebugMsg(a, b, c) do { if (DebugMessageFileEnabled()) DebugMessageOutput((a), (b), (c)); } while (0)
+#else
 #define DebugMsg(a, b, c)						((void *)0)
+#endif
 
 //*******************************************************************************************
 #endif
 
 
+// Taro: mirror the existing attack diagnostics to disk when enabled.
+void DebugAttackBusyOutput(const char* message);
+
 #ifdef DEBUG_ATTACKBUSY
-#define DebugAttackBusy(x) OutputDebugString( x)
+#define DebugAttackBusy(x) DebugAttackBusyOutput(x)
 #else
 #define DebugAttackBusy(x)
 #endif

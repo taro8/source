@@ -251,7 +251,8 @@ namespace
     std::FILE* OpenAITrace()
     {
         static bool wroteSessionHeader = false;
-        std::FILE* file = std::fopen("AI_ActionTrace.txt", "a");
+        // Taro: start a fresh trace when this launch writes its session header.
+        std::FILE* file = std::fopen("AI_ActionTrace.txt", wroteSessionHeader ? "a" : "w");
         if (file && !wroteSessionHeader)
         {
             if (AITraceSoldier() == TraceAllSoldiers)

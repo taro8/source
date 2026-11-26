@@ -2445,6 +2445,34 @@ INT8 DecideActionYellow(SOLDIERTYPE *pSoldier)
 }
 
 
+// Taro: reuse the flank's chosen side and stop conditions after visual contact.
+static INT8 ContinueInfantryFlank(SOLDIERTYPE* soldier, INT32 flankGrid)
+{
+	if (soldier->numFlanks <= 0 || soldier->numFlanks >= MAX_FLANKS_RED ||
+		gAnimControl[soldier->usAnimState].ubHeight == ANIM_PRONE)
+		return AI_ACTION_NONE;
+
+	const INT16 currentDirection = GetDirectionFromGridNo(flankGrid, soldier);
+	INT16 originalDirection = soldier->origDir;
+	const bool left = soldier->flags.lastFlankLeft;
+	if (left && originalDirection > currentDirection)
+		originalDirection -= NUM_WORLD_DIRECTIONS;
+	else if (!left && originalDirection < currentDirection)
+		originalDirection += NUM_WORLD_DIRECTIONS;
+
+	++soldier->numFlanks;
+	const INT16 progress = left ? currentDirection - originalDirection : originalDirection - currentDirection;
+	if (progress < MinFlankDirections(soldier))
+	{
+		const INT8 action = left ? AI_ACTION_FLANK_LEFT : AI_ACTION_FLANK_RIGHT;
+		soldier->aiData.usActionData = FindFlankingSpot(soldier, flankGrid, action);
+		if (!TileIsOutOfBounds(soldier->aiData.usActionData))
+			return action;
+	}
+
+	soldier->numFlanks = MAX_FLANKS_RED;
+	return AI_ACTION_NONE;
+}
 INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 {
 	INT8	bActionReturned;
@@ -3705,58 +3733,10 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 		else
 			sFlankGridNo = sClosestDisturbance;
 
-		// continue flanking
-		// sevenfm: dont' flank when under fire
-		if ( pSoldier->numFlanks > 0 && 
-			pSoldier->numFlanks < MAX_FLANKS_RED  && 
-			gAnimControl[ pSoldier->usAnimState ].ubHeight != ANIM_PRONE &&
-			!pSoldier->aiData.bUnderFire )
-		{
-			DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: continue flanking");
-			INT16 currDir = GetDirectionFromGridNo ( sFlankGridNo, pSoldier );
-			INT16 origDir = pSoldier->origDir;
-			pSoldier->numFlanks += 1;
-			if ( pSoldier->flags.lastFlankLeft )
-			{
-				if ( origDir > currDir )
-					origDir -= NUM_WORLD_DIRECTIONS;
-
-				// stop flanking condition
-				if ( (currDir - origDir) >= MinFlankDirections(pSoldier) )
-				{
-					pSoldier->numFlanks = MAX_FLANKS_RED;
-				}
-				else
-				{
-					pSoldier->aiData.usActionData = FindFlankingSpot (pSoldier, sFlankGridNo , AI_ACTION_FLANK_LEFT);
-					
-					if (!TileIsOutOfBounds(pSoldier->aiData.usActionData) ) //&& (currDir - origDir) < 2 )
-						return AI_ACTION_FLANK_LEFT ;
-					else
-						pSoldier->numFlanks = MAX_FLANKS_RED;
-				}
-			}
-			else
-			{
-				if ( origDir < currDir )
-					origDir += NUM_WORLD_DIRECTIONS;
-
-				// stop flanking condition
-				if ( (origDir - currDir) >= MinFlankDirections(pSoldier) )
-				{
-					pSoldier->numFlanks = MAX_FLANKS_RED;
-				}
-				else
-				{
-					pSoldier->aiData.usActionData = FindFlankingSpot (pSoldier, sFlankGridNo , AI_ACTION_FLANK_RIGHT);
-					
-					if (!TileIsOutOfBounds(pSoldier->aiData.usActionData) )//&& (origDir - currDir) < 2 )
-						return AI_ACTION_FLANK_RIGHT ;
-					else
-						pSoldier->numFlanks = MAX_FLANKS_RED;
-				}
-			}
-		}
+		// Taro: keep the same flank continuation rules in red and black alert.
+		const INT8 flankAction = ContinueInfantryFlank(pSoldier, sFlankGridNo);
+		if (flankAction != AI_ACTION_NONE)
+			return flankAction;
 
 		// sevenfm: when we finished flanking, try to reach lastFlankSpot position
 		// seek until we are close (DistanceVisible/2) and have line of sight to lastFlankSpot position
@@ -3879,13 +3859,23 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 		if (ubCanMove && pSoldier->bActionPoints > APBPConstants[MAX_AP_CARRIED])
 		{
 			DebugMsg(TOPIC_JA2, DBG_LEVEL_3, String("decideactionred: checking hide/seek/help/watch points... orders = %d, attitude = %d", pSoldier->aiData.bOrders, pSoldier->aiData.bAttitude));
+			// Taro: record each scoring rule and its running totals before ranking red-alert options.
+			const auto traceScores = [&](const char* rule)
+			{
+				TraceAIDecision(pSoldier, "RED_SCORE", "rule=%s seek=%d hide=%d help=%d watch=%d",
+					rule, bSeekPts, bHidePts, bHelpPts, bWatchPts);
+			};
+			traceScores("initial");
+
 			// calculate initial points for watch based on highest watch loc
 
 			bWatchPts = GetHighestWatchedLocPoints(pSoldier->ubID);
+			traceScores("watched_location_points");
 			if (bWatchPts <= 0)
 			{
 				// no watching
 				bWatchPts = -99;
+				traceScores("no_positive_watch_points");
 			}
 
 			// modify RED movement tendencies according to morale
@@ -3897,6 +3887,8 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 			case MORALE_CONFIDENT: bSeekPts += +1; bHelpPts += 0; bHidePts += -1; bWatchPts += 0; break;
 			case MORALE_FEARLESS:  bSeekPts += +1; bHelpPts += 0; bHidePts += -1; bWatchPts += 0; break;
 			}
+
+			traceScores("morale");
 
 			// modify tendencies according to orders
 			switch (pSoldier->aiData.bOrders)
@@ -3912,6 +3904,8 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 			case SNIPER:		bSeekPts += -1; bHelpPts += 0; bHidePts += +1; bWatchPts += +1; break;
 			}
 
+			traceScores("orders");
+
 			// modify tendencies according to attitude
 			switch (pSoldier->aiData.bAttitude)
 			{
@@ -3924,35 +3918,57 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 			case ATTACKSLAYONLY:bSeekPts += +1; bHelpPts += 0; bHidePts += -1; bWatchPts += 0; break;
 			}
 
+			traceScores("attitude");
+
 			// sevenfm: snipers and soldiers with scoped guns should decide watch more often
 			if (AIGunScoped(pSoldier) || AICheckIsSniper(pSoldier))
 			{
 				bWatchPts++;
+				traceScores("scoped_weapon_or_sniper");
 			}
 
 			// sevenfm: disable watching if soldier is under fire or in dangerous place
 			// don't watch if some friends can see my closest opponent
-			if (fDangerousSpot ||
-				InLightAtNight(pSoldier->sGridNo, pSoldier->pathing.bLevel) ||
-				CountFriendsBlack(pSoldier) > 0)
+			const char* watchLimitReason = nullptr;
+			if (fDangerousSpot)
+				watchLimitReason = "dangerous_spot";
+			else if (InLightAtNight(pSoldier->sGridNo, pSoldier->pathing.bLevel))
+				watchLimitReason = "lit_at_night";
+			else if (CountFriendsBlack(pSoldier) > 0)
+				watchLimitReason = "ally_has_contact";
+
+			if (watchLimitReason)
 			{
 				// prefer hiding when in dangerous place
 				if (bHidePts > -90)
 					bWatchPts = min(bWatchPts, bHidePts - 1);
 				else
 					bWatchPts--;
+				traceScores(watchLimitReason);
 			}
 
 			// sevenfm: don't watch when overcrowded and not in a building
 			if (!InARoom(pSoldier->sGridNo, NULL))
 			{
 				bWatchPts -= CountNearbyFriends(pSoldier, pSoldier->sGridNo, TACTICAL_RANGE / 8);
+				traceScores("nearby_allies_outside_room");
 			}
 
 			// sevenfm: don't help if seen enemy recently or under fire
-			if (GuySawEnemy(pSoldier) || pSoldier->aiData.bUnderFire)
+			const bool sawEnemyRecently = GuySawEnemy(pSoldier);
+			if (sawEnemyRecently || pSoldier->aiData.bUnderFire)
 			{
 				bHelpPts -= 10;
+				traceScores(sawEnemyRecently ? "recent_sighting_help_penalty" : "under_fire_help_penalty");
+			}
+
+
+			// Taro: under fire, prioritize cover and lower the seek score.
+			if (pSoldier->aiData.bUnderFire)
+			{
+				bHidePts += 10;
+				bSeekPts -= 2;
+				traceScores("taro_under_fire");
 			}
 
 			if (pSoldier->RetreatCounterValue() > 0)
@@ -3966,12 +3982,14 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 				{
 					bWatchPts = min(bWatchPts, bHidePts - 1);
 				}
+				traceScores("retreat");
 			}
 
 			if (!gfTurnBasedAI)
 			{
 				// don't search for cover
 				bHidePts = -99;
+				traceScores("realtime_cover_disabled");
 			}
 
 			DebugMsg (TOPIC_JA2,DBG_LEVEL_3,String("decideactionred: hide = %d, seek = %d, watch = %d, help = %d",bHidePts,bSeekPts,bWatchPts,bHelpPts));
@@ -4082,20 +4100,16 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 								fOvercrowded = TRUE;
 							}
 							
-							// sevenfm: possibly start RED flanking
-							if (( pSoldier->aiData.bAttitude == CUNNINGAID || pSoldier->aiData.bAttitude == CUNNINGSOLO ||
-								( pSoldier->aiData.bAttitude == BRAVESOLO || pSoldier->aiData.bAttitude == BRAVEAID ) && fOvercrowded ) &&
-								pSoldier->bTeam == ENEMY_TEAM &&
+							// Taro: let infantry try a flank while spread out, regardless of attitude or incoming fire.
+							if ( pSoldier->bTeam == ENEMY_TEAM &&
 								gAnimControl[ pSoldier->usAnimState ].ubHeight != ANIM_PRONE &&
-								!pSoldier->aiData.bUnderFire &&
 								pSoldier->pathing.bLevel == 0 &&
 								( pSoldier->aiData.bOrders == SEEKENEMY ||
 								pSoldier->aiData.bOrders == FARPATROL ||
 								pSoldier->aiData.bOrders == CLOSEPATROL && NightTime() ) &&
 								(!GuySawEnemy( pSoldier ) || fOvercrowded ) &&
 								!Water(pSoldier->sGridNo, pSoldier->pathing.bLevel) &&
-								pSoldier->bActionPoints >= APBPConstants[AP_MINIMUM] &&
-								( CountFriendsInDirection( pSoldier, sClosestDisturbance ) > 1 || NightTime() || fOvercrowded) )
+								pSoldier->bActionPoints >= APBPConstants[AP_MINIMUM] )
 							{
 								INT8 action = AI_ACTION_SEEK_OPPONENT;
 								INT16 dist = PythSpacesAway ( pSoldier->sGridNo, sClosestDisturbance );
@@ -4959,11 +4973,7 @@ INT16 ubMinAPCost;
 	// sevenfm: initialize data
 	pSoldier->bWeaponMode = WM_NORMAL;
 
-	// sevenfm: stop flanking when we see enemy
-	if( AICheckIsFlanking(pSoldier) )
-	{
-		pSoldier->numFlanks = 0;
-	}
+	// Taro: preserve an infantry flank when visual contact changes the alert state.
 	
 	// if we have absolutely no action points, we can't do a thing under BLACK!
 	if (!pSoldier->bActionPoints)
@@ -6299,6 +6309,21 @@ INT16 ubMinAPCost;
 		{
 			DebugAI(AI_MSG_INFO, pSoldier, String("[decided taking cover, disable attack]"));
 			ubBestAttackAction = AI_ACTION_NONE;
+		}
+	}
+
+	// Taro: resume an existing flank when the attack and cover checks leave no action.
+	if (gfTurnBasedAI && ubCanMove && bCanAttack && pSoldier->aiData.bAIMorale != MORALE_HOPELESS &&
+		ubBestAttackAction == AI_ACTION_NONE && TileIsOutOfBounds(sBestCover) &&
+		!TileIsOutOfBounds(pSoldier->lastFlankSpot))
+	{
+		const INT8 flankAction = ContinueInfantryFlank(pSoldier, pSoldier->lastFlankSpot);
+		if (flankAction != AI_ACTION_NONE)
+		{
+			TraceAIDecision(pSoldier, "BLACK_FLANK", "action=%d goal=%d endpoint=%d",
+				flankAction, static_cast<int>(pSoldier->lastFlankSpot),
+				static_cast<int>(pSoldier->aiData.usActionData));
+			return flankAction;
 		}
 	}
 

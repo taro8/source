@@ -26,6 +26,7 @@
 	#include "types.h"
 	#include <windows.h>
 	#include <stdio.h>
+	#include <cstdlib>
 	#include <string>
 	#include <sstream>
 	#include "DEBUG.H"
@@ -48,6 +49,73 @@
 #include "Text.h"
 
 #include "crash_report.h"
+
+// Taro: dump DebugMsg centrally before any debugger topic filtering.
+bool DebugMessageFileEnabled()
+{
+	static const bool enabled = []()
+	{
+		const char* value = std::getenv("JA2_DEBUG_MSG_FILE");
+		return value && value[0] == '1' && value[1] == '\0';
+	}();
+	return enabled;
+}
+
+void DebugMessageOutput(unsigned topic, unsigned level, const char* message)
+{
+	if (DebugMessageFileEnabled())
+	{
+		static FILE* file = []() -> FILE*
+		{
+			wchar_t executable[MAX_PATH];
+			const DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
+			if (!length || length >= MAX_PATH)
+				return nullptr;
+
+			std::wstring path(executable, length);
+			const auto separator = path.find_last_of(L"\\/");
+			if (separator == std::wstring::npos)
+				return nullptr;
+
+			path.resize(separator + 1);
+			path += L"JA2_DebugMessages.txt";
+			// Taro: start a fresh debug-message log on the first write of this launch.
+			return _wfopen(path.c_str(), L"w");
+		}();
+		if (file)
+		{
+			fprintf(file, "topic=%u level=%u %s\n", topic, level, message);
+			fflush(file);
+		}
+	}
+
+#ifdef SGP_DEBUG
+	DbgMessageReal(topic, TOPIC_MESSAGE, level, message);
+#endif
+}
+
+// Taro: persist attack diagnostics that bypass the registered debug topics.
+void DebugAttackBusyOutput(const char* message)
+{
+	OutputDebugStringA(message);
+
+	static const bool record = []()
+	{
+		const char* value = std::getenv("JA2_ATTACK_DEBUG_FILE");
+		return value && value[0] == '1' && value[1] == '\0';
+	}();
+	if (!record)
+		return;
+
+	// Taro: reset the attack log once per launch and retain later messages.
+	static bool openedThisLaunch = false;
+	if (FILE* file = fopen("JA2_AttackDebug.txt", openedThisLaunch ? "a" : "w"))
+	{
+		openedThisLaunch = true;
+		fputs(message, file);
+		fclose(file);
+	}
+}
 
 BOOLEAN gfRecordToFile     = FALSE;
 BOOLEAN gfRecordToDebugger = TRUE;

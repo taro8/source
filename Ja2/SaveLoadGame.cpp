@@ -8017,7 +8017,8 @@ BOOLEAN LoadSavedGame( int ubSavedGameID )
 	{
 		DebugMsg( TOPIC_JA2, DBG_LEVEL_3, String("Setting attack busy count to 0 from load" ) );
 #ifdef DEBUG_ATTACKBUSY
-		OutputDebugString( "Resetting attack busy due to load game.\n");
+		// Taro: include attack-busy resets in the optional disk capture.
+		DebugAttackBusy( "Resetting attack busy due to load game.\n" );
 #endif
 		gTacticalStatus.ubAttackBusyCount = 0;
 		gfPendingNonPlayerTeam[ENEMY_TEAM] = CheckPendingNonPlayerTeam( ENEMY_TEAM );
@@ -8174,7 +8175,8 @@ BOOLEAN LoadSavedGame( int ubSavedGameID )
 		// if we're not in combat.
 		gTacticalStatus.ubAttackBusyCount = 0;
 #ifdef DEBUG_ATTACKBUSY
-		OutputDebugString( "Resetting attack busy due to load game.\n");
+		// Taro: include attack-busy resets in the optional disk capture.
+		DebugAttackBusy( "Resetting attack busy due to load game.\n" );
 #endif
 	}
 
