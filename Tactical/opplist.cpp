@@ -2645,6 +2645,8 @@ void ManSeesMan(SOLDIERTYPE *pSoldier, SOLDIERTYPE *pOpponent, INT32 sOppGridNo,
 	//bOldOppValue = pSoldier->aiData.bOppList[ pOpponent->ubID ];
 	// remember that the soldier is currently seen and his new location
  UpdatePersonal(pSoldier,pOpponent->ubID,SEEN_CURRENTLY,sOppGridNo,bOppLevel);
+	if (bOldOppList != SEEN_CURRENTLY && pSoldier->aiData.bOppList[pOpponent->ubID] == SEEN_CURRENTLY)
+		TraceAISighting(pSoldier, pOpponent->ubID, sOppGridNo, bOppLevel, bOldOppList);
 
 	if ( ubCaller2 == MANLOOKSFOROTHERTEAMS || ubCaller2 == OTHERTEAMSLOOKFORMAN || ubCaller2 == CALLER_UNKNOWN ) // unknown->hearing
 	{

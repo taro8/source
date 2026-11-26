@@ -211,13 +211,19 @@ UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 //UINT8 gubAISelectedSoldier = NOBODY;
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace
 {
+    constexpr int TraceAllSoldiers = -2;
+    unsigned traceTeamTurn = 0;
+
     int ReadAITraceSoldier()
     {
         const char* value = std::getenv("JA2_AI_TRACE_SOLDIER");
+        if (value && std::strcmp(value, "ALL") == 0)
+            return TraceAllSoldiers;
         if (!value || *value < '0' || *value > '9')
             return -1;
 
@@ -233,41 +239,79 @@ namespace
         return soldier;
     }
 
+    long long AITraceSessionTime()
+    {
+        static const auto started = static_cast<long long>(time(0));
+        return started;
+    }
+
     std::FILE* OpenAITrace()
     {
         static bool wroteSessionHeader = false;
         std::FILE* file = std::fopen("AI_ActionTrace.txt", "a");
         if (file && !wroteSessionHeader)
         {
-            std::fprintf(file, "\n--- JA2 AI SESSION START time=%lld soldier=%d ---\n",
-                static_cast<long long>(time(0)), AITraceSoldier());
+            if (AITraceSoldier() == TraceAllSoldiers)
+                std::fprintf(file, "\n--- JA2 AI SESSION START time=%lld soldier=ALL ---\n", AITraceSessionTime());
+            else
+                std::fprintf(file, "\n--- JA2 AI SESSION START time=%lld soldier=%d ---\n",
+                    AITraceSessionTime(), AITraceSoldier());
             wroteSessionHeader = true;
         }
         return file;
     }
 
-    void TraceAIAction(const char* event, const SOLDIERTYPE* soldier)
+    std::FILE* OpenAITraceForSoldier(unsigned soldierId)
     {
         const int traceSoldier = AITraceSoldier();
-        if (traceSoldier < 0 || soldier->ubID.i != traceSoldier)
-            return;
+        if (traceSoldier == TraceAllSoldiers)
+            return OpenAITrace();
 
-        std::FILE* file = OpenAITrace();
+        if (traceSoldier >= 0 && soldierId == static_cast<unsigned>(traceSoldier))
+            return OpenAITrace();
+
+        return nullptr;
+    }
+
+    void EndAITraceRecord(std::FILE* file)
+    {
+        std::fputc('\n', file);
+        std::fclose(file);
+    }
+
+    void TraceAIAction(const char* event, const SOLDIERTYPE* soldier)
+    {
+        std::FILE* file = OpenAITraceForSoldier(soldier->ubID.i);
         if (!file)
             return;
 
-        std::fprintf(file, "JA2 AI %s id=%u grid=%d level=%d ap=%d action=%d data=%d\n",
+        std::fprintf(file, "JA2 AI %s id=%u grid=%d level=%d ap=%d action=%d data=%d",
             event, static_cast<unsigned>(soldier->ubID.i),
             static_cast<int>(soldier->sGridNo), static_cast<int>(soldier->pathing.bLevel),
             static_cast<int>(soldier->bActionPoints), static_cast<int>(soldier->aiData.bAction),
             static_cast<int>(soldier->aiData.usActionData));
-        std::fclose(file);
+        EndAITraceRecord(file);
+    }
+}
+
+void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
+    INT32 targetGrid, INT8 targetLevel, INT8 previous)
+{
+    if (std::FILE* file = OpenAITraceForSoldier(observer->ubID.i))
+    {
+        std::fprintf(file, "JA2 AI SIGHT id=%u grid=%d level=%d ap=%d action=%d data=%d target=%u targetGrid=%d targetLevel=%d previous=%d newSituation=%d",
+            static_cast<unsigned>(observer->ubID.i), static_cast<int>(observer->sGridNo),
+            static_cast<int>(observer->pathing.bLevel), static_cast<int>(observer->bActionPoints),
+            static_cast<int>(observer->aiData.bAction), static_cast<int>(observer->aiData.usActionData),
+            static_cast<unsigned>(target.i), static_cast<int>(targetGrid), static_cast<int>(targetLevel),
+            static_cast<int>(previous), static_cast<int>(observer->aiData.bNewSituation));
+        EndAITraceRecord(file);
     }
 }
 
 void TraceAILoadedSave(int slot)
 {
-    if (AITraceSoldier() < 0)
+    if (AITraceSoldier() == -1)
         return;
 
     if (std::FILE* file = OpenAITrace())
@@ -941,14 +985,14 @@ void HandleSoldierAI( SOLDIERTYPE *pSoldier ) // FIXME - this function is named 
 
 void TraceAITeamTurn(UINT8 team)
 {
-    if (AITraceSoldier() < 0)
+    if (AITraceSoldier() == -1)
         return;
 
+    ++traceTeamTurn;
     if (std::FILE* file = OpenAITrace())
     {
-        static unsigned teamTurn = 0;
         std::fprintf(file, "\n--- JA2 AI TEAM TURN START sequence=%u team=%u ---\n",
-            ++teamTurn, static_cast<unsigned>(team));
+            traceTeamTurn, static_cast<unsigned>(team));
         std::fclose(file);
     }
 }

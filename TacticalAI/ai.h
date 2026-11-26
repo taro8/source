@@ -196,6 +196,8 @@ INT16 DistanceToClosestFriend( SOLDIERTYPE * pSoldier );
 void EndAIDeadlock(void);
 void EndAIGuysTurn( SOLDIERTYPE *pSoldier );
 void TraceAILoadedSave(int slot);
+void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
+    INT32 targetGrid, INT8 targetLevel, INT8 previous);
 
 INT8	ExecuteAction(SOLDIERTYPE *pSoldier);
 
