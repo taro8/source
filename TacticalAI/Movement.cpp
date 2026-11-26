@@ -446,6 +446,9 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 	UINT16 usRoomRequired = 0, usTempRoom;
 	BOOLEAN fAllowDest = FALSE;
 
+	TraceAIDecision(pSoldier, "MOVE_BEGIN", "action=%d goal=%d reserve=%d flags=%d",
+		bAction, sDesGrid, bReserveAPs, fFlags);
+
 	// 0verhaul:	Make sure to clear the stored path since this always calculates a new one.
 	// This is needed if the path cannot be found.
 	pSoldier->pathing.bPathStored = FALSE;
@@ -738,6 +741,8 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
  #endif
 
 
+		TraceAIDecision(pSoldier, "MOVE_RESULT", "action=%d goal=%d endpoint=%d reserve=%d flags=%d",
+			bAction, sDesGrid, sGoToGrid, bReserveAPs, fFlags);
 		return( sGoToGrid );
 	}
 }

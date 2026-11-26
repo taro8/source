@@ -3978,10 +3978,14 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 			// while one of the three main RED REACTIONS remains viable
 			while ((bSeekPts > -90) || (bHelpPts > -90) || (bHidePts > -90) )
 			{
+				TraceAIDecision(pSoldier, "RED_RANK", "seek=%d hide=%d help=%d watch=%d goal=%d climb=%d morale=%d orders=%d attitude=%d",
+					bSeekPts, bHidePts, bHelpPts, bWatchPts, sClosestDisturbance, static_cast<int>(fClimb),
+					pSoldier->aiData.bAIMorale, pSoldier->aiData.bOrders, pSoldier->aiData.bAttitude);
 				DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: checking to seek");
 				// if SEEKING is possible and at least as desirable as helping or hiding
 				if ( ((bSeekPts > -90) && (bSeekPts >= bHelpPts) && (bSeekPts >= bHidePts) && (bSeekPts >= bWatchPts )) )
 				{
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=tried score=%d rule=rank_and_reachable_disturbance_check", bSeekPts);
 #ifdef AI_TIMING_TESTS
 					uiStartTime = GetJA2Clock();
 #endif
@@ -4046,6 +4050,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 								{
 									if (IsActionAffordable(pSoldier) && pSoldier->bActionPoints >= ( APBPConstants[AP_CLIMBROOF] + MinAPsToAttack( pSoldier, sClosestDisturbance, ADDTURNCOST,0)))
 									{
+										TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 										return( AI_ACTION_CLIMB_ROOF );
 									}
 								}
@@ -4061,6 +4066,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 									if (!TileIsOutOfBounds(usClimbPoint))
 									{
 										pSoldier->aiData.usActionData = usClimbPoint;
+										TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 										return( AI_ACTION_MOVE_TO_CLIMB  );
 									}
 								}
@@ -4112,11 +4118,15 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 									}
 
 									if (action == AI_ACTION_SEEK_OPPONENT) {
+										TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 										return action;
 									}
 								}
 								else
+								{
+									TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 									return AI_ACTION_SEEK_OPPONENT ;
+								}
 
 								pSoldier->aiData.usActionData = FindFlankingSpot (pSoldier, sClosestDisturbance, action );
 								
@@ -4133,12 +4143,14 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 										{
 											pSoldier->aiData.fAIFlags |= AI_CAUTIOUS;
 											pSoldier->aiData.bNextAction = AI_ACTION_END_TURN;
+											TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 											return(AI_ACTION_SEEK_OPPONENT);
 										}
 									}
 
 									else
 									{
+										TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 										return(AI_ACTION_SEEK_OPPONENT);
 									}
 								}
@@ -4163,6 +4175,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 										pSoldier->aiData.bOrders = FARPATROL;
 									}
 
+									TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 									return(action);
 								}
 							}
@@ -4178,11 +4191,13 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 									{
 										pSoldier->aiData.fAIFlags |= AI_CAUTIOUS;
 										pSoldier->aiData.bNextAction = AI_ACTION_END_TURN;
+										TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 										return(AI_ACTION_SEEK_OPPONENT);
 									}
 								}
 								else
 								{
+									TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 									return(AI_ACTION_SEEK_OPPONENT);
 								}
 								break;
@@ -4194,6 +4209,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 #ifdef DEBUGDECISIONS
 					AINameMessage(pSoldier,"couldn't SEEK...",1000);
 #endif
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=rejected score=%d rule=seek_checks_failed", bSeekPts);
 					bSeekPts = -99;
 					DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: couldn't seek");
 				}
@@ -4202,6 +4218,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 				// if WATCHING is possible and at least as desirable as anything else
 				if ((bWatchPts > -90) && (bWatchPts >= bSeekPts) && (bWatchPts >= bHelpPts) && (bWatchPts >= bHidePts ))
 				{
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=tried score=%d rule=rank_and_visible_watch_location_check", bWatchPts);
 					DebugAI(AI_MSG_INFO, pSoldier, String("[watch]"));
 					// take a look at our highest watch point... if it's still visible, turn to face it and then wait
 					bHighestWatchLoc = GetHighestVisibleWatchedLoc( pSoldier->ubID );
@@ -4220,6 +4237,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 							pSoldier->aiData.usActionData = ANIM_CROUCH;
 
 							DebugAI(AI_MSG_INFO, pSoldier, String("crouch to watch"));
+							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
 							return(AI_ACTION_CHANGE_STANCE);
 						}
 
@@ -4230,6 +4248,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 							pSoldier->bActionPoints >= GetAPsToReadyWeapon(pSoldier, PickSoldierReadyAnimation(pSoldier, FALSE, FALSE)))
 						{
 							DebugAI(AI_MSG_INFO, pSoldier, String("raise weapon"));
+							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
 							return AI_ACTION_RAISE_GUN;
 						}
 
@@ -4241,6 +4260,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 							// turn
 							pSoldier->aiData.usActionData = ubOpponentDir;
 							DebugAI(AI_MSG_INFO, pSoldier, String("turn to watched location"));
+							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
 							return(AI_ACTION_CHANGE_FACING);
 						}
 
@@ -4255,13 +4275,16 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 							pSoldier->aiData.usActionData = ANIM_PRONE;
 							pSoldier->aiData.bNextAction = AI_ACTION_END_TURN;
 							DebugAI(AI_MSG_INFO, pSoldier, String("go prone, end turn"));
+							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
 							return(AI_ACTION_CHANGE_STANCE);
 						}
 
 						DebugAI(AI_MSG_INFO, pSoldier, String("watch at %d level %d", gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc], gbWatchedLocLevel[pSoldier->ubID][bHighestWatchLoc]));
+						TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
 						return(AI_ACTION_NONE);
 					}
 
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=rejected score=%d rule=no_visible_watch_location", bWatchPts);
 					bWatchPts = -99;
 					DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: couldn't watch");
 				}
@@ -4271,6 +4294,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 				// if HELPING is possible and at least as desirable as seeking or hiding
 				if ((bHelpPts > -90) && (bHelpPts >= bSeekPts) && (bHelpPts >= bHidePts) && (bHelpPts >= bWatchPts ))
 				{
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=help status=tried score=%d rule=rank_and_friend_in_trouble_check", bHelpPts);
 #ifdef AI_TIMING_TESTS
 					uiStartTime = GetJA2Clock();
 #endif
@@ -4316,6 +4340,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 								{
 									if (IsActionAffordable(pSoldier) && pSoldier->bActionPoints >= ( APBPConstants[AP_CLIMBROOF] + MinAPsToAttack( pSoldier, sClosestFriend, ADDTURNCOST,0)))
 									{
+										TraceAIDecision(pSoldier, "RED_OPTION", "option=help status=chosen score=%d", bHelpPts);
 										return( AI_ACTION_CLIMB_ROOF );
 									}
 								}
@@ -4326,6 +4351,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 									//if (!TileIsOutOfBounds(sClimbPoint))
 									{
 										//pSoldier->aiData.usActionData = sClimbPoint;
+										TraceAIDecision(pSoldier, "RED_OPTION", "option=help status=chosen score=%d", bHelpPts);
 										return( AI_ACTION_MOVE_TO_CLIMB  );
 									}
 								}
@@ -4334,6 +4360,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 							//{
 							// return( AI_ACTION_CLIMB_ROOF );
 							//}
+							TraceAIDecision(pSoldier, "RED_OPTION", "option=help status=chosen score=%d", bHelpPts);
 							return(AI_ACTION_SEEK_FRIEND);
 						}
 					}
@@ -4344,6 +4371,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 #endif
 
 					DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: couldn't help");
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=help status=rejected score=%d rule=no_accepted_help_move", bHelpPts);
 					bHelpPts = -99;
 				}
 
@@ -4352,6 +4380,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 				// if HIDING is possible and at least as desirable as seeking or helping
 				if ((bHidePts > -90) && (bHidePts >= bSeekPts) && (bHidePts >= bHelpPts) && (bHidePts >= bWatchPts ))
 				{
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=hide status=tried score=%d rule=rank_and_known_threat_cover_check", bHidePts);
 					//sClosestOpponent = ClosestKnownOpponent( pSoldier, NULL, NULL );
 					// if an opponent is known (not necessarily reachable or conscious)					
 					if (!SkipCoverCheck && !TileIsOutOfBounds(sClosestOpponent))
@@ -4364,6 +4393,8 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 #endif
 
 						pSoldier->aiData.usActionData = FindBestNearbyCover(pSoldier,pSoldier->aiData.bAIMorale,&iDummy);
+						TraceAIDecision(pSoldier, "RED_COVER", "opponentGrid=%d candidate=%d",
+							sClosestOpponent, static_cast<int>(pSoldier->aiData.usActionData));
 #ifdef AI_TIMING_TESTS
 						uiEndTime = GetJA2Clock();
 
@@ -4381,11 +4412,13 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 								// ensure will we have enough APs for a possible crouch plus a shot
 								if ( InternalGoAsFarAsPossibleTowards( pSoldier, pSoldier->aiData.usActionData, (INT8) (MinAPsToAttack( pSoldier, sClosestOpponent, ADDTURNCOST,0) + GetAPsCrouch( pSoldier, TRUE)), AI_ACTION_TAKE_COVER, 0 ) == pSoldier->aiData.usActionData )
 								{
+									TraceAIDecision(pSoldier, "RED_OPTION", "option=hide status=chosen score=%d", bHidePts);
 									return(AI_ACTION_TAKE_COVER);
 								}
 							}
 							else
 							{
+								TraceAIDecision(pSoldier, "RED_OPTION", "option=hide status=chosen score=%d", bHidePts);
 								return(AI_ACTION_TAKE_COVER);
 							}
 						}
@@ -4397,6 +4430,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 					AINameMessage(pSoldier,"couldn't HIDE...",1000);
 #endif
 
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=hide status=rejected score=%d rule=no_accepted_cover_move", bHidePts);
 					bHidePts = -99;
 					DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: couldn't hide");
 				}

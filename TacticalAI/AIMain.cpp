@@ -209,6 +209,7 @@ STR szAction[] = {
 // sevenfm
 UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 //UINT8 gubAISelectedSoldier = NOBODY;
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -218,6 +219,8 @@ namespace
 {
     constexpr int TraceAllSoldiers = -2;
     unsigned traceTeamTurn = 0;
+    unsigned traceDecisionSequence = 0;
+    unsigned traceDecisionBySoldier[TOTAL_SOLDIERS] = {};
 
     int ReadAITraceSoldier()
     {
@@ -279,6 +282,11 @@ namespace
         std::fclose(file);
     }
 
+    unsigned AITraceDecisionId(unsigned soldierId)
+    {
+        return soldierId < TOTAL_SOLDIERS ? traceDecisionBySoldier[soldierId] : 0;
+    }
+
     void TraceAIAction(const char* event, const SOLDIERTYPE* soldier)
     {
         std::FILE* file = OpenAITraceForSoldier(soldier->ubID.i);
@@ -290,6 +298,25 @@ namespace
             static_cast<int>(soldier->sGridNo), static_cast<int>(soldier->pathing.bLevel),
             static_cast<int>(soldier->bActionPoints), static_cast<int>(soldier->aiData.bAction),
             static_cast<int>(soldier->aiData.usActionData));
+        if (const unsigned decision = AITraceDecisionId(soldier->ubID.i))
+            std::fprintf(file, " decision=%u", decision);
+        if (soldier->ubID.i < TOTAL_SOLDIERS && std::strcmp(event, "CLEAR") == 0)
+            traceDecisionBySoldier[soldier->ubID.i] = 0;
+        EndAITraceRecord(file);
+    }
+}
+
+void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* format, ...)
+{
+    if (std::FILE* file = OpenAITraceForSoldier(soldier->ubID.i))
+    {
+        std::fprintf(file, "JA2 AI DECISION id=%u grid=%d level=%d ap=%d decision=%u stage=%s ",
+            static_cast<unsigned>(soldier->ubID.i), static_cast<int>(soldier->sGridNo),
+            static_cast<int>(soldier->pathing.bLevel), static_cast<int>(soldier->bActionPoints), AITraceDecisionId(soldier->ubID.i), stage);
+        va_list args;
+        va_start(args, format);
+        std::vfprintf(file, format, args);
+        va_end(args);
         EndAITraceRecord(file);
     }
 }
@@ -314,6 +341,7 @@ void TraceAILoadedSave(int slot)
     if (AITraceSoldier() == -1)
         return;
 
+    std::memset(traceDecisionBySoldier, 0, sizeof(traceDecisionBySoldier));
     if (std::FILE* file = OpenAITrace())
     {
         std::fprintf(file, "\n--- JA2 AI SAVE LOADED slot=%d ---\n", slot);
@@ -1768,9 +1796,16 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 		// calling NewDest()
 		pSoldier->pathing.bPathStored = FALSE;
 
+        const unsigned traceSoldierId = pSoldier->ubID.i;
+        if (traceSoldierId < TOTAL_SOLDIERS &&
+            (AITraceSoldier() == TraceAllSoldiers || AITraceSoldier() == static_cast<int>(traceSoldierId)))
+            traceDecisionBySoldier[traceSoldierId] = ++traceDecisionSequence;
+
 		// decide on the next action
 		if (pSoldier->aiData.bNextAction != AI_ACTION_NONE)
 		{
+			TraceAIDecision(pSoldier, "QUEUED", "action=%d data=%d",
+				static_cast<int>(pSoldier->aiData.bNextAction), static_cast<int>(pSoldier->aiData.usNextActionData));
 			// do the next thing we have to do...
 			if ( pSoldier->aiData.bNextAction == AI_ACTION_END_COWER_AND_MOVE )
 			{
@@ -1827,6 +1862,8 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 				pSoldier->aiData.bAction = AI_ACTION_WALK;
 			}
 			pSoldier->aiData.usActionData = pSoldier->sAbsoluteFinalDestination;
+			TraceAIDecision(pSoldier, "SCRIPTED", "action=%d data=%d",
+				static_cast<int>(pSoldier->aiData.bAction), static_cast<int>(pSoldier->aiData.usActionData));
 		}
 		else
 		{
@@ -1847,7 +1884,13 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 					pSoldier->ai_masterplan_ = plan_lib->create_plan(pSoldier->bAIIndex, pSoldier, ai_input);
 				}
 				AI::tactical::PlanInputData plan_input(true, gTacticalStatus);
+				TraceAIDecision(pSoldier, "PLAN_BEGIN", "alert=%d aiIndex=%d underFire=%d",
+					static_cast<int>(pSoldier->aiData.bAlertStatus), static_cast<int>(pSoldier->bAIIndex),
+					static_cast<int>(pSoldier->aiData.bUnderFire));
 				pSoldier->ai_masterplan_->execute(plan_input);
+				TraceAIDecision(pSoldier, "PLAN_RESULT", "action=%d data=%d next=%d nextData=%d",
+					static_cast<int>(pSoldier->aiData.bAction), static_cast<int>(pSoldier->aiData.usActionData),
+					static_cast<int>(pSoldier->aiData.bNextAction), static_cast<int>(pSoldier->aiData.usNextActionData));
 			}
 		}
 
@@ -1855,6 +1898,9 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 		{
 			pSoldier->aiData.bAction = AI_ACTION_NONE;
 		}
+
+        TraceAIDecision(pSoldier, "CHOSEN", "action=%d data=%d",
+            static_cast<int>(pSoldier->aiData.bAction), static_cast<int>(pSoldier->aiData.usActionData));
 
 		// if he chose to continue doing nothing
 		if (pSoldier->aiData.bAction == AI_ACTION_NONE)
@@ -1890,6 +1936,7 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 #ifdef DEBUGDECISIONS
 			AINumMessage("HandleManAI - Not enough APs, skipping guy#",pSoldier->ubID);
 #endif
+            TraceAIDecision(pSoldier, "REJECTED", "rule=affordability_check");
 			HaltMoveForSoldierOutOfPoints( pSoldier);
 			return;
 		}
