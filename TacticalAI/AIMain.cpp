@@ -296,7 +296,7 @@ namespace
     }
 
     // Taro: read the movement path already prepared by NewDest without replanning.
-    void TraceAIRouteVisibility(const SOLDIERTYPE* soldier)
+    void TraceAIRouteVisibility(SOLDIERTYPE* soldier, int startingAP, UINT16 startingAnimation)
     {
         const unsigned id = soldier->ubID.i;
         if (!AITraceDecisionId(id))
@@ -319,16 +319,39 @@ namespace
             (height == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
         const auto& path = soldier->pathing;
         INT32 grid = soldier->sGridNo;
+        // Taro: compare the dispatched route with an earlier reachable stop on it.
+        const INT32 startGrid = grid;
+        const INT32 endpoint = path.sFinalDestination;
+        INT32 firstVisible = NOWHERE;
+        INT32 alternative = NOWHERE;
+        int alternativeAP = 0;
+        int alternativeSteps = 0;
+        int estimatedAP = 0;
+        int visibleSteps = 0;
         int step = 0;
+        bool visible = false;
         for (unsigned index = path.usPathIndex; ; ++index)
         {
-            const bool visible = (grid == threat.grid && path.bLevel == threat.level) ||
-                LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, path.bLevel,
-                    TRUE, sightRange, STANDING_LOS_POS, targetHeight) != 0;
+            visible = (grid == threat.grid && path.bLevel == threat.level) ||
+                (sightRange > 0 && LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, path.bLevel,
+                    TRUE, sightRange, STANDING_LOS_POS, targetHeight) != 0);
+            if (visible && firstVisible == NOWHERE)
+                firstVisible = grid;
+            if (visible && step > 0)
+                ++visibleSteps;
+
+            if (step > 0 && grid != endpoint && firstVisible == NOWHERE && estimatedAP <= startingAP &&
+                NewOKDestination(soldier, grid, FALSE, path.bLevel))
+            {
+                alternative = grid;
+                alternativeAP = estimatedAP;
+                alternativeSteps = step;
+            }
+
             TraceAIDecision(soldier, "ROUTE_VIS",
-                "action=%d step=%d tile=%d endpoint=%d threat=%d threatLevel=%d range=%d moveMode=%d visible=%d",
-                action, step, grid, static_cast<int>(path.sFinalDestination), static_cast<int>(threat.grid),
-                threat.level, sightRange, static_cast<int>(soldier->usUIMovementMode), static_cast<int>(visible));
+                "action=%d step=%d tile=%d endpoint=%d threat=%d threatLevel=%d range=%d moveMode=%d visible=%d estimatedAP=%d",
+                action, step, grid, endpoint, static_cast<int>(threat.grid), threat.level, sightRange,
+                static_cast<int>(soldier->usUIMovementMode), static_cast<int>(visible), estimatedAP);
 
             if (grid == path.sFinalDestination || index >= path.usPathDataSize || index >= MAX_PATH_LIST_SIZE ||
                 path.usPathingData[index] >= NUM_WORLD_DIRECTIONS)
@@ -337,9 +360,37 @@ namespace
             const INT32 next = NewGridNo(grid, DirectionInc(static_cast<UINT8>(path.usPathingData[index])));
             if (next == grid || TileIsOutOfBounds(next))
                 break;
+            const UINT16 moveMode = soldier->usUIMovementMode;
+            estimatedAP += EstimateActionPointCost(soldier, next, static_cast<INT8>(path.usPathingData[index]),
+                moveMode, static_cast<INT8>(index), static_cast<INT8>(path.usPathDataSize),
+                step == 0 ? startingAnimation : moveMode);
             grid = next;
             ++step;
         }
+
+        if (grid != endpoint)
+        {
+            TraceAIDecision(soldier, "ROUTE_COMPARE", "status=incomplete_path lastTile=%d endpoint=%d", grid, endpoint);
+            return;
+        }
+
+        const int startDistance = PythSpacesAway(startGrid, threat.grid);
+        TraceAIDecision(soldier, "ROUTE_CANDIDATE",
+            "option=stock tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=%d exposedSteps=%d endpointVisible=%d",
+            endpoint, step, estimatedAP, startingAP - estimatedAP, startDistance - PythSpacesAway(endpoint, threat.grid),
+            firstVisible, visibleSteps, static_cast<int>(visible));
+        if (alternative == NOWHERE)
+        {
+            TraceAIDecision(soldier, "ROUTE_COMPARE", "recommend=stock rule=no_unexposed_prefix");
+            return;
+        }
+
+        TraceAIDecision(soldier, "ROUTE_CANDIDATE",
+            "option=early_stop tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=-1 exposedSteps=0 endpointVisible=0",
+            alternative, alternativeSteps, alternativeAP, startingAP - alternativeAP,
+            startDistance - PythSpacesAway(alternative, threat.grid));
+        TraceAIDecision(soldier, "ROUTE_COMPARE", "recommend=%s rule=%s",
+            visible ? "early_stop" : "stock", visible ? "avoid_exposed_endpoint" : "stock_endpoint_out_of_sight");
     }
 
     void TraceAIAction(const char* event, const SOLDIERTYPE* soldier)
@@ -2268,6 +2319,7 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
         case AI_ACTION_FLANK_RIGHT:
         case AI_ACTION_RUN:
         case AI_ACTION_MOVE_TO_CLIMB:
+        {
             if ( pSoldier->aiData.bAction == AI_ACTION_MOVE_TO_CLIMB )
             {
                 DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"Executing: AI_ACTION_MOVE_TO_CLIMB");
@@ -2409,6 +2461,9 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
                 break;
             }
 
+            // Taro: NewDest can spend AP starting movement, so capture the pre-move budget.
+            const int routeStartingAP = pSoldier->bActionPoints;
+            const UINT16 routeStartingAnimation = pSoldier->usAnimState;
             NewDest(pSoldier,pSoldier->aiData.usActionData);    // set new->pathing.sDestination to actionData
 
             // make sure it worked (check that pSoldier->pathing.sDestination == pSoldier->aiData.usActionData)
@@ -2441,11 +2496,12 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
             }
 
             // Taro: log visibility along the route that the engine accepted.
-            TraceAIRouteVisibility(pSoldier);
+            TraceAIRouteVisibility(pSoldier, routeStartingAP, routeStartingAnimation);
 
             // cancel any old black-listed gridno, got a valid new->pathing.sDestination
             pSoldier->pathing.sBlackList = NOWHERE;
             break;
+        }
 
         case AI_ACTION_ESCORTED_MOVE:         // go where told to by escortPlayer
             // since this is a delayed move, gotta make sure that it hasn't become
