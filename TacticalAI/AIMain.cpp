@@ -217,6 +217,7 @@ UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 #include <queue>
 #include <functional>
 #include <utility>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 #include "worlddef.h"
@@ -366,7 +367,7 @@ namespace
         pending.emplace(0, start);
         SafeLeg best;
         INT32 bestGrid = NOWHERE;
-        int bestRank = (std::numeric_limits<int>::max)();
+        std::tuple<bool, int, int, int, int> bestRank;
 
         while (!pending.empty())
         {
@@ -391,9 +392,9 @@ namespace
                         continue;
 
                     const bool concealed = !visibleFromThreat(grid, stances[stanceIndex]);
-                    const int rank = current.score + stanceAP[stanceIndex] + 4 * distance;
-                    if (bestGrid != NOWHERE && (best.concealed > concealed ||
-                        (best.concealed == concealed && bestRank <= rank)))
+                    // Taro: among equally exposed stops, make progress before saving spare AP.
+                    const auto rank = std::make_tuple(!concealed, current.longest, current.exposed, distance, totalAP);
+                    if (bestGrid != NOWHERE && bestRank <= rank)
                         continue;
 
                     bestGrid = grid;
@@ -460,8 +461,9 @@ namespace
         }
 
         TraceAIDecision(soldier, "SAFE_LEG",
-            "goal=%d stop=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d projectileCover=unmeasured",
-            goal, leg.tiles.front(), leg.movementAP, leg.endStance, leg.stanceAP,
+            "goal=%d stop=%d goalProgress=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d projectileCover=unmeasured",
+            goal, leg.tiles.front(), PythSpacesAway(leg.tiles.back(), goal) - PythSpacesAway(leg.tiles.front(), goal),
+            leg.movementAP, leg.endStance, leg.stanceAP,
             availableAP - leg.movementAP - leg.stanceAP, static_cast<int>(leg.concealed),
             leg.exposedSteps, leg.longestExposure);
         int step = 0;
