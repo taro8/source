@@ -222,6 +222,13 @@ namespace
     unsigned traceDecisionSequence = 0;
     unsigned traceDecisionBySoldier[TOTAL_SOLDIERS] = {};
 
+    struct RouteTraceThreat
+    {
+        INT32 grid = NOWHERE;
+        INT8 level = -1;
+    };
+    RouteTraceThreat routeTraceThreats[TOTAL_SOLDIERS];
+
     int ReadAITraceSoldier()
     {
         const char* value = std::getenv("JA2_AI_TRACE_SOLDIER");
@@ -288,6 +295,53 @@ namespace
         return soldierId < TOTAL_SOLDIERS ? traceDecisionBySoldier[soldierId] : 0;
     }
 
+    // Taro: read the movement path already prepared by NewDest without replanning.
+    void TraceAIRouteVisibility(const SOLDIERTYPE* soldier)
+    {
+        const unsigned id = soldier->ubID.i;
+        if (!AITraceDecisionId(id))
+            return;
+
+        const INT8 action = soldier->aiData.bAction;
+        if (action != AI_ACTION_SEEK_OPPONENT && action != AI_ACTION_FLANK_LEFT && action != AI_ACTION_FLANK_RIGHT)
+            return;
+
+        const RouteTraceThreat& threat = routeTraceThreats[id];
+        if (TileIsOutOfBounds(threat.grid) || threat.level < 0 || threat.level > 1)
+        {
+            TraceAIDecision(soldier, "ROUTE_VIS", "status=no_disturbance action=%d", action);
+            return;
+        }
+
+        const int sightRange = MaxNormalDistanceVisible();
+        const auto height = gAnimControl[soldier->usUIMovementMode].ubHeight;
+        const FLOAT targetHeight = height == ANIM_PRONE ? PRONE_LOS_POS :
+            (height == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+        const auto& path = soldier->pathing;
+        INT32 grid = soldier->sGridNo;
+        int step = 0;
+        for (unsigned index = path.usPathIndex; ; ++index)
+        {
+            const bool visible = (grid == threat.grid && path.bLevel == threat.level) ||
+                LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, path.bLevel,
+                    TRUE, sightRange, STANDING_LOS_POS, targetHeight) != 0;
+            TraceAIDecision(soldier, "ROUTE_VIS",
+                "action=%d step=%d tile=%d endpoint=%d threat=%d threatLevel=%d range=%d moveMode=%d visible=%d",
+                action, step, grid, static_cast<int>(path.sFinalDestination), static_cast<int>(threat.grid),
+                threat.level, sightRange, static_cast<int>(soldier->usUIMovementMode), static_cast<int>(visible));
+
+            if (grid == path.sFinalDestination || index >= path.usPathDataSize || index >= MAX_PATH_LIST_SIZE ||
+                path.usPathingData[index] >= NUM_WORLD_DIRECTIONS)
+                break;
+
+            const INT32 next = NewGridNo(grid, DirectionInc(static_cast<UINT8>(path.usPathingData[index])));
+            if (next == grid || TileIsOutOfBounds(next))
+                break;
+            grid = next;
+            ++step;
+        }
+    }
+
     void TraceAIAction(const char* event, const SOLDIERTYPE* soldier)
     {
         std::FILE* file = OpenAITraceForSoldier(soldier->ubID.i);
@@ -305,6 +359,13 @@ namespace
             traceDecisionBySoldier[soldier->ubID.i] = 0;
         EndAITraceRecord(file);
     }
+}
+
+// Taro: retain the believed contact for this traced decision only.
+void SetAITraceRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level)
+{
+    if (AITraceDecisionId(soldier->ubID.i))
+        routeTraceThreats[soldier->ubID.i] = {grid, level};
 }
 
 void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* format, ...)
@@ -1800,7 +1861,10 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
         const unsigned traceSoldierId = pSoldier->ubID.i;
         if (traceSoldierId < TOTAL_SOLDIERS &&
             (AITraceSoldier() == TraceAllSoldiers || AITraceSoldier() == static_cast<int>(traceSoldierId)))
+        {
             traceDecisionBySoldier[traceSoldierId] = ++traceDecisionSequence;
+            routeTraceThreats[traceSoldierId] = {};
+        }
 
 		// decide on the next action
 		if (pSoldier->aiData.bNextAction != AI_ACTION_NONE)
@@ -2375,6 +2439,9 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
                 CancelAIAction(pSoldier,FORCE);
                 return(FALSE);         // nothing is in progress
             }
+
+            // Taro: log visibility along the route that the engine accepted.
+            TraceAIRouteVisibility(pSoldier);
 
             // cancel any old black-listed gridno, got a valid new->pathing.sDestination
             pSoldier->pathing.sBlackList = NOWHERE;

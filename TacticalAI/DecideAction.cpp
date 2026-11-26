@@ -2484,7 +2484,6 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 	UINT8	ubCanMove,ubOpponentDir;
 	INT8	bInWater, bInDeepWater, bInGas;
 	INT8	bSeekPts = 0, bHelpPts = 0, bHidePts = 0, bWatchPts = 0;
-	INT8	bHighestWatchLoc;
 	ATTACKTYPE BestThrow, BestShot;
 
 	// sevenfm:
@@ -3722,7 +3721,11 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 		////////////////////////////////////////////////////////////////////////////
 
 		// get the location of the closest reachable opponent
-		sClosestDisturbance = ClosestReachableDisturbance(pSoldier, &fClimb);
+		// Taro: capture the selected disturbance for visibility checks on the dispatched route.
+		INT8 disturbanceLevel = -1;
+		sClosestDisturbance = ClosestReachableDisturbance(pSoldier, &fClimb, &disturbanceLevel);
+		if (!fClimb)
+			SetAITraceRouteThreat(pSoldier, sClosestDisturbance, disturbanceLevel);
 
 		DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: check to continue flanking");
 		// continue flanking
@@ -3867,16 +3870,16 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 			};
 			traceScores("initial");
 
-			// calculate initial points for watch based on highest watch loc
-
-			bWatchPts = GetHighestWatchedLocPoints(pSoldier->ubID);
-			traceScores("watched_location_points");
-			if (bWatchPts <= 0)
-			{
-				// no watching
-				bWatchPts = -99;
-				traceScores("no_positive_watch_points");
-			}
+			// Taro: score Watch using the same visible tile the soldier can actually watch.
+			const INT8 bHighestWatchLoc = GetHighestVisibleWatchedLoc(pSoldier->ubID);
+			const bool hasVisibleWatchLoc = bHighestWatchLoc != -1;
+			const INT32 watchGrid = hasVisibleWatchLoc ? gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc] : NOWHERE;
+			const int watchLevel = hasVisibleWatchLoc ? gbWatchedLocLevel[pSoldier->ubID][bHighestWatchLoc] : -1;
+			const int rawWatchPoints = hasVisibleWatchLoc ? gubWatchedLocPoints[pSoldier->ubID][bHighestWatchLoc] : 0;
+			bWatchPts = hasVisibleWatchLoc ? static_cast<INT8>(rawWatchPoints) : -99;
+			TraceAIDecision(pSoldier, "RED_WATCH", "visible=%d watchGrid=%d watchLevel=%d rawPoints=%d",
+				static_cast<int>(hasVisibleWatchLoc), watchGrid, watchLevel, rawWatchPoints);
+			traceScores(hasVisibleWatchLoc ? "visible_watch_location_points" : "no_visible_watch_location");
 
 			// modify RED movement tendencies according to morale
 			switch (pSoldier->aiData.bAIMorale)
@@ -4230,77 +4233,68 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 
 				DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: checking to watch");
 				// if WATCHING is possible and at least as desirable as anything else
-				if ((bWatchPts > -90) && (bWatchPts >= bSeekPts) && (bWatchPts >= bHelpPts) && (bWatchPts >= bHidePts ))
+				if (hasVisibleWatchLoc && bWatchPts > -90 && bWatchPts >= bSeekPts &&
+					bWatchPts >= bHelpPts && bWatchPts >= bHidePts)
 				{
 					TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=tried score=%d rule=rank_and_visible_watch_location_check", bWatchPts);
 					DebugAI(AI_MSG_INFO, pSoldier, String("[watch]"));
-					// take a look at our highest watch point... if it's still visible, turn to face it and then wait
-					bHighestWatchLoc = GetHighestVisibleWatchedLoc( pSoldier->ubID );
+					// see if we need turn to face that location
+					ubOpponentDir = AIDirection(pSoldier->sGridNo, watchGrid);
+					DebugAI(AI_MSG_INFO, pSoldier, String("Highest watch location: [%d] %d %d watch dir: %d", bHighestWatchLoc, watchGrid, watchLevel, ubOpponentDir));
 
-					if ( bHighestWatchLoc != -1 )
+					// consider at least crouching
+					if (gAnimControl[pSoldier->usAnimState].ubEndHeight == ANIM_STAND &&
+						IsValidStance(pSoldier, ANIM_CROUCH) &&
+						pSoldier->bActionPoints >= GetAPsCrouch(pSoldier, TRUE))
 					{
-						// see if we need turn to face that location
-						ubOpponentDir = AIDirection(pSoldier->sGridNo, gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc]);
-						DebugAI(AI_MSG_INFO, pSoldier, String("Highest watch location: [%d] %d %d watch dir: %d", bHighestWatchLoc, gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc], gbWatchedLocLevel[pSoldier->ubID][bHighestWatchLoc], ubOpponentDir));
+						pSoldier->aiData.usActionData = ANIM_CROUCH;
 
-						// consider at least crouching
-						if (gAnimControl[pSoldier->usAnimState].ubEndHeight == ANIM_STAND &&
-							IsValidStance(pSoldier, ANIM_CROUCH) &&
-							pSoldier->bActionPoints >= GetAPsCrouch(pSoldier, TRUE))
-						{
-							pSoldier->aiData.usActionData = ANIM_CROUCH;
-
-							DebugAI(AI_MSG_INFO, pSoldier, String("crouch to watch"));
-							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
-							return(AI_ACTION_CHANGE_STANCE);
-						}
-
-						// raise weapon if not raised
-						if (PickSoldierReadyAnimation(pSoldier, FALSE, FALSE) != INVALID_ANIMATION &&
-							!WeaponReady(pSoldier) &&
-							(pSoldier->bBreath > OKBREATH * 2 || GetBPCostPer10APsForGunHolding(pSoldier, TRUE) < 50) &&
-							pSoldier->bActionPoints >= GetAPsToReadyWeapon(pSoldier, PickSoldierReadyAnimation(pSoldier, FALSE, FALSE)))
-						{
-							DebugAI(AI_MSG_INFO, pSoldier, String("raise weapon"));
-							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
-							return AI_ACTION_RAISE_GUN;
-						}
-
-						// if soldier is not already facing in that direction
-						if (pSoldier->ubDirection != ubOpponentDir &&
-							pSoldier->InternalIsValidStance(ubOpponentDir, gAnimControl[pSoldier->usAnimState].ubEndHeight) &&
-							pSoldier->bActionPoints >= GetAPsToLook(pSoldier))
-						{
-							// turn
-							pSoldier->aiData.usActionData = ubOpponentDir;
-							DebugAI(AI_MSG_INFO, pSoldier, String("turn to watched location"));
-							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
-							return(AI_ACTION_CHANGE_FACING);
-						}
-
-						// possibly go prone, check that we'll have line of sight to standing enemy at watched location
-						if (gAnimControl[pSoldier->usAnimState].ubEndHeight == ANIM_CROUCH &&
-							IsValidStance(pSoldier, ANIM_PRONE) &&
-							pSoldier->bActionPoints >= GetAPsProne(pSoldier, TRUE) &&
-							(!InARoom(pSoldier->sGridNo, NULL) || pSoldier->pathing.bLevel > 0 || pSoldier->aiData.bUnderFire) &&
-							gfTurnBasedAI &&
-							LocationToLocationLineOfSightTest(pSoldier->sGridNo, pSoldier->pathing.bLevel, gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc], gbWatchedLocLevel[pSoldier->ubID][bHighestWatchLoc], TRUE, pSoldier->GetMaxDistanceVisible(gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc], gbWatchedLocLevel[pSoldier->ubID][bHighestWatchLoc], CALC_FROM_ALL_DIRS), PRONE_LOS_POS, STANDING_LOS_POS))
-						{
-							pSoldier->aiData.usActionData = ANIM_PRONE;
-							pSoldier->aiData.bNextAction = AI_ACTION_END_TURN;
-							DebugAI(AI_MSG_INFO, pSoldier, String("go prone, end turn"));
-							TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
-							return(AI_ACTION_CHANGE_STANCE);
-						}
-
-						DebugAI(AI_MSG_INFO, pSoldier, String("watch at %d level %d", gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc], gbWatchedLocLevel[pSoldier->ubID][bHighestWatchLoc]));
+						DebugAI(AI_MSG_INFO, pSoldier, String("crouch to watch"));
 						TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
-						return(AI_ACTION_NONE);
+						return(AI_ACTION_CHANGE_STANCE);
 					}
 
-					TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=rejected score=%d rule=no_visible_watch_location", bWatchPts);
-					bWatchPts = -99;
-					DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: couldn't watch");
+					// raise weapon if not raised
+					if (PickSoldierReadyAnimation(pSoldier, FALSE, FALSE) != INVALID_ANIMATION &&
+						!WeaponReady(pSoldier) &&
+						(pSoldier->bBreath > OKBREATH * 2 || GetBPCostPer10APsForGunHolding(pSoldier, TRUE) < 50) &&
+						pSoldier->bActionPoints >= GetAPsToReadyWeapon(pSoldier, PickSoldierReadyAnimation(pSoldier, FALSE, FALSE)))
+					{
+						DebugAI(AI_MSG_INFO, pSoldier, String("raise weapon"));
+						TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
+						return AI_ACTION_RAISE_GUN;
+					}
+
+					// if soldier is not already facing in that direction
+					if (pSoldier->ubDirection != ubOpponentDir &&
+						pSoldier->InternalIsValidStance(ubOpponentDir, gAnimControl[pSoldier->usAnimState].ubEndHeight) &&
+						pSoldier->bActionPoints >= GetAPsToLook(pSoldier))
+					{
+						// turn
+						pSoldier->aiData.usActionData = ubOpponentDir;
+						DebugAI(AI_MSG_INFO, pSoldier, String("turn to watched location"));
+						TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
+						return(AI_ACTION_CHANGE_FACING);
+					}
+
+					// possibly go prone, check that we'll have line of sight to standing enemy at watched location
+					if (gAnimControl[pSoldier->usAnimState].ubEndHeight == ANIM_CROUCH &&
+						IsValidStance(pSoldier, ANIM_PRONE) &&
+						pSoldier->bActionPoints >= GetAPsProne(pSoldier, TRUE) &&
+						(!InARoom(pSoldier->sGridNo, NULL) || pSoldier->pathing.bLevel > 0 || pSoldier->aiData.bUnderFire) &&
+						gfTurnBasedAI &&
+						LocationToLocationLineOfSightTest(pSoldier->sGridNo, pSoldier->pathing.bLevel, watchGrid, watchLevel, TRUE, pSoldier->GetMaxDistanceVisible(watchGrid, watchLevel, CALC_FROM_ALL_DIRS), PRONE_LOS_POS, STANDING_LOS_POS))
+					{
+						pSoldier->aiData.usActionData = ANIM_PRONE;
+						pSoldier->aiData.bNextAction = AI_ACTION_END_TURN;
+						DebugAI(AI_MSG_INFO, pSoldier, String("go prone, end turn"));
+						TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
+						return(AI_ACTION_CHANGE_STANCE);
+					}
+
+					DebugAI(AI_MSG_INFO, pSoldier, String("watch at %d level %d", watchGrid, watchLevel));
+					TraceAIDecision(pSoldier, "RED_OPTION", "option=watch status=chosen score=%d", bWatchPts);
+					return(AI_ACTION_NONE);
 				}
 
 

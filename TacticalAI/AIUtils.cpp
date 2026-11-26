@@ -1119,7 +1119,7 @@ INT32 RandDestWithinRange(SOLDIERTYPE *pSoldier)
 	return(sRandDest); // defaults to NOWHERE
 }
 
-INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel )
+INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel, INT8* disturbanceLevel)
 {
 	INT32		*psLastLoc, *pusNoiseGridNo;
 	INT8		*pbLastLevel;
@@ -1268,6 +1268,7 @@ INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel
 				pClosestOpponent = pOpponent;
 				sDistToClosestEnemy = sDistToEnemy;
 				iShortestPath = iPathCost;
+				bClosestLevel = bLevel;
 				fClosestClimbingNecessary = fClimbingNecessary;
 			}
 		}
@@ -1314,6 +1315,7 @@ INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel
 					sClosestDisturbance = sGridNo;
 				}
 				iShortestPath = iPathCost;
+				bClosestLevel = bLevel;
 				fClosestClimbingNecessary = fClimbingNecessary;
 			}
 		}
@@ -1349,6 +1351,7 @@ INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel
 					sClosestDisturbance = sGridNo;
 				}
 				iShortestPath = iPathCost;
+				bClosestLevel = bLevel;
 				fClosestClimbingNecessary = fClimbingNecessary;
 			}
 		}
@@ -1374,6 +1377,10 @@ INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel
 	{
 		*pfChangeLevel = fClosestClimbingNecessary;
 	}
+
+	// Taro: expose the selected contact or noise level to the route trace.
+	if (disturbanceLevel)
+		*disturbanceLevel = bClosestLevel;
 
 	return(sClosestDisturbance);
 }
