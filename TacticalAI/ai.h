@@ -202,6 +202,8 @@ void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level);
 bool AssignAIAdvanceToContact(SOLDIERTYPE* soldier, INT32 threatGrid, INT8 threatLevel);
 bool TryAIProtectedSeek(SOLDIERTYPE* soldier, INT32 goal);
 bool AIUsesStandingCombatMovement(SOLDIERTYPE* soldier, INT8 action);
+bool AIHasConcealedFlankLeg(SOLDIERTYPE* soldier, INT32 goal, INT8 action);
+bool AIFiredAtRecently(const SOLDIERTYPE* soldier, INT32 target);
 bool AISeesSuppressedTarget(SOLDIERTYPE* soldier, SoldierID opponent);
 class ScopedAIPathExposure
 {
@@ -328,7 +330,9 @@ BOOLEAN ValidCreatureTurn( SOLDIERTYPE * pCreature, INT8 bNewDirection );
 BOOLEAN WearGasMaskIfAvailable( SOLDIERTYPE * pSoldier );
 INT16 WhatIKnowThatPublicDont(SOLDIERTYPE *pSoldier, UINT8 ubInSightOnly);
 
-INT32 FindClosestClimbPoint (SOLDIERTYPE *pSoldier, BOOLEAN fClimbUp );
+INT32 FindClosestClimbPoint (SOLDIERTYPE *pSoldier, BOOLEAN fClimbUp, bool sheltered = false );
+bool AIHasShelteredRoofApproach(SOLDIERTYPE* soldier, INT32 ground, INT32 landing);
+void AIPlanShelteredRoofApproach(SOLDIERTYPE* soldier, INT32 ground);
 INT32 FindFlankingSpot(SOLDIERTYPE *pSoldier, INT32 sPos, INT8 bAction );
 BOOLEAN CanClimbFromHere (SOLDIERTYPE * pSoldier, BOOLEAN fUp );
 

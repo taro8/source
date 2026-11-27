@@ -1192,20 +1192,30 @@ INT8 DecideActionGreen(SOLDIERTYPE *pSoldier)
 				fUp = FALSE;
 			}
 
-			if ( CanClimbFromHere ( pSoldier, fUp ) )
+			// Taro: for an optional combat roof move, look for a sheltered ascent.
+			const bool sheltered = fUp && gfTurnBasedAI && !is_networked &&
+				pSoldier->bTeam == ENEMY_TEAM && pSoldier->aiData.bAlertStatus >= STATUS_RED &&
+				IS_MERC_BODY_TYPE(pSoldier);
+			INT8 climbDirection = DIRECTION_IRRELEVANT;
+			if (CanClimbFromHere(pSoldier, fUp) && (!sheltered ||
+				(FindHeigherLevel(pSoldier, pSoldier->sGridNo, pSoldier->ubDirection, &climbDirection) &&
+					AIHasShelteredRoofApproach(pSoldier, pSoldier->sGridNo,
+						NewGridNo(pSoldier->sGridNo, DirectionInc(climbDirection))))))
 			{
 				DebugMsg ( TOPIC_JA2AI , DBG_LEVEL_3 , String("Soldier %d is climbing roof",pSoldier->ubID) );
 				return( AI_ACTION_CLIMB_ROOF );
 			}
 			else
 			{
-				pSoldier->aiData.usActionData = FindClosestClimbPoint(pSoldier, fUp );
+				pSoldier->aiData.usActionData = FindClosestClimbPoint(pSoldier, fUp, sheltered);
 				// Added the check here because sniper militia who are locked inside of a building without keys
 				// will still have a >100% chance to want to climb, which means an infinite loop.  In fact, any
 				// time a move is desired, there probably also will be a need to check for a path.				
 				if ( !TileIsOutOfBounds(pSoldier->aiData.usActionData) &&
 					LegalNPCDestination(pSoldier,pSoldier->aiData.usActionData,ENSURE_PATH,WATEROK, 0 ))
 				{
+					if (sheltered)
+						AIPlanShelteredRoofApproach(pSoldier, pSoldier->aiData.usActionData);
 					return( AI_ACTION_MOVE_TO_CLIMB  );
 				}
 			}
@@ -2485,6 +2495,86 @@ static INT8 ContinueInfantryFlank(SOLDIERTYPE* soldier, INT32 flankGrid)
 	soldier->numFlanks = MAX_FLANKS_RED;
 	return AI_ACTION_NONE;
 }
+// Taro: one soldier can break contact for a wide flank while another is firing on the same opponent.
+static INT8 TryBlackBreakContactFlank(SOLDIERTYPE* soldier, SoldierID opponent, INT32 threat, INT8 level)
+{
+	if (opponent == NOBODY || TileIsOutOfBounds(threat) || level < 0 || level > 1 ||
+		PersonalKnowledge(soldier, opponent) != SEEN_CURRENTLY ||
+		soldier->pathing.bLevel != 0 || soldier->aiData.bOrders == STATIONARY ||
+		soldier->aiData.bOrders == ONGUARD || soldier->aiData.bOrders == SNIPER ||
+		soldier->aiData.bAIMorale == MORALE_HOPELESS || !AIGunAmmo(soldier) ||
+		soldier->bActionPoints < APBPConstants[AP_MINIMUM])
+		return AI_ACTION_NONE;
+
+	constexpr int sameContactDistance = 6;
+	const bool sameOldContact = !TileIsOutOfBounds(soldier->lastFlankSpot) &&
+		PythSpacesAway(soldier->lastFlankSpot, threat) <= sameContactDistance;
+	const bool continuing = sameOldContact && AICheckIsFlanking(soldier);
+	if (!continuing && sameOldContact && soldier->numFlanks >= MAX_FLANKS_RED)
+		return AI_ACTION_NONE;
+
+	SOLDIERTYPE* engaging = nullptr;
+	for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+	{
+		SOLDIERTYPE* ally = MercSlots[slot];
+		if (!ally || ally == soldier || ally->bTeam != soldier->bTeam || !ally->bActive ||
+			!ally->bInSector || ally->stats.bLife < OKLIFE || ally->bCollapsed)
+			continue;
+
+		if (!continuing && AICheckIsFlanking(ally) && !TileIsOutOfBounds(ally->lastFlankSpot) &&
+			PythSpacesAway(ally->lastFlankSpot, threat) <= sameContactDistance)
+			return AI_ACTION_NONE;
+
+		const bool firingNow = ally->aiData.bAction == AI_ACTION_FIRE_GUN && ally->aiData.usActionData == threat;
+		const bool firedRecently = AIFiredAtRecently(ally, threat);
+		if (!engaging && (firingNow || firedRecently) && AIGunAmmo(ally) > 0 &&
+			PersonalKnowledge(ally, opponent) == SEEN_CURRENTLY)
+			engaging = ally;
+	}
+	if (!engaging)
+		return AI_ACTION_NONE;
+
+	SetAIRouteThreat(soldier, threat, level);
+	const INT8 directions[] = {AI_ACTION_FLANK_LEFT, AI_ACTION_FLANK_RIGHT};
+	INT8 chosenAction = AI_ACTION_NONE;
+	INT32 chosenGrid = NOWHERE;
+	int bestSeparation = -1;
+	for (const INT8 action : directions)
+	{
+		if (continuing && (action == AI_ACTION_FLANK_LEFT) != (soldier->flags.lastFlankLeft != FALSE))
+			continue;
+
+		const INT32 grid = FindFlankingSpot(soldier, threat, action);
+		if (TileIsOutOfBounds(grid) || !AIHasConcealedFlankLeg(soldier, grid, action))
+			continue;
+
+		const int separation = PythSpacesAway(grid, engaging->sGridNo);
+		if (separation > bestSeparation)
+		{
+			chosenAction = action;
+			chosenGrid = grid;
+			bestSeparation = separation;
+		}
+	}
+
+	if (chosenAction != AI_ACTION_NONE)
+	{
+		if (!continuing)
+		{
+			soldier->numFlanks = 0;
+			soldier->origDir = GetDirectionFromGridNo(threat, soldier);
+			soldier->flags.lastFlankLeft = chosenAction == AI_ACTION_FLANK_LEFT;
+		}
+		soldier->lastFlankSpot = threat;
+		++soldier->numFlanks;
+		soldier->aiData.usActionData = chosenGrid;
+		TraceAIDecision(soldier, "BLACK_FLANK", "choice=%s threat=%d coveringAlly=%d endpoint=%d action=%d",
+			continuing ? "continue_break_contact" : "break_contact", threat, engaging->ubID.i,
+			chosenGrid, chosenAction);
+	}
+	return chosenAction;
+}
+
 INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 {
 	// Taro: a peek that failed to find contact goes back behind cover.
@@ -6265,6 +6355,20 @@ INT16 ubMinAPCost;
 	// Taro: use a workable firing lane once we have meaningful protection.
 	const bool protectedShot = ubBestAttackAction == AI_ACTION_FIRE_GUN &&
 		currentProjectileExposure >= 0 && currentProjectileExposure <= 40;
+	// Taro: a weak shot or an exposed firing position can yield to a covered flank,
+	// as long as a teammate is still engaging this opponent.
+	if (canUseBlackCover && peekReturnAP == 0 && ubCanMove && !gTacticalStatus.fInterruptOccurred &&
+		pSoldier->aiData.bNextAction == AI_ACTION_NONE &&
+		(!protectedShot || BestAttack.ubChanceToReallyHit < 35))
+	{
+		SoldierID flankOpponent = NOBODY;
+		INT8 flankLevel = -1;
+		const INT32 flankThreat = ClosestKnownOpponent(pSoldier, nullptr, &flankLevel, &flankOpponent);
+		const INT8 flankAction = TryBlackBreakContactFlank(pSoldier, flankOpponent, flankThreat, flankLevel);
+		if (flankAction != AI_ACTION_NONE)
+			return flankAction;
+	}
+
 	if (protectedShot)
 		TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=hold_firing_position incoming=%d shotAP=%d",
 			currentProjectileExposure, BestAttack.ubAPCost);

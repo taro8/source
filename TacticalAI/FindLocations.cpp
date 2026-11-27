@@ -2853,7 +2853,7 @@ INT32 FindFlankingSpot(SOLDIERTYPE *pSoldier, INT32 sPos, INT8 bAction )
 }
 
 //sevenfm: new calculation using FindHeigherLevel
-INT32 FindClosestClimbPoint (SOLDIERTYPE *pSoldier, BOOLEAN fClimbUp )
+INT32 FindClosestClimbPoint (SOLDIERTYPE *pSoldier, BOOLEAN fClimbUp, bool sheltered )
 {
 	INT32 sBestSpot = NOWHERE;
 
@@ -2935,6 +2935,9 @@ INT32 FindClosestClimbPoint (SOLDIERTYPE *pSoldier, BOOLEAN fClimbUp )
 					sClimbSpot = NewGridNo( sGridNo, DirectionInc( ubClimbDir));
 					if( WhoIsThere2( sClimbSpot, 1 ) == NOBODY )
 					{
+						if (sheltered && !AIHasShelteredRoofApproach(pSoldier, sGridNo, sClimbSpot))
+							continue;
+
 						// Good climb point.  Is it closer than the previous point?
 						if( TileIsOutOfBounds(sBestSpot) ||
 							GetRangeInCellCoordsFromGridNoDiff( pSoldier->sGridNo , sGridNo ) < GetRangeInCellCoordsFromGridNoDiff( pSoldier->sGridNo , sBestSpot ))
