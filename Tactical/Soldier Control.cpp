@@ -6925,7 +6925,7 @@ void SoldierGotHitVehicle(SOLDIERTYPE *pSoldier, UINT16 bDirection)
 
 }
 
-BOOLEAN SOLDIERTYPE::EVENT_InternalGetNewSoldierPath( INT32 sDestGridNo, UINT16 usMovementAnim, BOOLEAN fFromUI, BOOLEAN fForceRestartAnim )
+BOOLEAN SOLDIERTYPE::EVENT_InternalGetNewSoldierPath( INT32 sDestGridNo, UINT16 usMovementAnim, BOOLEAN fFromUI, BOOLEAN fForceRestartAnim, BOOLEAN fPreparedPath )
 {
 	INT32	iDest;
 	INT32 sNewGridNo;
@@ -7073,6 +7073,13 @@ BOOLEAN SOLDIERTYPE::EVENT_InternalGetNewSoldierPath( INT32 sDestGridNo, UINT16 
 		return(FALSE);
 	}
 
+	// Taro: AI safe movement supplies a validated path through the same animation startup.
+	if ( fPreparedPath )
+	{
+		fContinue = this->pathing.usPathIndex < this->pathing.usPathDataSize &&
+			this->pathing.usPathDataSize <= MAX_PATH_LIST_SIZE;
+	}
+	else
 	{
 		iDest = FindBestPath( this, sDestGridNo, this->pathing.bLevel, usMovementAnim, COPYROUTE, fFlags );
 		fContinue = (iDest != 0);

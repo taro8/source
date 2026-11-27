@@ -642,28 +642,57 @@ namespace
             preference, route.status, goal, stop, number, totalAP, exposedSteps, exposedStops, longestExposure, exposureCost);
     }
 
-    void TraceSafeGroundLeg(SOLDIERTYPE* soldier, RouteVisibilityContext& visibility,
-        int availableAP, UINT16 startingAnimation)
+    // Taro: track arrival separately so a sighting or canceled move can discard the planned stop.
+    struct SafeMovementStop
     {
-        if (!gfTurnBasedAI || soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
-            soldier->pathing.bLevel != 0)
-            return;
+        INT32 grid = NOWHERE;
+        INT8 action = AI_ACTION_NONE;
+        UINT8 stance = ANIM_STAND;
+        bool endTurn = false;
+    };
+
+    SafeMovementStop safeMovementStops[TOTAL_SOLDIERS];
+
+    bool DispatchSafeGroundLeg(SOLDIERTYPE* soldier)
+    {
+        const INT8 action = soldier->aiData.bAction;
+        if (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
+            soldier->ubID.i >= TOTAL_SOLDIERS || soldier->pathing.bLevel != 0 ||
+            soldier->ubQuoteActionID || !TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) ||
+            soldier->flags.fDelayedMovement || soldier->flags.fNoAPToFinishMove ||
+            soldier->bCollapsed || soldier->bReverse || soldier->MercInWater() ||
+            soldier->aiData.bNextAction != AI_ACTION_NONE ||
+            (action != AI_ACTION_SEEK_OPPONENT && action != AI_ACTION_FLANK_LEFT && action != AI_ACTION_FLANK_RIGHT))
+            return false;
+
+        auto& visibility = GetRouteVisibility(soldier);
+        if (visibility.contacts.empty())
+            return false;
 
         const INT32 start = soldier->sGridNo;
-        const INT32 goal = soldier->pathing.sFinalDestination;
+        const INT32 goal = soldier->aiData.usActionData;
+        const int availableAP = soldier->bActionPoints;
+        const UINT16 startingAnimation = soldier->usAnimState;
+        const UINT16 previousMode = soldier->usUIMovementMode;
+        soldier->usUIMovementMode = DetermineMovementMode(soldier, action);
         // Taro: estimate future turns from the soldier's current full-turn AP budget.
         const int futureAP = soldier->bInitialActionPoints > 0 ? soldier->bInitialActionPoints : availableAP;
         const SafeRoute concealed = CalculateSafeGroundRoute(soldier, start, goal, visibility,
             availableAP, futureAP, startingAnimation, false);
-        const SafeRoute progress = CalculateSafeGroundRoute(soldier, start, goal, visibility,
-            availableAP, futureAP, startingAnimation, true);
-        TraceSafeGroundRoute(soldier, concealed, "concealment", goal, availableAP, futureAP);
-        TraceSafeGroundRoute(soldier, progress, "progress", goal, availableAP, futureAP);
-
-        if (concealed.legs.empty())
+        if (AITraceDecisionId(soldier->ubID.i))
         {
-            TraceAIDecision(soldier, "SAFE_LEG", "status=no_feasible_ground_stop goal=%d", goal);
-            return;
+            TraceSafeGroundRoute(soldier, concealed, "concealment", goal, availableAP, futureAP);
+            const SafeRoute progress = CalculateSafeGroundRoute(soldier, start, goal, visibility,
+                availableAP, futureAP, startingAnimation, true);
+            TraceSafeGroundRoute(soldier, progress, "progress", goal, availableAP, futureAP);
+        }
+
+        if (concealed.legs.empty() || concealed.legs.front().tiles.size() < 2 ||
+            concealed.legs.front().tiles.size() > MAX_PATH_LIST_SIZE + 1)
+        {
+            soldier->usUIMovementMode = previousMode;
+            TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_no_usable_leg goal=%d", goal);
+            return false;
         }
 
         const SafeLeg& leg = concealed.legs.front();
@@ -673,13 +702,54 @@ namespace
             leg.movementAP, leg.endStance, leg.stanceAP,
             availableAP - leg.movementAP - leg.stanceAP, static_cast<int>(leg.concealed),
             leg.exposedSteps, leg.longestExposure);
+        // Taro: submit the actual tile sequence through the normal movement initializer.
+        UINT16 directions[MAX_PATH_LIST_SIZE];
+        UINT16 count = 0;
+        auto tile = leg.tiles.rbegin();
+        INT32 previous = *tile++;
+        for (; tile != leg.tiles.rend(); ++tile)
+        {
+            UINT8 direction = 0;
+            while (direction < NUM_WORLD_DIRECTIONS &&
+                NewGridNo(previous, DirectionInc(direction)) != *tile)
+                ++direction;
+            if (direction == NUM_WORLD_DIRECTIONS || !NewOKDestination(soldier, *tile, TRUE, 0))
+            {
+                soldier->usUIMovementMode = previousMode;
+                TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_invalid_step goal=%d tile=%d", goal, *tile);
+                return false;
+            }
+            directions[count++] = direction;
+            previous = *tile;
+        }
+
+        const INT32 stop = leg.tiles.front();
+        auto& path = soldier->pathing;
+        std::memcpy(path.usPathingData, directions, count * sizeof(directions[0]));
+        path.usPathIndex = 0;
+        path.usPathDataSize = count;
+        path.bPathStored = FALSE;
+        soldier->aiData.usActionData = stop;
+        if (!soldier->EVENT_InternalGetNewSoldierPath(stop, soldier->usUIMovementMode, FALSE, FALSE, TRUE))
+        {
+            soldier->aiData.usActionData = goal;
+            soldier->usUIMovementMode = previousMode;
+            path.usPathDataSize = path.usPathIndex = 0;
+            TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_start_failed goal=%d stop=%d", goal, stop);
+            return false;
+        }
+
+        safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), stop != goal};
+        TraceAIDecision(soldier, "SAFE_LEG", "status=applied goal=%d stop=%d steps=%u stance=%d endTurn=%d",
+            goal, stop, static_cast<unsigned>(count), leg.endStance, static_cast<int>(stop != goal));
         int step = 0;
-        for (auto tile = leg.tiles.rbegin(); tile != leg.tiles.rend(); ++tile)
-            TraceAIDecision(soldier, "SAFE_LEG_TILE", "step=%d tile=%d", step++, *tile);
+        for (auto planned = leg.tiles.rbegin(); planned != leg.tiles.rend(); ++planned)
+            TraceAIDecision(soldier, "SAFE_LEG_TILE", "step=%d tile=%d", step++, *planned);
+        return true;
     }
 
     // Taro: read the movement path already prepared by NewDest without replanning.
-    void TraceAIRouteVisibility(SOLDIERTYPE* soldier, int startingAP, UINT16 startingAnimation)
+    void TraceAIRouteVisibility(SOLDIERTYPE* soldier, int startingAP, UINT16 startingAnimation, bool safeLeg)
     {
         const unsigned id = soldier->ubID.i;
         if (!AITraceDecisionId(id))
@@ -700,8 +770,6 @@ namespace
         for (const RouteContact& contact : visibility.contacts)
             TraceAIDecision(soldier, "ROUTE_CONTACT", "target=%d threatGrid=%d threatLevel=%d knowledge=%d",
                 contact.id, contact.grid, contact.level, contact.knowledge);
-
-        TraceSafeGroundLeg(soldier, visibility, startingAP, startingAnimation);
 
         RouteTraceThreat threat = routeTraceThreats[id];
         if (TileIsOutOfBounds(threat.grid) || threat.level < 0 || threat.level > 1)
@@ -776,8 +844,8 @@ namespace
 
         const int startDistance = PythSpacesAway(startGrid, threat.grid);
         TraceAIDecision(soldier, "ROUTE_CANDIDATE",
-            "option=stock tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=%d exposedSteps=%d longestExposure=%d endpointVisible=%d",
-            endpoint, step, estimatedAP, startingAP - estimatedAP, startDistance - PythSpacesAway(endpoint, threat.grid),
+            "option=%s tile=%d steps=%d movementAP=%d apLeft=%d threatProgress=%d firstVisible=%d exposedSteps=%d longestExposure=%d endpointVisible=%d",
+            safeLeg ? "safe_leg" : "stock", endpoint, step, estimatedAP, startingAP - estimatedAP, startDistance - PythSpacesAway(endpoint, threat.grid),
             firstVisible, visibleSteps, longestExposure, static_cast<int>(visible));
         if (alternative == NOWHERE)
         {
@@ -790,7 +858,7 @@ namespace
             alternative, alternativeSteps, alternativeAP, startingAP - alternativeAP,
             startDistance - PythSpacesAway(alternative, threat.grid));
         // Taro: an unseen waypoint can still be exposed ground, so visibility alone cannot recommend a stop.
-        TraceAIDecision(soldier, "ROUTE_COMPARE", "status=visibility_only stockEndpointVisible=%d waypointCover=unmeasured",
+        TraceAIDecision(soldier, "ROUTE_COMPARE", "status=visibility_only endpointVisible=%d waypointCover=unmeasured",
             static_cast<int>(visible));
     }
 
@@ -1574,6 +1642,10 @@ void TraceAITeamTurn(UINT8 team)
 
 void EndAIGuysTurn( SOLDIERTYPE *pSoldier )
 {
+    // Taro: the next turn starts with a fresh route and threat snapshot.
+    if (pSoldier->ubID.i < TOTAL_SOLDIERS)
+        safeMovementStops[pSoldier->ubID.i] = {};
+
 	if (gfTurnBasedAI)
 	{
 		if (gTacticalStatus.uiFlags & PLAYER_TEAM_DEAD)
@@ -2024,6 +2096,36 @@ void FreeUpNPCFromRoofClimb(SOLDIERTYPE *pSoldier )
 
 void ActionDone(SOLDIERTYPE *pSoldier)
 {
+    // Taro: spend reserved stance AP only when the planned stop was actually reached.
+    if (pSoldier->ubID.i < TOTAL_SOLDIERS)
+    {
+        auto& pending = safeMovementStops[pSoldier->ubID.i];
+        const SafeMovementStop stop = pending;
+        pending = {};
+        if (stop.grid == pSoldier->sGridNo && stop.action == pSoldier->aiData.bAction &&
+            pSoldier->aiData.bNewSituation != IS_NEW_SITUATION && gfTurnBasedAI &&
+            pSoldier->aiData.bNextAction == AI_ACTION_NONE)
+        {
+            if (stop.action != AI_ACTION_CHANGE_STANCE &&
+                gAnimControl[pSoldier->usAnimState].ubEndHeight != stop.stance &&
+                IsValidStance(pSoldier, stop.stance))
+            {
+                const int stanceAP = GetAPsToChangeStance(pSoldier, stop.stance);
+                if (stanceAP <= pSoldier->bActionPoints)
+                {
+                    pSoldier->aiData.bNextAction = AI_ACTION_CHANGE_STANCE;
+                    pSoldier->aiData.usNextActionData = stop.stance;
+                    pending = {stop.grid, AI_ACTION_CHANGE_STANCE, stop.stance, stop.endTurn};
+                }
+            }
+            if (pending.action == AI_ACTION_NONE && stop.endTurn)
+            {
+                pSoldier->aiData.bNextAction = AI_ACTION_END_TURN;
+                pSoldier->aiData.usNextActionData = NOWHERE;
+            }
+        }
+    }
+
 	// if an action is currently selected
 	if (pSoldier->aiData.bAction != AI_ACTION_NONE)
 	{
@@ -2184,6 +2286,15 @@ void CancelAIAction(SOLDIERTYPE *pSoldier, UINT8 ubForce)
 		DebugAI (tempstr);
 	}
 #endif
+
+	// Taro: cancel a pending safe stop or its queued stance when the situation changes.
+	if (pSoldier->ubID.i < TOTAL_SOLDIERS)
+	{
+		auto& stop = safeMovementStops[pSoldier->ubID.i];
+		if (stop.action == AI_ACTION_CHANGE_STANCE && pSoldier->aiData.bNextAction == AI_ACTION_CHANGE_STANCE)
+			pSoldier->aiData.bNextAction = AI_ACTION_NONE;
+		stop = {};
+	}
 
 	DebugAI(AI_MSG_INFO, pSoldier, String("CancelAIAction"));
 
@@ -2806,6 +2917,16 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
             // NPC->pathing.sDestination (path got blocked, someone is now standing at that
             // gridno, etc.)  So we gotta check again that the->pathing.sDestination's legal!
 
+            // Taro: use the first safe leg for enemy seek and flank movement.
+            const int routeStartingAP = pSoldier->bActionPoints;
+            const UINT16 routeStartingAnimation = pSoldier->usAnimState;
+            if (DispatchSafeGroundLeg(pSoldier))
+            {
+                TraceAIRouteVisibility(pSoldier, routeStartingAP, routeStartingAnimation, true);
+                pSoldier->pathing.sBlackList = NOWHERE;
+                break;
+            }
+
             // optimization - Ian (if up-to-date path is known, do not check again)
             if (!pSoldier->pathing.bPathStored)
             {			
@@ -2897,9 +3018,6 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
                 break;
             }
 
-            // Taro: NewDest can spend AP starting movement, so capture the pre-move budget.
-            const int routeStartingAP = pSoldier->bActionPoints;
-            const UINT16 routeStartingAnimation = pSoldier->usAnimState;
             {
                 // Taro: use the same visibility penalty if execution needs to plot the route again.
                 const ScopedAIPathExposure exposure(pSoldier, pSoldier->aiData.bAction);
@@ -2936,7 +3054,7 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
             }
 
             // Taro: log visibility along the route that the engine accepted.
-            TraceAIRouteVisibility(pSoldier, routeStartingAP, routeStartingAnimation);
+            TraceAIRouteVisibility(pSoldier, routeStartingAP, routeStartingAnimation, false);
 
             // cancel any old black-listed gridno, got a valid new->pathing.sDestination
             pSoldier->pathing.sBlackList = NOWHERE;
