@@ -245,6 +245,97 @@ namespace
     RouteTraceThreat routeTraceThreats[TOTAL_SOLDIERS];
     thread_local const SOLDIERTYPE* exposurePathSoldier = nullptr;
 
+    // Taro: snapshot every known hostile position for this decision. Only contact
+    // records supply positions. The live roster supplies identity and allegiance.
+    struct RouteContact
+    {
+        INT32 grid;
+        INT8 level;
+        int id;
+        int knowledge;
+    };
+
+    struct RouteVisibilityContext
+    {
+        const SOLDIERTYPE* owner = nullptr;
+        int range = 0;
+        std::vector<RouteContact> contacts;
+        std::unordered_map<unsigned long long, int> visibleCounts;
+
+        int CountVisible(INT32 grid, INT8 level, int stance)
+        {
+            const auto key = (static_cast<unsigned long long>(grid) << 16) |
+                (static_cast<unsigned long long>(static_cast<UINT8>(level)) << 8) |
+                static_cast<UINT8>(stance);
+            const auto cached = visibleCounts.find(key);
+            if (cached != visibleCounts.end())
+                return cached->second;
+
+            const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
+                (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+            const int x = grid % WORLD_COLS;
+            const int y = grid / WORLD_COLS;
+            int count = 0;
+            for (const RouteContact& contact : contacts)
+            {
+                if (grid == contact.grid && level == contact.level)
+                {
+                    ++count;
+                    continue;
+                }
+                if (range <= 0 || std::abs(x - contact.grid % WORLD_COLS) > range ||
+                    std::abs(y - contact.grid / WORLD_COLS) > range)
+                    continue;
+                if (LocationToLocationLineOfSightTest(contact.grid, contact.level, grid, level,
+                    TRUE, range, STANDING_LOS_POS, height) != 0)
+                    ++count;
+            }
+            visibleCounts.emplace(key, count);
+            return count;
+        }
+    };
+
+    thread_local RouteVisibilityContext routeVisibility;
+
+    RouteVisibilityContext& GetRouteVisibility(SOLDIERTYPE* soldier)
+    {
+        if (routeVisibility.owner == soldier)
+            return routeVisibility;
+
+        routeVisibility.owner = soldier;
+        routeVisibility.range = PredictedRouteSightRange();
+        routeVisibility.contacts.clear();
+        routeVisibility.visibleCounts.clear();
+
+        const RouteTraceThreat& disturbance = routeTraceThreats[soldier->ubID.i];
+        bool disturbanceAlreadyCovered = false;
+        for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+        {
+            SOLDIERTYPE* opponent = MercSlots[slot];
+            if (!opponent || opponent->bSide == soldier->bSide || CONSIDERED_NEUTRAL(soldier, opponent))
+                continue;
+
+            const INT8 knowledge = Knowledge(soldier, opponent->ubID);
+            if (knowledge == NOT_HEARD_OR_SEEN)
+                continue;
+
+            const INT32 grid = KnownLocation(soldier, opponent->ubID);
+            const INT8 level = KnownLevel(soldier, opponent->ubID);
+            if (TileIsOutOfBounds(grid) || level < 0 || level > 1)
+                continue;
+
+            routeVisibility.contacts.push_back({grid, level, static_cast<int>(opponent->ubID.i), knowledge});
+            if (grid == disturbance.grid && level == disturbance.level)
+                disturbanceAlreadyCovered = true;
+        }
+
+        if (!disturbanceAlreadyCovered && !TileIsOutOfBounds(disturbance.grid) &&
+            disturbance.level >= 0 && disturbance.level <= 1)
+            routeVisibility.contacts.push_back({disturbance.grid, disturbance.level, -1, NOT_HEARD_OR_SEEN});
+
+        return routeVisibility;
+    }
+
     int ReadAITraceSoldier()
     {
         const char* value = std::getenv("JA2_AI_TRACE_SOLDIER");
@@ -322,10 +413,12 @@ namespace
         int exposedSteps = 0;
         int longestExposure = 0;
         int endingExposure = 0;
+        int exposureCost = 0;
+        int stopVisibleContacts = 0;
         bool concealed = false;
     };
 
-    SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, const RouteTraceThreat& threat,
+    SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, RouteVisibilityContext& visibility,
         int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure)
     {
 
@@ -335,6 +428,7 @@ namespace
             INT32 parent = NOWHERE;
             int ap = 0;
             int exposed = 0;
+            int exposureCost = 0;
             int streak = 0;
             int longest = 0;
             bool closed = false;
@@ -346,15 +440,7 @@ namespace
 
         const UINT16 mode = soldier->usUIMovementMode;
         const auto movementStance = gAnimControl[mode].ubHeight;
-        const int range = PredictedRouteSightRange();
-        const auto visibleFromThreat = [&](INT32 grid, int stance)
-        {
-            const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
-                (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
-            return (grid == threat.grid && threat.level == 0) ||
-                (range > 0 && LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, 0,
-                    TRUE, range, STANDING_LOS_POS, height) != 0);
-        };
+
 
 
         const int crouchAP = GetAPsCrouch(soldier, TRUE);
@@ -377,7 +463,7 @@ namespace
         pending.emplace(0, start);
         SafeLeg best;
         INT32 bestGrid = NOWHERE;
-        std::tuple<int, int, int, int, int> bestRank;
+        std::tuple<int, int, int, int, int, int> bestRank;
 
         while (!pending.empty())
         {
@@ -401,17 +487,18 @@ namespace
                     if (totalAP > availableAP)
                         continue;
 
-                    const bool concealed = !visibleFromThreat(grid, stances[stanceIndex]);
+                    const int stopVisibleContacts = visibility.CountVisible(grid, 0, stances[stanceIndex]);
+                    const bool concealed = stopVisibleContacts == 0;
                     const int endingExposure = concealed ? 0 : max(1, current.streak);
                     const int longestExposure = max(current.longest, endingExposure);
 
                     // Taro: prefer concealed stops. If a stop must be visible, make progress
                     // instead of stretching the same exposed crossing across several turns.
                     const auto rank = preferProgress
-                        ? std::make_tuple(distance, totalAP, static_cast<int>(!concealed), longestExposure, current.exposed)
+                        ? std::make_tuple(distance, totalAP, stopVisibleContacts, current.exposureCost, longestExposure, current.exposed)
                         : (concealed
-                            ? std::make_tuple(0, longestExposure, current.exposed, distance, totalAP)
-                            : std::make_tuple(1, distance, longestExposure, current.exposed, totalAP));
+                            ? std::make_tuple(0, 0, current.exposureCost, longestExposure, distance, totalAP)
+                            : std::make_tuple(1, stopVisibleContacts, distance, current.exposureCost, longestExposure, totalAP));
                     if (bestGrid != NOWHERE && bestRank <= rank)
                         continue;
 
@@ -423,6 +510,8 @@ namespace
                     best.exposedSteps = current.exposed;
                     best.longestExposure = longestExposure;
                     best.endingExposure = endingExposure;
+                    best.exposureCost = current.exposureCost;
+                    best.stopVisibleContacts = stopVisibleContacts;
                     best.concealed = concealed;
                 }
             }
@@ -447,14 +536,16 @@ namespace
                 if (candidate.closed)
                     continue;
 
-                const bool visible = visibleFromThreat(next, movementStance);
+                const int visibleContacts = visibility.CountVisible(next, 0, movementStance);
+                const bool visible = visibleContacts > 0;
                 const int streak = visible ? current.streak + 1 : 0;
-                const int score = current.score + stepAP + (preferProgress ? 0 : streak);
+                const int exposureCost = AIPathExposureCost(streak, visibleContacts);
+                const int score = current.score + stepAP + (preferProgress ? 0 : exposureCost);
                 if (score >= candidate.score)
                     continue;
 
                 candidate = {score, grid, current.ap + stepAP, current.exposed + static_cast<int>(visible),
-                    streak, max(current.longest, streak), false};
+                    current.exposureCost + exposureCost, streak, max(current.longest, streak), false};
                 pending.emplace(score, next);
             }
         }
@@ -472,7 +563,7 @@ namespace
     };
 
     SafeRoute CalculateSafeGroundRoute(SOLDIERTYPE* soldier, INT32 start, INT32 goal,
-        const RouteTraceThreat& threat, int firstTurnAP, int futureTurnAP, UINT16 startingAnimation,
+        RouteVisibilityContext& visibility, int firstTurnAP, int futureTurnAP, UINT16 startingAnimation,
         bool preferProgress)
     {
         constexpr unsigned maxLegs = 20;
@@ -481,7 +572,7 @@ namespace
         for (unsigned index = 0; index < maxLegs && start != goal; ++index)
         {
             const int availableAP = index == 0 ? firstTurnAP : futureTurnAP;
-            SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, threat, availableAP,
+            SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, visibility, availableAP,
                 startingAnimation, preferProgress, incomingExposure);
             if (leg.tiles.empty())
             {
@@ -506,6 +597,7 @@ namespace
         int totalAP = 0;
         int exposedSteps = 0;
         int exposedStops = 0;
+        int exposureCost = 0;
         int longestExposure = 0;
         INT32 stop = soldier->sGridNo;
         unsigned number = 0;
@@ -519,6 +611,7 @@ namespace
             totalAP += legAP;
             exposedSteps += leg.exposedSteps;
             exposedStops += static_cast<int>(!leg.concealed);
+            exposureCost += leg.exposureCost;
             longestExposure = max(longestExposure, leg.longestExposure);
             stop = leg.tiles.front();
 
@@ -530,19 +623,19 @@ namespace
                 tiles += std::to_string(*tile);
             }
             TraceAIDecision(soldier, "SAFE_ROUTE_LEG",
-                "preference=%s leg=%u from=%d stop=%d budget=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d exposureIn=%d exposureOut=%d tiles=%s",
+                "preference=%s leg=%u from=%d stop=%d budget=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d exposureIn=%d exposureOut=%d exposureCost=%d stopVisibleContacts=%d tiles=%s",
                 preference, number, leg.tiles.back(), stop, budget, leg.movementAP, leg.endStance,
                 leg.stanceAP, budget - legAP, static_cast<int>(leg.concealed),
-                leg.exposedSteps, leg.longestExposure, incomingExposure, leg.endingExposure, tiles.c_str());
+                leg.exposedSteps, leg.longestExposure, incomingExposure, leg.endingExposure, leg.exposureCost, leg.stopVisibleContacts, tiles.c_str());
             incomingExposure = leg.endingExposure;
         }
 
         TraceAIDecision(soldier, "SAFE_ROUTE",
-            "preference=%s status=%s goal=%d stop=%d legs=%u totalAP=%d exposedSteps=%d exposedStops=%d longestExposure=%d projectileCover=unmeasured",
-            preference, route.status, goal, stop, number, totalAP, exposedSteps, exposedStops, longestExposure);
+            "preference=%s status=%s goal=%d stop=%d legs=%u totalAP=%d exposedSteps=%d exposedStops=%d longestExposure=%d exposureCost=%d projectileCover=unmeasured",
+            preference, route.status, goal, stop, number, totalAP, exposedSteps, exposedStops, longestExposure, exposureCost);
     }
 
-    void TraceSafeGroundLeg(SOLDIERTYPE* soldier, const RouteTraceThreat& threat,
+    void TraceSafeGroundLeg(SOLDIERTYPE* soldier, RouteVisibilityContext& visibility,
         int availableAP, UINT16 startingAnimation)
     {
         if (!gfTurnBasedAI || soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
@@ -553,9 +646,9 @@ namespace
         const INT32 goal = soldier->pathing.sFinalDestination;
         // Taro: estimate future turns from the soldier's current full-turn AP budget.
         const int futureAP = soldier->bInitialActionPoints > 0 ? soldier->bInitialActionPoints : availableAP;
-        const SafeRoute concealed = CalculateSafeGroundRoute(soldier, start, goal, threat,
+        const SafeRoute concealed = CalculateSafeGroundRoute(soldier, start, goal, visibility,
             availableAP, futureAP, startingAnimation, false);
-        const SafeRoute progress = CalculateSafeGroundRoute(soldier, start, goal, threat,
+        const SafeRoute progress = CalculateSafeGroundRoute(soldier, start, goal, visibility,
             availableAP, futureAP, startingAnimation, true);
         TraceSafeGroundRoute(soldier, concealed, "concealment", goal, availableAP, futureAP);
         TraceSafeGroundRoute(soldier, progress, "progress", goal, availableAP, futureAP);
@@ -589,19 +682,26 @@ namespace
         if (action != AI_ACTION_SEEK_OPPONENT && action != AI_ACTION_FLANK_LEFT && action != AI_ACTION_FLANK_RIGHT)
             return;
 
-        const RouteTraceThreat& threat = routeTraceThreats[id];
-        if (TileIsOutOfBounds(threat.grid) || threat.level < 0 || threat.level > 1)
+        auto& visibility = GetRouteVisibility(soldier);
+        if (visibility.contacts.empty())
         {
             TraceAIDecision(soldier, "ROUTE_VIS", "status=no_disturbance action=%d", action);
             return;
         }
 
-        TraceSafeGroundLeg(soldier, threat, startingAP, startingAnimation);
+        // Taro: log the complete snapshot once, with the per-tile count on ROUTE_VIS.
+        for (const RouteContact& contact : visibility.contacts)
+            TraceAIDecision(soldier, "ROUTE_CONTACT", "target=%d threatGrid=%d threatLevel=%d knowledge=%d",
+                contact.id, contact.grid, contact.level, contact.knowledge);
 
-        const int sightRange = PredictedRouteSightRange();
+        TraceSafeGroundLeg(soldier, visibility, startingAP, startingAnimation);
+
+        RouteTraceThreat threat = routeTraceThreats[id];
+        if (TileIsOutOfBounds(threat.grid) || threat.level < 0 || threat.level > 1)
+            threat = {visibility.contacts.front().grid, visibility.contacts.front().level};
+
+        const int sightRange = visibility.range;
         const auto height = gAnimControl[soldier->usUIMovementMode].ubHeight;
-        const FLOAT targetHeight = height == ANIM_PRONE ? PRONE_LOS_POS :
-            (height == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
         const auto& path = soldier->pathing;
         INT32 grid = soldier->sGridNo;
         // Taro: compare the dispatched route with an earlier reachable stop on it.
@@ -620,9 +720,8 @@ namespace
         bool visible = false;
         for (unsigned index = path.usPathIndex; ; ++index)
         {
-            visible = (grid == threat.grid && path.bLevel == threat.level) ||
-                (sightRange > 0 && LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, path.bLevel,
-                    TRUE, sightRange, STANDING_LOS_POS, targetHeight) != 0);
+            const int visibleContacts = visibility.CountVisible(grid, path.bLevel, height);
+            visible = visibleContacts > 0;
             if (visible && firstVisible == NOWHERE)
                 firstVisible = grid;
             if (visible && step > 0)
@@ -643,9 +742,9 @@ namespace
             }
 
             TraceAIDecision(soldier, "ROUTE_VIS",
-                "action=%d step=%d tile=%d endpoint=%d threat=%d threatLevel=%d range=%d moveMode=%d visible=%d estimatedAP=%d",
+                "action=%d step=%d tile=%d endpoint=%d threat=%d threatLevel=%d range=%d moveMode=%d visible=%d estimatedAP=%d visibleContacts=%d",
                 action, step, grid, endpoint, static_cast<int>(threat.grid), threat.level, sightRange,
-                static_cast<int>(soldier->usUIMovementMode), static_cast<int>(visible), estimatedAP);
+                static_cast<int>(soldier->usUIMovementMode), static_cast<int>(visible), estimatedAP, visibleContacts);
 
             if (grid == path.sFinalDestination || index >= path.usPathDataSize || index >= MAX_PATH_LIST_SIZE ||
                 path.usPathingData[index] >= NUM_WORLD_DIRECTIONS)
@@ -711,7 +810,12 @@ namespace
 void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level)
 {
     if (soldier->ubID.i < TOTAL_SOLDIERS)
-        routeTraceThreats[soldier->ubID.i] = {grid, level};
+    {
+        auto& previousThreat = routeTraceThreats[soldier->ubID.i];
+        if (routeVisibility.owner == soldier && (previousThreat.grid != grid || previousThreat.level != level))
+            routeVisibility.owner = nullptr;
+        previousThreat = {grid, level};
+    }
 }
 
 ScopedAIPathExposure::ScopedAIPathExposure(const SOLDIERTYPE* soldier, INT8 action, INT32 planningGoal)
@@ -729,22 +833,12 @@ ScopedAIPathExposure::~ScopedAIPathExposure()
     exposurePathSoldier = previous;
 }
 
-bool AIPathTileVisible(const SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT16 movementMode)
+int AIPathVisibleContactCount(SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT16 movementMode)
 {
     if (soldier != exposurePathSoldier)
-        return false;
+        return 0;
 
-    const RouteTraceThreat& threat = routeTraceThreats[soldier->ubID.i];
-    if (TileIsOutOfBounds(threat.grid) || threat.level < 0 || threat.level > 1)
-        return false;
-
-    const int range = PredictedRouteSightRange();
-    const auto height = gAnimControl[movementMode].ubHeight;
-    const FLOAT targetHeight = height == ANIM_PRONE ? PRONE_LOS_POS :
-        (height == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
-    return (grid == threat.grid && level == threat.level) ||
-        (range > 0 && LocationToLocationLineOfSightTest(threat.grid, threat.level, grid, level,
-            TRUE, range, STANDING_LOS_POS, targetHeight) != 0);
+    return GetRouteVisibility(soldier).CountVisible(grid, level, gAnimControl[movementMode].ubHeight);
 }
 
 void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* format, ...)
@@ -780,6 +874,7 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
 void TraceAILoadedSave(int slot)
 {
     // Taro: remembered route goals belong to the current loaded battle.
+    routeVisibility.owner = nullptr;
     for (auto& threat : routeTraceThreats)
         threat = {};
 
@@ -2245,6 +2340,7 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
         if (traceSoldierId < TOTAL_SOLDIERS)
         {
             // Taro: re-evaluate the threat on each fresh action decision.
+            routeVisibility.owner = nullptr;
             routeTraceThreats[traceSoldierId] = {};
             if (AITraceSoldier() == TraceAllSoldiers || AITraceSoldier() == static_cast<int>(traceSoldierId))
                 traceDecisionBySoldier[traceSoldierId] = ++traceDecisionSequence;

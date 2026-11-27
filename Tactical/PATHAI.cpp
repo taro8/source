@@ -1148,10 +1148,13 @@ void AStarPathfinder::ExecuteAStarLogic()
 		}
 
 		INT16 AStarG = baseGCost + movementG;
-		// Taro: consecutive visible steps increase route cost independently of AP.
-		const UINT8 exposureStreak = NextRouteExposureStreak(AStarData[ParentNode].routeExposureStreak,
-			!fCopyReachable && AIPathTileVisible(pSoldier, CurrentNode, onRooftop, movementMode));
-		const int routeExposureCost = AStarData[ParentNode].routeExposureCost + exposureStreak;
+		// Taro: each contact contributes to the cost of a visible step.
+		const int visibleContacts = fCopyReachable ? 0 :
+			AIPathVisibleContactCount(pSoldier, CurrentNode, onRooftop, movementMode);
+		const UINT8 exposureStreak = NextRouteExposureStreak(
+			AStarData[ParentNode].routeExposureStreak, visibleContacts > 0);
+		const int routeExposureCost = AStarData[ParentNode].routeExposureCost +
+			AIPathExposureCost(exposureStreak, visibleContacts);
 		//if the node is more costly in this path than in another open path, continue
 		if (GetAStarStatus(CurrentNode) == AStar_Open
 			&& AStarG + routeExposureCost >= GetAStarG(CurrentNode) + AStarData[CurrentNode].routeExposureCost)
@@ -3564,11 +3567,13 @@ if(!GridNoOnVisibleWorldTile(iDestination))
 				}
 			}
 
-			// Taro: make continuous exposure cost more than isolated visible steps.
-			const UINT8 exposureStreak = NextRouteExposureStreak(trailTree[sCurPathNdx].routeExposureStreak,
-				bCopy == COPYROUTE && AIPathTileVisible(s, newLoc, bLevel, usMovementMode));
+			// Taro: each contact contributes to the cost of a visible step.
+			const int visibleContacts = bCopy == COPYROUTE ?
+				AIPathVisibleContactCount(s, newLoc, bLevel, usMovementMode) : 0;
+			const UINT8 exposureStreak = NextRouteExposureStreak(
+				trailTree[sCurPathNdx].routeExposureStreak, visibleContacts > 0);
 
-			newTotCost = curCost + nextCost + exposureStreak;
+			newTotCost = curCost + nextCost + AIPathExposureCost(exposureStreak, visibleContacts);
 
 			// have we found a path to the current location that
 			// costs less than the best so far to the same location?

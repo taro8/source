@@ -210,7 +210,13 @@ public:
 private:
     const SOLDIERTYPE* previous;
 };
-bool AIPathTileVisible(const SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT16 movementMode);
+int AIPathVisibleContactCount(SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT16 movementMode);
+// Taro: stack overlapping sightlines within the per-tile exposure penalty cap.
+inline int AIPathExposureCost(int streak, int visibleContacts)
+{
+    const int cost = streak * visibleContacts;
+    return cost < 60 ? cost : 60;
+}
 void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     INT32 targetGrid, INT8 targetLevel, INT8 previous);
 
