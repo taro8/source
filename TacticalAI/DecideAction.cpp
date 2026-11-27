@@ -4111,19 +4111,10 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 								fOvercrowded = TRUE;
 							}
 							
-							// Taro: once two allies are flanking this contact, use armed infantry
-							// to maintain pressure from the direct approach.
-							if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
-								IS_MERC_BODY_TYPE(pSoldier) && !fClimb && pSoldier->pathing.bLevel == 0 &&
-								disturbanceLevel >= 0 && disturbanceLevel <= 1 &&
-								!Water(pSoldier->sGridNo, pSoldier->pathing.bLevel) &&
-								pSoldier->inv[HANDPOS].exists() &&
-								Item[pSoldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
-								FindAIUsableObjClass(pSoldier, IC_GUN) == HANDPOS &&
-								CountFriendsFlankSameSpot(pSoldier, sClosestDisturbance) >= 2)
+							// Taro: give the direct approach to the soldier assigned to this contact.
+							if (!fClimb && AssignAIAdvanceToContact(pSoldier, sClosestDisturbance, disturbanceLevel))
 							{
 								pSoldier->aiData.fAIFlags |= AI_CAUTIOUS;
-								SetAIAdvanceToContact(pSoldier);
 								TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen role=advance_to_contact score=%d", bSeekPts);
 								return AI_ACTION_SEEK_OPPONENT;
 							}

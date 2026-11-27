@@ -1,4 +1,5 @@
 #include "sgp.h"
+#include <algorithm>
 #include "ai.h"
 #include "Isometric Utils.h"
 #include "Overhead.h"
@@ -252,6 +253,64 @@ namespace
         bool advanceToContact = false;
     };
     RouteTraceThreat routeTraceThreats[TOTAL_SOLDIERS];
+
+    // Taro: keep direct-approach assignments across turns and while the owners are firing.
+    struct AdvanceOwner
+    {
+        int id;
+        int holds = 0;
+    };
+
+    struct AdvanceAssignment
+    {
+        INT32 grid;
+        INT8 level;
+        int contact;
+        std::vector<AdvanceOwner> owners;
+        int failedOwner = -1;
+    };
+
+    std::vector<AdvanceAssignment> advanceAssignments;
+    int advanceSectorX = 0;
+    int advanceSectorY = 0;
+    int advanceSectorZ = -1;
+
+    bool CanJoinAdvanceGroup(SOLDIERTYPE* soldier)
+    {
+        return soldier && soldier->bActive && soldier->bInSector && soldier->bTeam == ENEMY_TEAM &&
+            IS_MERC_BODY_TYPE(soldier) && soldier->stats.bLife >= OKLIFE && !soldier->bCollapsed &&
+            !soldier->IsZombie() && soldier->pathing.bLevel == 0 &&
+            soldier->aiData.bAlertStatus >= STATUS_RED && soldier->aiData.bAIMorale != MORALE_HOPELESS &&
+            soldier->aiData.bOrders != STATIONARY && soldier->aiData.bOrders != ONGUARD &&
+            soldier->aiData.bOrders != SNIPER &&
+            !soldier->ubQuoteActionID && TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) &&
+            !soldier->MercInWater() &&
+            soldier->inv[HANDPOS].exists() &&
+            Item[soldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
+            FindAIUsableObjClass(soldier, IC_GUN) == HANDPOS;
+    }
+
+    void RecordAdvanceLegResult(SOLDIERTYPE* soldier, bool dispatched)
+    {
+        for (auto& assignment : advanceAssignments)
+        {
+            const int id = soldier->ubID.i;
+            const auto owner = std::find_if(assignment.owners.begin(), assignment.owners.end(),
+                [id](const AdvanceOwner& entry) { return entry.id == id; });
+            if (owner == assignment.owners.end())
+                continue;
+
+            if (dispatched)
+                owner->holds = 0;
+            else if (++owner->holds >= 2)
+            {
+                assignment.failedOwner = id;
+                assignment.owners.erase(owner);
+                TraceAIDecision(soldier, "ADVANCE_ASSIGN", "status=released reason=repeated_hold threat=%d", assignment.grid);
+            }
+            return;
+        }
+    }
     thread_local const SOLDIERTYPE* exposurePathSoldier = nullptr;
 
     // Taro: snapshot every known hostile position for this decision. Only contact
@@ -818,6 +877,7 @@ namespace
         const auto holdAdvance = [&]()
         {
             TraceAIDecision(soldier, "ADVANCE_CONTACT", "status=hold goal=%d potentialShotReserveAP=%d", goal, reserveAP);
+            RecordAdvanceLegResult(soldier, false);
             ActionDone(soldier);
             EndAIGuysTurn(soldier);
             return true;
@@ -887,10 +947,13 @@ namespace
         const bool endTurn = advance ? !leg.contactView : stop != goal;
         safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), endTurn};
         if (advance)
+        {
+            RecordAdvanceLegResult(soldier, true);
             TraceAIDecision(soldier, "ADVANCE_CONTACT",
                 "status=applied threat=%d stop=%d contactView=%d reserveAP=%d plannedAPLeft=%d endTurn=%d",
                 threat.grid, stop, static_cast<int>(leg.contactView), leg.attackReserveAP,
                 availableAP - leg.movementAP - leg.stanceAP, static_cast<int>(endTurn));
+        }
         TraceAIDecision(soldier, "SAFE_LEG", "status=applied goal=%d stop=%d steps=%u stance=%d endTurn=%d",
             goal, stop, static_cast<unsigned>(count), leg.endStance, static_cast<int>(endTurn));
         int step = 0;
@@ -1053,12 +1116,139 @@ namespace
     }
 }
 
-// Taro: scope route exposure to the current soldier's turn-based movement.
-// Taro: attach this movement role to the current decision's threat.
-void SetAIAdvanceToContact(const SOLDIERTYPE* soldier)
+// Taro: elect the closest eligible rifleman who knows this contact.
+bool AssignAIAdvanceToContact(SOLDIERTYPE* soldier, INT32 threatGrid, INT8 threatLevel)
 {
-    if (soldier->ubID.i < TOTAL_SOLDIERS)
-        routeTraceThreats[soldier->ubID.i].advanceToContact = true;
+    if (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM ||
+        soldier->ubID.i >= TOTAL_SOLDIERS || TileIsOutOfBounds(threatGrid) ||
+        threatLevel < 0 || threatLevel > 1)
+        return false;
+
+    if (advanceSectorX != gWorldSectorX || advanceSectorY != gWorldSectorY || advanceSectorZ != gbWorldSectorZ)
+    {
+        advanceAssignments.clear();
+        advanceSectorX = gWorldSectorX;
+        advanceSectorY = gWorldSectorY;
+        advanceSectorZ = gbWorldSectorZ;
+    }
+
+    int contactId = -1;
+    for (const auto& contact : GetRouteVisibility(soldier).contacts)
+    {
+        if (contact.id >= 0 && contact.grid == threatGrid && contact.level == threatLevel)
+        {
+            contactId = contact.id;
+            break;
+        }
+    }
+
+    const auto sameContact = [&](const AdvanceAssignment& candidate)
+    {
+        if (contactId >= 0 && candidate.contact >= 0)
+            return contactId == candidate.contact;
+        return candidate.grid == threatGrid && candidate.level == threatLevel;
+    };
+    const int soldierId = soldier->ubID.i;
+    const auto isSoldier = [soldierId](const AdvanceOwner& owner) { return owner.id == soldierId; };
+    for (auto& previous : advanceAssignments)
+    {
+        if (sameContact(previous))
+            continue;
+
+        const auto owner = std::find_if(previous.owners.begin(), previous.owners.end(), isSoldier);
+        if (owner != previous.owners.end())
+        {
+            previous.owners.erase(owner);
+            TraceAIDecision(soldier, "ADVANCE_ASSIGN", "status=released reason=contact_changed threat=%d", previous.grid);
+        }
+    }
+    auto assignment = std::find_if(advanceAssignments.begin(), advanceAssignments.end(), sameContact);
+    if (assignment == advanceAssignments.end())
+    {
+        advanceAssignments.push_back({threatGrid, threatLevel, contactId, {}});
+        assignment = advanceAssignments.end() - 1;
+    }
+    assignment->grid = threatGrid;
+    assignment->level = threatLevel;
+    if (contactId >= 0)
+        assignment->contact = contactId;
+
+    SOLDIERTYPE* target = assignment->contact >= 0 ? MercPtrs[assignment->contact] : nullptr;
+    std::vector<std::pair<int, int>> candidates;
+    unsigned groupSize = 0;
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        SOLDIERTYPE* candidate = MercSlots[slot];
+        if (!CanJoinAdvanceGroup(candidate) || candidate->ubID.i >= TOTAL_SOLDIERS)
+            continue;
+
+        const int id = candidate->ubID.i;
+        if (candidate != soldier)
+        {
+            if (target)
+            {
+                SoldierID closest = NOBODY;
+                ClosestKnownOpponent(candidate, nullptr, nullptr, &closest);
+                if (closest != target->ubID)
+                    continue;
+            }
+            else
+            {
+                const auto& threat = routeTraceThreats[id];
+                if (threat.grid != threatGrid || threat.level != threatLevel)
+                    continue;
+            }
+        }
+
+        const auto assignedElsewhere = std::any_of(advanceAssignments.begin(), advanceAssignments.end(),
+            [&](const AdvanceAssignment& other)
+            {
+                return &other != &*assignment && std::any_of(other.owners.begin(), other.owners.end(),
+                    [id](const AdvanceOwner& owner) { return owner.id == id; });
+            });
+        if (assignedElsewhere)
+            continue;
+
+        ++groupSize;
+        if (!AICheckIsFlanking(candidate))
+            candidates.emplace_back(PythSpacesAway(candidate->sGridNo, threatGrid), id);
+    }
+
+    // Taro: one advance slot per pair. Keep the extra soldier free to flank in an odd group.
+    const unsigned advanceSlots = groupSize / 2;
+    auto& owners = assignment->owners;
+    owners.erase(std::remove_if(owners.begin(), owners.end(), [&](const AdvanceOwner& owner)
+    {
+        return std::none_of(candidates.begin(), candidates.end(),
+            [&](const std::pair<int, int>& candidate) { return candidate.second == owner.id; });
+    }), owners.end());
+    if (owners.size() > advanceSlots)
+        owners.resize(advanceSlots);
+
+    // Taro: fill vacancies by distance, giving a stalled owner another try only after the alternatives.
+    const int failedOwner = assignment->failedOwner;
+    std::sort(candidates.begin(), candidates.end(), [failedOwner](const std::pair<int, int>& left,
+        const std::pair<int, int>& right)
+    {
+        if ((left.second == failedOwner) != (right.second == failedOwner))
+            return right.second == failedOwner;
+        return left < right;
+    });
+    for (const auto& candidate : candidates)
+    {
+        if (owners.size() >= advanceSlots)
+            break;
+        if (std::none_of(owners.begin(), owners.end(),
+            [&](const AdvanceOwner& owner) { return owner.id == candidate.second; }))
+            owners.push_back({candidate.second});
+    }
+
+    const bool assigned = std::any_of(owners.begin(), owners.end(), isSoldier);
+    routeTraceThreats[soldierId].advanceToContact = assigned;
+    TraceAIDecision(soldier, "ADVANCE_ASSIGN", "threat=%d contact=%d group=%u slots=%u filled=%u assigned=%d",
+        threatGrid, assignment->contact, groupSize, advanceSlots, static_cast<unsigned>(owners.size()),
+        static_cast<int>(assigned));
+    return assigned;
 }
 
 void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level)
@@ -1129,6 +1319,7 @@ void TraceAILoadedSave(int slot)
 {
     // Taro: remembered route goals belong to the current loaded battle.
     routeVisibility.owner = nullptr;
+    advanceAssignments.clear();
     for (auto& threat : routeTraceThreats)
         threat = {};
 
