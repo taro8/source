@@ -6497,8 +6497,25 @@ INT16 ubMinAPCost;
 			// IF ENOUGH APs TO BURST, RANDOM CHANCE OF DOING SO
 			//////////////////////////////////////////////////////////////////////////
 
+			// Taro: skip optional bursts when they would mostly add redundant suppression.
+			const auto& gun = Weapon[pSoldier->inv[BestAttack.bWeaponIn].usItem];
+			const bool enemyInfantry = gfTurnBasedAI && pSoldier->bTeam == ENEMY_TEAM && IS_MERC_BODY_TYPE(pSoldier);
+			const bool suppressedTarget = enemyInfantry && AISeesSuppressedTarget(pSoldier, BestAttack.ubOpponent);
+			const bool visibleTarget = enemyInfantry && BestAttack.ubOpponent != NOBODY &&
+				PersonalKnowledge(pSoldier, BestAttack.ubOpponent) == SEEN_CURRENTLY;
+			constexpr int lowStandingSMGAccuracy = 30;
+			const bool poorStandingSMGShot = visibleTarget && gun.ubWeaponClass == SMGCLASS &&
+				BestAttack.ubStance == ANIM_STAND && BestAttack.ubChanceToReallyHit < lowStandingSMGAccuracy &&
+				!pSoldier->aiData.bUnderFire && CountFriendsFlankSameSpot(pSoldier, BestAttack.sTarget) == 0;
+			const bool allowOptionalBurst = gun.NoSemiAuto || (!suppressedTarget && !poorStandingSMGShot);
+			if (!allowOptionalBurst)
+				TraceAIDecision(pSoldier, "BLACK_FIRE_MODE",
+					"choice=single_shot target=%d chance=%d stance=%d suppressed=%d poorStandingSMG=%d",
+					BestAttack.sTarget, BestAttack.ubChanceToReallyHit, BestAttack.ubStance,
+					static_cast<int>(suppressedTarget), static_cast<int>(poorStandingSMGShot));
+
 			const auto singleShotAim = firingBudget < pSoldier->bActionPoints ? pSoldier->aiData.bAimTime : originalAim;
-			if (IsGunBurstCapable( &pSoldier->inv[BestAttack.bWeaponIn], FALSE, pSoldier ) &&
+			if (allowOptionalBurst && IsGunBurstCapable( &pSoldier->inv[BestAttack.bWeaponIn], FALSE, pSoldier ) &&
 				!(Menptr[BestShot.ubOpponent].stats.bLife < OKLIFE) && // don't burst at downed targets
 				pSoldier->inv[BestAttack.bWeaponIn][0]->data.gun.ubGunShotsLeft > 1 &&
 				(pSoldier->bTeam != gbPlayerNum || pSoldier->aiData.bRTPCombat == RTP_COMBAT_AGGRESSIVE) )
@@ -6573,7 +6590,7 @@ INT16 ubMinAPCost;
 				}
 			}
 
-			if (IsGunAutofireCapable( &pSoldier->inv[BestAttack.bWeaponIn] ) &&
+			if (allowOptionalBurst && IsGunAutofireCapable( &pSoldier->inv[BestAttack.bWeaponIn] ) &&
 				!(Menptr[BestShot.ubOpponent].stats.bLife < OKLIFE) && // don't burst at downed targets
 				(( pSoldier->inv[BestAttack.bWeaponIn][0]->data.gun.ubGunShotsLeft > 1 &&
 				!pSoldier->bDoBurst ) || Weapon[pSoldier->inv[BestAttack.bWeaponIn].usItem].NoSemiAuto) )

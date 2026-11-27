@@ -163,6 +163,14 @@ void ResetWeaponMode( SOLDIERTYPE * pSoldier )
 }
 //</SB>
 
+// Taro: use suppression state only for targets the shooter currently sees.
+bool AISeesSuppressedTarget(SOLDIERTYPE* soldier, SoldierID opponent)
+{
+	constexpr int significantShockPercent = 25;
+	return opponent != NOBODY && PersonalKnowledge(soldier, opponent) == SEEN_CURRENTLY &&
+		(opponent->IsCowering() || opponent->ShockLevelPercent() >= significantShockPercent);
+}
+
 void CalcBestShot(SOLDIERTYPE *pSoldier, ATTACKTYPE *pBestShot)
 {
 	UINT32 uiLoop;
@@ -414,7 +422,21 @@ void CalcBestShot(SOLDIERTYPE *pSoldier, ATTACKTYPE *pBestShot)
 			}
 		}
 
-		iBestHitRate = 0;					 // reset best hit rate to minimum
+		iBestHitRate = 0;
+		// Taro: prioritize the next accurate shot after the target is suppressed.
+		const bool enemyInfantryGun = gfTurnBasedAI && pSoldier->bTeam == ENEMY_TEAM &&
+			pSoldier->aiData.bAlertStatus == STATUS_BLACK && IS_MERC_BODY_TYPE(pSoldier) &&
+			(Item[pSoldier->usAttackingWeapon].usItemClass & IC_GUN);
+		const bool preferAccuracy = enemyInfantryGun && !fSuppression && AISeesSuppressedTarget(pSoldier, pOpponent->ubID);
+		const bool avoidRisingWithSMG = enemyInfantryGun &&
+			Weapon[pSoldier->usAttackingWeapon].ubWeaponClass == SMGCLASS &&
+			gAnimControl[pSoldier->usAnimState].ubEndHeight < ANIM_STAND;
+		int bestStanceScore = 0;
+		const auto stanceScore = [&](int hitRate, int chanceToHit, int chanceToGetThrough, int stance)
+		{
+			int score = (preferAccuracy ? chanceToHit : hitRate) * chanceToGetThrough;
+			return avoidRisingWithSMG && stance == ANIM_STAND ? score * 85 / 100 : score;
+		};
 
 		//dnl ch69 130913 Hoping to optimize
 		// consider alternate holding mode and different scopes
@@ -490,9 +512,11 @@ void CalcBestShot(SOLDIERTYPE *pSoldier, ATTACKTYPE *pBestShot)
 								sAimAPCost = CalcAPCostForAiming(pSoldier, sTarget, (INT8)sAimTime);
 								iHitRate = sChanceToHit * (pSoldier->bActionPoints - (sMinAPcost - sRawAPCost)) / (sRawAPCost + sAimAPCost);
 								// sevenfm: take into account CTGT for every stance
-								if (iHitRate * ubChanceToGetThrough > iBestHitRate * ubBestChanceToGetThrough ||
+								const int score = stanceScore(iHitRate, sChanceToHit, ubChanceToGetThrough, ubStance);
+								if (score > bestStanceScore ||
 									(Item[pSoldier->usAttackingWeapon].usItemClass & IC_THROWING_KNIFE) && sChanceToHit > sBestChanceToHit)// rather take best chance for throwing knives
 								{
+									bestStanceScore = score;
 									iBestHitRate = iHitRate;
 									sBestAimTime = sAimTime;
 									sBestChanceToHit = sChanceToHit;
@@ -561,8 +585,10 @@ void CalcBestShot(SOLDIERTYPE *pSoldier, ATTACKTYPE *pBestShot)
 								sAimAPCost = CalcAPCostForAiming(pSoldier, sTarget, (INT8)sAimTime);
 								iHitRate = sChanceToHit * (pSoldier->bActionPoints - (sMinAPcost - sRawAPCost)) / (sRawAPCost + sAimAPCost);
 								// sevenfm: take into account CTGT for every stance
-								if (iHitRate * ubChanceToGetThrough > iBestHitRate * ubBestChanceToGetThrough)
+								const int score = stanceScore(iHitRate, sChanceToHit, ubChanceToGetThrough, ubStance);
+								if (score > bestStanceScore)
 								{
+									bestStanceScore = score;
 									iBestHitRate = iHitRate;
 									sBestAimTime = sAimTime;
 									sBestChanceToHit = sChanceToHit;
@@ -625,8 +651,10 @@ void CalcBestShot(SOLDIERTYPE *pSoldier, ATTACKTYPE *pBestShot)
 								sAimAPCost = CalcAPCostForAiming(pSoldier, sTarget, (INT8)sAimTime);
 								iHitRate = sChanceToHit * (pSoldier->bActionPoints - (sMinAPcost - sRawAPCost)) / (sRawAPCost + sAimAPCost);
 								// sevenfm: take into account CTGT for every stance
-								if (iHitRate * ubChanceToGetThrough > iBestHitRate * ubBestChanceToGetThrough)
+								const int score = stanceScore(iHitRate, sChanceToHit, ubChanceToGetThrough, ubStance);
+								if (score > bestStanceScore)
 								{
+									bestStanceScore = score;
 									iBestHitRate = iHitRate;
 									sBestAimTime = sAimTime;
 									sBestChanceToHit = sChanceToHit;
