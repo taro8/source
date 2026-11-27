@@ -4036,6 +4036,10 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 
 						// try to move towards him
 						pSoldier->aiData.usActionData = InternalGoAsFarAsPossibleTowards(pSoldier,sClosestDisturbance,GetAPsCrouch( pSoldier, TRUE),AI_ACTION_SEEK_OPPONENT,0);
+						// Taro: recover a protected local leg when the stock Seek probe fails.
+						if (TileIsOutOfBounds(pSoldier->aiData.usActionData) && !fClimb &&
+							TryAIProtectedSeek(pSoldier, sClosestDisturbance))
+							return AI_ACTION_SEEK_OPPONENT;
 						
 						if (!TileIsOutOfBounds(pSoldier->aiData.usActionData))
 						{

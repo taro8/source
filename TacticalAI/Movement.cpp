@@ -496,17 +496,25 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 	AIPopMessage(tempstr);
 #endif
 
+	// Taro: expose the reason the movement probe returned no endpoint.
+	const auto rejectMove = [&](const char* reason)
+	{
+		TraceAIDecision(pSoldier, "MOVE_REJECT", "action=%d goal=%d reserve=%d reason=%s",
+			bAction, sDesGrid, bReserveAPs, reason);
+		return NOWHERE;
+	};
+
 	// if soldier is ALREADY at the desired destination, quit right away
 	if (sDesGrid == pSoldier->sGridNo)
 	{
-		return(NOWHERE);
+		return rejectMove("already_at_goal");
 	}
 
 	// don't try to approach go after noises or enemies actually in water
 	// would be too easy to throw rocks in water, etc. & distract the AI
 	if (Water(sDesGrid, pSoldier->pathing.bLevel))
 	{
-		return(NOWHERE);
+		return rejectMove("water_goal");
 	}
 
 	fPathFlags = 0;
@@ -585,7 +593,7 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 #endif
 
 				pSoldier->pathing.usPathIndex = pSoldier->pathing.usPathDataSize = 0;
-				return(NOWHERE);
+				return rejectMove("no_path_to_goal_or_neighbors");
 			}
 
 			// found a good grid #, this becomes our actual desired grid #
@@ -615,6 +623,7 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
  // permitted roaming range, and we'll stop as soon as we're down to <= 5 APs
 
 	sTempDest = pSoldier->sGridNo;
+	const char* stopReason = "no_legal_path_step";
 
  for (sLoop = 0; sLoop < (pSoldier->pathing.usPathDataSize - pSoldier->pathing.usPathIndex); sLoop++)
 	{
@@ -644,7 +653,10 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 	// if this takes us beyond our permitted "roaming range"
    // but if it brings us closer, then allow it!
    if (SpacesAway(sOrigin,sTempDest) > usMaxDist && !fAllowDest)
-	 break;			// quit here, sGoToGrid is where we are going
+   {
+     stopReason = "roaming_range";
+	 break;
+   }			// quit here, sGoToGrid is where we are going
 
 
 	if ( usRoomRequired )
@@ -652,6 +664,7 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 		if ( !( InARoom( sTempDest, &usTempRoom ) && usTempRoom == usRoomRequired ) )
 		{
 		// quit here, limited by room!
+			stopReason = "room_limit";
 		break;
 		}
 	}
@@ -699,7 +712,10 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 	// This routine is NOT used by any GREEN AI, so such caution is warranted!
 
 	if ( gfTurnBasedAI && (bAPsLeft < bReserveAPs) )
+	{
+		stopReason = "ap_reserve";
 		break;
+	}
 	else
 		{
 		sGoToGrid = sTempDest;	// we're OK up to here
@@ -720,7 +736,7 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 #endif
 
 	pSoldier->pathing.usPathIndex = pSoldier->pathing.usPathDataSize = 0;
-	return(NOWHERE);			 // then go nowhere
+	return rejectMove(stopReason);
 	}
  else
   {
