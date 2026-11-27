@@ -2586,6 +2586,7 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 	INT32	iChance;
 	INT32	sClosestOpponent = NOWHERE, sClosestFriend = NOWHERE;
 	INT32	sClosestDisturbance = NOWHERE, sCheckGridNo;
+	bool holdAfterFailedApproach = false;
 	INT32	sDistVisible;
 	UINT8	ubCanMove,ubOpponentDir;
 	INT8	bInWater, bInDeepWater, bInGas;
@@ -4136,6 +4137,24 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 					if (!TileIsOutOfBounds(sClosestDisturbance) &&
 						 (gAnimControl[pSoldier->usAnimState].ubHeight != ANIM_PRONE || !GuySawEnemy( pSoldier )) )
 					{
+						// Taro: a retreat was evidence that this approach did not work.
+						// Recover a firing lane or let the other red-alert options compete.
+						if (gfTurnBasedAI && !is_networked && !fClimb &&
+							AIRecentlyRetreatedFromContact(pSoldier, sClosestDisturbance) &&
+							AICurrentProjectileExposure(pSoldier) >= 0 &&
+							AICurrentProjectileExposure(pSoldier) <= 40)
+						{
+							const INT8 reacquire = AITryReacquireRecentContact(pSoldier, sClosestDisturbance);
+							if (reacquire != AI_ACTION_NONE)
+								return reacquire;
+
+							TraceAIDecision(pSoldier, "RED_REACQUIRE", "choice=reject_repeat_seek threat=%d",
+								sClosestDisturbance);
+							bSeekPts = -99;
+							holdAfterFailedApproach = true;
+							continue;
+						}
+
 						DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: seek opponent");
 						//////////////////////////////////////////////////////////////////////
 						// SEEK CLOSEST DISTURBANCE: GO DIRECTLY TOWARDS CLOSEST KNOWN OPPONENT
@@ -4895,6 +4914,12 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 	////////////////////////////////////////////////////////////////////////////
 
 	// Taro: try to recover a recent personal firing lane before going back to patrol.
+	if (holdAfterFailedApproach)
+	{
+		TraceAIDecision(pSoldier, "RED_REACQUIRE", "choice=hold_cover threat=%d", sClosestDisturbance);
+		return AI_ACTION_END_TURN;
+	}
+
 	if (TileIsOutOfBounds(sClosestDisturbance) && ubCanMove)
 	{
 		const INT8 reacquire = AITryReacquireRecentContact(pSoldier);

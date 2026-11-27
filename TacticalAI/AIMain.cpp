@@ -240,6 +240,7 @@ namespace
         int sectorX = 0;
         int sectorY = 0;
         int sectorZ = -1;
+        INT32 threat = NOWHERE;
     };
 
     RecentCoverExit recentCoverExits[TOTAL_SOLDIERS];
@@ -254,7 +255,7 @@ namespace
             return false;
         const auto& exit = recentCoverExits[soldier->ubID.i];
         return exit.grid == grid && exit.sectorX == gWorldSectorX && exit.sectorY == gWorldSectorY &&
-            exit.sectorZ == gbWorldSectorZ && enemyMovementTurn - exit.turn < 2;
+            exit.sectorZ == gbWorldSectorZ && enemyMovementTurn - exit.turn < 4;
     }
     unsigned traceDecisionSequence = 0;
     unsigned traceDecisionBySoldier[TOTAL_SOLDIERS] = {};
@@ -1463,6 +1464,11 @@ namespace
         const bool flank = action == AI_ACTION_FLANK_LEFT || action == AI_ACTION_FLANK_RIGHT;
         const auto& threat = routeTraceThreats[soldier->ubID.i];
         const bool advance = action == AI_ACTION_SEEK_OPPONENT && threat.advanceToContact;
+        // Taro: the cautious Seek fallback must stage too, even without an advance assignment.
+        const bool cautiousSeek = action == AI_ACTION_SEEK_OPPONENT &&
+            (soldier->aiData.fAIFlags & AI_CAUTIOUS) && !visibility.contacts.empty() &&
+            (bestProtection <= 1 || (startProjectile.sampledContacts &&
+                startProjectile.worstCTGT <= maxCoverApproachCTGT));
         ContactPeek peek;
         ContactPeekStage stagingPoint;
         int exposureStreak = 0;
@@ -1498,22 +1504,25 @@ namespace
             const auto projectile = visibility.ProjectileExposure(grid, 0, stance);
             const bool concealed = !visibility.contacts.empty() && !visibility.CountVisible(grid, 0, stance);
             const int protection = projectile.sampledContacts && projectile.worstCTGT == 0 ? 0 : (concealed ? 1 : 2);
-            if (advance && !concealed && (!projectile.sampledContacts || projectile.worstCTGT > maxCoverApproachCTGT))
+            if ((advance || cautiousSeek) && !concealed &&
+                (!projectile.sampledContacts || projectile.worstCTGT > maxCoverApproachCTGT))
             {
                 // Taro: stage immediately before the exposed step, then try it with a fresh AP budget.
-                if (i == startIndex && bestProtection <= 1 &&
+                if (advance && i == startIndex && bestProtection <= 1 &&
                     !PlanContactPeek(soldier, visibility, threat, grid, static_cast<UINT8>(direction), mode, cost, peek))
                 {
                     stop = grid;
                     stopCost = cost;
                     bestLength = 1;
                 }
-                else if (bestLength > 0 && NewGridNo(stop, DirectionInc(static_cast<UINT8>(direction))) == grid)
+                else if (advance && bestLength > 0 &&
+                    NewGridNo(stop, DirectionInc(static_cast<UINT8>(direction))) == grid)
                 {
                     stagingPoint = {stop, grid, threat.grid, threat.level, enemyMovementTurn,
                         gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
                 }
-                TraceAIDecision(soldier, "ADVANCE_EXPOSURE", "tile=%d staging=%d peek=%d returnAP=%d remembered=%d",
+                TraceAIDecision(soldier, advance ? "ADVANCE_EXPOSURE" : "CAUTIOUS_SEEK",
+                    "tile=%d staging=%d peek=%d returnAP=%d remembered=%d",
                     grid, stop, static_cast<int>(peek.returnAP > 0), peek.returnAP,
                     static_cast<int>(stagingPoint.cover != NOWHERE));
                 break;
@@ -1919,16 +1928,28 @@ namespace
         const bool started = soldier->EVENT_InternalGetNewSoldierPath(stop.grid, leg.movementMode, FALSE, FALSE, TRUE);
         if (started && black && exposure.sampledContacts && exposure.worstCTGT >= 75)
         {
-            recentCoverExits[soldier->ubID.i] = {origin, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
-            TraceAIDecision(soldier, "BLACK_COVER_EXIT", "avoidTile=%d stop=%d incoming=%d",
-                origin, stop.grid, exposure.worstCTGT);
+            const INT32 threat = ClosestKnownOpponent(soldier, nullptr, nullptr);
+            recentCoverExits[soldier->ubID.i] = {origin, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ, threat};
+            TraceAIDecision(soldier, "BLACK_COVER_EXIT", "avoidTile=%d stop=%d incoming=%d threat=%d",
+                origin, stop.grid, exposure.worstCTGT, threat);
         }
         return started;
     }
 }
 
+// Taro: reconsider the approach while the soldier is still near a recent retreat.
+bool AIRecentlyRetreatedFromContact(const SOLDIERTYPE* soldier, INT32 threat)
+{
+    if (TileIsOutOfBounds(threat) || soldier->ubID.i >= TOTAL_SOLDIERS)
+        return false;
+    const auto& exit = recentCoverExits[soldier->ubID.i];
+    return !TileIsOutOfBounds(exit.grid) && !TileIsOutOfBounds(exit.threat) &&
+        RecentlyLeftExposedTile(soldier, exit.grid) &&
+        PythSpacesAway(exit.threat, threat) <= 2 && PythSpacesAway(exit.grid, soldier->sGridNo) <= 8;
+}
+
 // Taro: try one local contact check before red alert gives up and patrols.
-INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier)
+INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
 {
     if (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM ||
         soldier->ubID.i >= TOTAL_SOLDIERS || !IS_MERC_BODY_TYPE(soldier) ||
@@ -1960,7 +1981,8 @@ INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier)
             continue;
         const INT32 grid = KnownPersonalLocation(soldier, opponent->ubID);
         const INT8 level = KnownPersonalLevel(soldier, opponent->ubID);
-        if (TileIsOutOfBounds(grid) || level < 0 || level > 1 || grid == start)
+        if (TileIsOutOfBounds(grid) || level < 0 || level > 1 || grid == start ||
+            (!TileIsOutOfBounds(preferredThreat) && PythSpacesAway(grid, preferredThreat) > 2))
             continue;
         const int distance = PythSpacesAway(start, grid);
         if (distance < nearest)
@@ -4455,7 +4477,8 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
                 pSoldier->bActionPoints > 0 && pSoldier->flags.fNoAPToFinishMove &&
                 (pSoldier->aiData.bAction == AI_ACTION_FLANK_LEFT || pSoldier->aiData.bAction == AI_ACTION_FLANK_RIGHT ||
                     (pSoldier->aiData.bAction == AI_ACTION_SEEK_OPPONENT && pSoldier->ubID.i < TOTAL_SOLDIERS &&
-                        routeTraceThreats[pSoldier->ubID.i].advanceToContact)))
+                        (routeTraceThreats[pSoldier->ubID.i].advanceToContact ||
+                            (pSoldier->aiData.fAIFlags & AI_CAUTIOUS)))))
                 pSoldier->AdjustNoAPToFinishMove(FALSE);
             const bool safeLeg = DispatchSafeGroundLeg(pSoldier);
             if (safeLeg || DispatchBudgetedFallback(pSoldier))
