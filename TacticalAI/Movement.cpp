@@ -499,8 +499,8 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 	// Taro: expose the reason the movement probe returned no endpoint.
 	const auto rejectMove = [&](const char* reason)
 	{
-		TraceAIDecision(pSoldier, "MOVE_REJECT", "action=%d goal=%d reserve=%d reason=%s",
-			bAction, sDesGrid, bReserveAPs, reason);
+		TraceAIDecision(pSoldier, "MOVE_REJECT", "action=%d goal=%d reserve=%d reason=%s roamingOrigin=%d roamingRange=%u",
+			bAction, sDesGrid, bReserveAPs, reason, sOrigin, static_cast<unsigned>(usMaxDist));
 		return NOWHERE;
 	};
 

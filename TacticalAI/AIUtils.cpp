@@ -2824,6 +2824,27 @@ INT16 RoamingRange(SOLDIERTYPE *pSoldier, INT32 * pusFromGridNo)
 		}
 	}
 
+
+	// Taro: ONCALL infantry can respond to a valid individual or team contact
+	// in red alert, including a shared location they have not seen themselves.
+	if (!OppPosKnown && gfTurnBasedAI && pSoldier->bTeam == ENEMY_TEAM &&
+		pSoldier->aiData.bOrders == ONCALL && pSoldier->aiData.bAlertStatus == STATUS_RED &&
+		IS_MERC_BODY_TYPE(pSoldier) && pSoldier->ubProfile == NO_PROFILE)
+	{
+		for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+		{
+			const SOLDIERTYPE* opponent = MercSlots[slot];
+			if (opponent && opponent->bSide != pSoldier->bSide &&
+				!CONSIDERED_NEUTRAL(pSoldier, opponent) && opponent->stats.bLife > 0 &&
+				Knowledge(pSoldier, opponent->ubID) != NOT_HEARD_OR_SEEN &&
+				!TileIsOutOfBounds(KnownLocation(pSoldier, opponent->ubID)))
+			{
+				OppPosKnown = TRUE;
+				break;
+			}
+		}
+	}
+
 	switch (pSoldier->aiData.bOrders)
 	{
 		// JA2 GOLD: give non-NPCs a 5 tile roam range for cover in combat when being shot at
