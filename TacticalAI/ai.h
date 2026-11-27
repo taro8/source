@@ -332,6 +332,7 @@ INT16 WhatIKnowThatPublicDont(SOLDIERTYPE *pSoldier, UINT8 ubInSightOnly);
 
 INT32 FindClosestClimbPoint (SOLDIERTYPE *pSoldier, BOOLEAN fClimbUp, bool sheltered = false );
 bool AIHasShelteredRoofApproach(SOLDIERTYPE* soldier, INT32 ground, INT32 landing);
+INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier);
 void AIPlanShelteredRoofApproach(SOLDIERTYPE* soldier, INT32 ground);
 INT32 FindFlankingSpot(SOLDIERTYPE *pSoldier, INT32 sPos, INT8 bAction );
 BOOLEAN CanClimbFromHere (SOLDIERTYPE * pSoldier, BOOLEAN fUp );

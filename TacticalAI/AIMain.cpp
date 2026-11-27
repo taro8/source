@@ -245,6 +245,7 @@ namespace
     RecentCoverExit recentCoverExits[TOTAL_SOLDIERS];
     // Taro: keep the firing target after the action slot has been reused or the ally ends the turn.
     RecentCoverExit recentGunfire[TOTAL_SOLDIERS];
+    RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
 
     bool RecentlyLeftExposedTile(const SOLDIERTYPE* soldier, INT32 grid)
     {
@@ -1926,6 +1927,119 @@ namespace
     }
 }
 
+// Taro: try one local contact check before red alert gives up and patrols.
+INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier)
+{
+    if (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM ||
+        soldier->ubID.i >= TOTAL_SOLDIERS || !IS_MERC_BODY_TYPE(soldier) ||
+        soldier->IsZombie() || soldier->pathing.bLevel != 0 || soldier->bCollapsed ||
+        soldier->bBlindedCounter || soldier->aiData.bUnderFire || soldier->MercInWater() ||
+        soldier->ubQuoteActionID || !TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) ||
+        FindAIUsableObjClass(soldier, IC_GUN) != HANDPOS || !AIGunAmmo(soldier))
+        return AI_ACTION_NONE;
+
+    auto& attempt = recentReacquire[soldier->ubID.i];
+    if (attempt.grid != NOWHERE && attempt.turn == enemyMovementTurn &&
+        attempt.sectorX == gWorldSectorX && attempt.sectorY == gWorldSectorY && attempt.sectorZ == gbWorldSectorZ)
+        return AI_ACTION_NONE;
+
+    constexpr int shiftRadius = 4;
+    const INT32 start = soldier->sGridNo;
+    const int gunRange = AIGunRange(soldier);
+    INT32 threat = NOWHERE;
+    INT8 threatLevel = -1;
+    int nearest = gunRange + shiftRadius + 1;
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        const SOLDIERTYPE* opponent = MercSlots[slot];
+        if (!opponent || opponent->bSide == soldier->bSide || CONSIDERED_NEUTRAL(soldier, opponent) ||
+            !opponent->bInSector || opponent->stats.bLife < OKLIFE)
+            continue;
+        const INT8 knowledge = PersonalKnowledge(soldier, opponent->ubID);
+        if (knowledge != SEEN_THIS_TURN && knowledge != SEEN_LAST_TURN && knowledge != SEEN_2_TURNS_AGO)
+            continue;
+        const INT32 grid = KnownPersonalLocation(soldier, opponent->ubID);
+        const INT8 level = KnownPersonalLevel(soldier, opponent->ubID);
+        if (TileIsOutOfBounds(grid) || level < 0 || level > 1 || grid == start)
+            continue;
+        const int distance = PythSpacesAway(start, grid);
+        if (distance < nearest)
+        {
+            nearest = distance;
+            threat = grid;
+            threatLevel = level;
+        }
+    }
+    if (TileIsOutOfBounds(threat))
+        return AI_ACTION_NONE;
+
+    const int shotAP = MinAPsToAttack(soldier, threat, ADDTURNCOST, 0, TRUE);
+    if (shotAP <= 0 || shotAP >= soldier->bActionPoints)
+        return AI_ACTION_NONE;
+
+    SetAIRouteThreat(soldier, threat, threatLevel);
+    attempt = {threat, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
+    const UINT8 direction = GetDirectionFromGridNo(threat, soldier);
+    const auto currentStance = gAnimControl[soldier->usAnimState].ubEndHeight;
+    if (direction != soldier->ubDirection && nearest <= gunRange &&
+        shotAP + GetAPsToLook(soldier) <= soldier->bActionPoints &&
+        soldier->InternalIsValidStance(direction, currentStance) &&
+        SoldierToVirtualSoldierLineOfSightTest(soldier, threat, threatLevel, ANIM_STAND, TRUE, CALC_FROM_ALL_DIRS))
+    {
+        soldier->aiData.usActionData = direction;
+        TraceAIDecision(soldier, "RED_REACQUIRE", "choice=face threat=%d direction=%u shotAP=%d",
+            threat, static_cast<unsigned>(direction), shotAP);
+        return AI_ACTION_CHANGE_FACING;
+    }
+
+    const int startX = start % WORLD_COLS;
+    const int startY = start / WORLD_COLS;
+    const int weaponRange = GetModifiedGunRange(soldier->inv[HANDPOS].usItem);
+    // Taro: check for a usable firing stance even if the starting tile already has cover.
+    const AIFiringCover request{threat, threatLevel, shotAP, 115, weaponRange, true, shiftRadius};
+    auto& visibility = GetRouteVisibility(soldier);
+    INT32 bestGrid = NOWHERE;
+    int bestStance = -1;
+    std::pair<int, int> bestRank = {101, soldier->bActionPoints + 1};
+    for (int y = max(0, startY - shiftRadius); y <= min(WORLD_MAX / WORLD_COLS - 1, startY + shiftRadius); ++y)
+    {
+        for (int x = max(0, startX - shiftRadius); x <= min(WORLD_COLS - 1, startX + shiftRadius); ++x)
+        {
+            const INT32 grid = y * WORLD_COLS + x;
+            if (grid == start || grid == soldier->pathing.sBlackList ||
+                !NewOKDestination(soldier, grid, TRUE, 0) || Water(grid, 0) || InGas(soldier, grid))
+                continue;
+            const int stance = ChooseAIFiringCoverStance(soldier, grid, ANIM_STAND, soldier->bActionPoints, request);
+            if (stance < 0)
+                continue;
+            const auto incoming = visibility.ProjectileExposure(grid, 0, stance);
+            if (!incoming.sampledContacts || incoming.worstCTGT > maxCoverApproachCTGT)
+                continue;
+            const auto leg = FindProtectedCoverPath(soldier, grid, static_cast<UINT8>(stance), shotAP);
+            if (leg.tiles.empty())
+                continue;
+            const auto rank = std::make_pair(incoming.worstCTGT, leg.movementAP);
+            if (rank < bestRank)
+            {
+                bestRank = rank;
+                bestGrid = grid;
+                bestStance = stance;
+            }
+        }
+    }
+    if (bestGrid == NOWHERE)
+    {
+        TraceAIDecision(soldier, "RED_REACQUIRE", "choice=no_protected_lane threat=%d shotAP=%d", threat, shotAP);
+        return AI_ACTION_NONE;
+    }
+
+    AIPlanCoverStance(soldier, bestGrid, static_cast<UINT8>(bestStance), AI_ACTION_TAKE_COVER, shotAP);
+    soldier->aiData.usActionData = bestGrid;
+    TraceAIDecision(soldier, "RED_REACQUIRE", "choice=shift threat=%d stop=%d stance=%d shotAP=%d",
+        threat, bestGrid, bestStance, shotAP);
+    return AI_ACTION_TAKE_COVER;
+}
+
 // Taro: compare both ends and reserve enough AP to climb immediately.
 bool AIHasShelteredRoofApproach(SOLDIERTYPE* soldier, INT32 ground, INT32 landing)
 {
@@ -2296,6 +2410,8 @@ void TraceAILoadedSave(int slot)
         exit = {};
     for (auto& shot : recentGunfire)
         shot = {};
+    for (auto& attempt : recentReacquire)
+        attempt = {};
     for (auto& peek : contactPeeks)
         peek = {};
     for (auto& stage : contactPeekStages)

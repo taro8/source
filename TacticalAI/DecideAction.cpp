@@ -4894,6 +4894,14 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 	// SWITCH TO GREEN: soldier does ordinary regular patrol, seeks friends
 	////////////////////////////////////////////////////////////////////////////
 
+	// Taro: try to recover a recent personal firing lane before going back to patrol.
+	if (TileIsOutOfBounds(sClosestDisturbance) && ubCanMove)
+	{
+		const INT8 reacquire = AITryReacquireRecentContact(pSoldier);
+		if (reacquire != AI_ACTION_NONE)
+			return reacquire;
+	}
+
 	// if not in combat or under fire, and we COULD have moved, just chose not to	
 	if ( (pSoldier->aiData.bAlertStatus != STATUS_BLACK) && !pSoldier->aiData.bUnderFire && ubCanMove && (!gfTurnBasedAI || pSoldier->bActionPoints >= pSoldier->bInitialActionPoints) && ( TileIsOutOfBounds(ClosestReachableDisturbance(pSoldier, &fClimb))) )
 	{
