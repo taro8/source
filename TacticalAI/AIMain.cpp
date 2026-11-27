@@ -606,6 +606,41 @@ namespace
         UINT16 movementMode = WALKING;
     };
 
+    // Taro: near any known contact, consider whether a lower movement stance breaks sight.
+    bool WithinPossibleContactView(const RouteVisibilityContext& visibility, INT32 grid)
+    {
+        return std::any_of(visibility.contacts.begin(), visibility.contacts.end(),
+            [&](const RouteContact& contact) { return PythSpacesAway(grid, contact.grid) <= visibility.range; });
+    }
+
+    int RouteProjectileCost(RouteVisibilityContext& visibility, const SafeLeg& leg)
+    {
+        int cost = 0;
+        const auto stance = gAnimControl[leg.movementMode].ubEndHeight;
+        // The last element is the origin, where no movement is spent.
+        for (auto tile = leg.tiles.begin(); tile != leg.tiles.end() - 1; ++tile)
+        {
+            const auto shot = visibility.ProjectileExposure(*tile, 0, stance);
+            cost += shot.sampledContacts ? shot.worstCTGT : 0;
+        }
+        return cost;
+    }
+
+    bool CrouchWalkReducesExposure(RouteVisibilityContext& visibility, const SafeLeg& crouched,
+        const SafeLeg& standing)
+    {
+        if (crouched.tiles.empty())
+            return false;
+        if (standing.tiles.empty())
+            return true;
+        const auto crouchedSight = std::make_pair(crouched.exposedSteps, crouched.longestExposure);
+        const auto standingSight = std::make_pair(standing.exposedSteps, standing.longestExposure);
+        const int standingProjectile = RouteProjectileCost(visibility, standing);
+        const int crouchedProjectile = RouteProjectileCost(visibility, crouched);
+        return crouchedSight <= standingSight && crouchedProjectile <= standingProjectile &&
+            (crouchedSight < standingSight || crouchedProjectile < standingProjectile);
+    }
+
     SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, RouteVisibilityContext& visibility,
         int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure,
         const RouteTraceThreat* advanceThreat = nullptr, int attackReserveAP = 0,
@@ -1070,6 +1105,36 @@ namespace
             else
             {
                 soldier->usUIMovementMode = plannedMode;
+            }
+        }
+
+        // Taro: a crouch-walk may avoid a sighting on the way to the same useful stop.
+        if (soldier->usUIMovementMode == RUNNING && !concealed.legs.empty() &&
+            WithinPossibleContactView(visibility, start) &&
+            (concealed.legs.front().exposedSteps > 0 || RouteProjectileCost(visibility, concealed.legs.front()) > 0))
+        {
+            const INT32 stagingGoal = alternateFlank || shortFlank ? threat.grid : goal;
+            const SafeLeg& standing = concealed.legs.front();
+            soldier->usUIMovementMode = SWATTING;
+            SafeLeg crouched = FindSafeGroundLeg(soldier, start, stagingGoal, visibility,
+                availableAP, startingAnimation, false, 0, advance ? &threat : nullptr,
+                reserveAP, protectedSeek, flank, false, shortFlank ? laneAlly : NOWHERE);
+            if (CrouchWalkReducesExposure(visibility, crouched, standing) &&
+                PythSpacesAway(crouched.tiles.front(), stagingGoal) <= PythSpacesAway(standing.tiles.front(), stagingGoal) &&
+                (!standing.contactView || crouched.contactView) && (!standing.concealed || crouched.concealed) &&
+                (!standing.stopProjectile.sampledContacts || (crouched.stopProjectile.sampledContacts &&
+                    crouched.stopProjectile.worstCTGT <= standing.stopProjectile.worstCTGT)))
+            {
+                TraceAIDecision(soldier, "SAFE_MOVE_MODE",
+                    "mode=crouch_walk goal=%d stop=%d movementAP=%d visibleRunSteps=%d visibleCrouchSteps=%d",
+                    stagingGoal, crouched.tiles.front(), crouched.movementAP, standing.exposedSteps, crouched.exposedSteps);
+                concealed.legs.clear();
+                concealed.status = "crouched_first_leg";
+                concealed.legs.push_back(std::move(crouched));
+            }
+            else
+            {
+                soldier->usUIMovementMode = RUNNING;
             }
         }
 
@@ -1569,21 +1634,33 @@ namespace
             return leg;
         };
 
-        // Taro: when exposed, try a run first if the protected path still fits the AP budget.
-        const auto currentStance = gAnimControl[soldier->usAnimState].ubEndHeight;
-        if ((mode == WALKING || mode == SWATTING) && (soldier->aiData.bUnderFire ||
-            visibility.CountVisible(soldier->sGridNo, 0, currentStance) > 0))
+        // Taro: compare the movement and the final stance as one AP budget.
+        // A run remains preferable when lowering the movement stance gains no concealment.
+        SafeLeg preferred = plan(mode);
+        if (visibility.contacts.empty())
+            return preferred;
+
+        if (mode != RUNNING && (soldier->aiData.bUnderFire ||
+            visibility.CountVisible(soldier->sGridNo, 0, gAnimControl[soldier->usAnimState].ubEndHeight) > 0))
         {
             SafeLeg running = plan(RUNNING);
-            if (!running.tiles.empty())
-                return running;
+            if (!running.tiles.empty() && !CrouchWalkReducesExposure(visibility, preferred, running))
+                preferred = std::move(running);
         }
-        return plan(mode);
+        if (preferred.movementMode != SWATTING &&
+            (preferred.tiles.empty() || preferred.exposedSteps > 0 || RouteProjectileCost(visibility, preferred) > 0) &&
+            (soldier->aiData.bAction == AI_ACTION_TAKE_COVER ||
+                WithinPossibleContactView(visibility, soldier->sGridNo)))
+        {
+            SafeLeg crouched = plan(SWATTING);
+            if (CrouchWalkReducesExposure(visibility, crouched, preferred))
+                return crouched;
+        }
+        return preferred;
     }
 
-    bool StartProtectedCoverPath(SOLDIERTYPE* soldier, const SafeMovementStop& stop)
+    bool StartProtectedCoverPath(SOLDIERTYPE* soldier, const SafeMovementStop& stop, const SafeLeg& leg)
     {
-        const auto leg = FindProtectedCoverPath(soldier, stop.grid, stop.stance, stop.shotAP);
         if (leg.tiles.size() < 2 || leg.tiles.size() > MAX_PATH_LIST_SIZE + 1)
             return false;
 
@@ -3875,7 +3952,8 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
                 const auto stop = safeMovementStops[pSoldier->ubID.i];
                 if (stop.protectedCover && stop.grid == pSoldier->aiData.usActionData)
                 {
-                    const bool started = StartProtectedCoverPath(pSoldier, stop);
+                    const auto leg = FindProtectedCoverPath(pSoldier, stop.grid, stop.stance, stop.shotAP);
+                    const bool started = StartProtectedCoverPath(pSoldier, stop, leg);
                     TraceAIDecision(pSoldier, "BLACK_COVER_PATH", "stop=%d status=%s mode=%u",
                         stop.grid, started ? "applied" : "blocked", static_cast<unsigned>(pSoldier->usUIMovementMode));
                     if (started)
@@ -3886,6 +3964,32 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
                     CancelAIAction(pSoldier, FORCE);
                     EndAIGuysTurn(pSoldier);
                     return FALSE;
+                }
+            }
+
+            // Taro: red-alert Hide normally enters dispatch with a stock cover tile.
+            // Try the same posture-aware path to it before falling back to the engine route.
+            if (pSoldier->aiData.bAction == AI_ACTION_TAKE_COVER && gfTurnBasedAI && !is_networked &&
+                pSoldier->bTeam == ENEMY_TEAM && pSoldier->aiData.bAlertStatus == STATUS_RED &&
+                IS_MERC_BODY_TYPE(pSoldier) && !pSoldier->IsZombie() && !pSoldier->MercInWater() &&
+                pSoldier->ubID.i < TOTAL_SOLDIERS && !pSoldier->ubQuoteActionID &&
+                TileIsOutOfBounds(pSoldier->sAbsoluteFinalDestination) &&
+                pSoldier->aiData.bNextAction == AI_ACTION_NONE && !GetRouteVisibility(pSoldier).contacts.empty())
+            {
+                const SafeMovementStop stop{pSoldier->aiData.usActionData, AI_ACTION_TAKE_COVER, ANIM_CROUCH, false};
+                const auto leg = FindProtectedCoverPath(pSoldier, stop.grid, stop.stance, 0);
+                if (!leg.tiles.empty())
+                {
+                    auto& pending = safeMovementStops[pSoldier->ubID.i];
+                    pending = stop;
+                    if (StartProtectedCoverPath(pSoldier, stop, leg))
+                    {
+                        TraceAIDecision(pSoldier, "HIDE_COVER_PATH", "stop=%d mode=%u movementAP=%d exposedSteps=%d",
+                            stop.grid, static_cast<unsigned>(leg.movementMode), leg.movementAP, leg.exposedSteps);
+                        pSoldier->pathing.sBlackList = NOWHERE;
+                        break;
+                    }
+                    pending = {};
                 }
             }
 
