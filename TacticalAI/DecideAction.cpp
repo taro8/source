@@ -2448,8 +2448,15 @@ INT8 DecideActionYellow(SOLDIERTYPE *pSoldier)
 // Taro: reuse the flank's chosen side and stop conditions after visual contact.
 static INT8 ContinueInfantryFlank(SOLDIERTYPE* soldier, INT32 flankGrid)
 {
-	if (soldier->numFlanks <= 0 || soldier->numFlanks >= MAX_FLANKS_RED ||
-		gAnimControl[soldier->usAnimState].ubHeight == ANIM_PRONE)
+	if (soldier->numFlanks <= 0 || soldier->numFlanks >= MAX_FLANKS_RED || TileIsOutOfBounds(flankGrid))
+		return AI_ACTION_NONE;
+
+	// Taro: a safe flank leg can deliberately end prone. Resume that flank on
+	// the next red-alert decision instead of sending the soldier back on Seek.
+	const bool prone = gAnimControl[soldier->usAnimState].ubHeight == ANIM_PRONE;
+	if (prone && (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM ||
+		!IS_MERC_BODY_TYPE(soldier) || soldier->pathing.bLevel != 0 ||
+		soldier->aiData.bAlertStatus != STATUS_RED || soldier->aiData.bUnderFire))
 		return AI_ACTION_NONE;
 
 	const INT16 currentDirection = GetDirectionFromGridNo(flankGrid, soldier);
@@ -2467,7 +2474,12 @@ static INT8 ContinueInfantryFlank(SOLDIERTYPE* soldier, INT32 flankGrid)
 		const INT8 action = left ? AI_ACTION_FLANK_LEFT : AI_ACTION_FLANK_RIGHT;
 		soldier->aiData.usActionData = FindFlankingSpot(soldier, flankGrid, action);
 		if (!TileIsOutOfBounds(soldier->aiData.usActionData))
+		{
+			if (prone)
+				TraceAIDecision(soldier, "FLANK_CONTINUE", "reason=resume_from_prone goal=%d endpoint=%d",
+					flankGrid, soldier->aiData.usActionData);
 			return action;
+		}
 	}
 
 	soldier->numFlanks = MAX_FLANKS_RED;
