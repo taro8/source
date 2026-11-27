@@ -267,6 +267,16 @@ namespace
             position.sectorZ == gbWorldSectorZ && enemyMovementTurn - position.turn <= 1;
     }
 
+    bool RecentlyLeftBlockedDoor(const SOLDIERTYPE* soldier, INT32 grid)
+    {
+        if (soldier->bTeam != ENEMY_TEAM || soldier->aiData.bAlertStatus != STATUS_RED ||
+            soldier->ubID.i >= TOTAL_SOLDIERS)
+            return false;
+        const auto& detour = recentCautiousDetours[soldier->ubID.i];
+        return detour.grid == grid && detour.sectorX == gWorldSectorX && detour.sectorY == gWorldSectorY &&
+            detour.sectorZ == gbWorldSectorZ && enemyMovementTurn - detour.turn < 4;
+    }
+
     bool RecentlyLeftExposedTile(const SOLDIERTYPE* soldier, INT32 grid)
     {
         if (soldier->bTeam != ENEMY_TEAM || soldier->aiData.bAlertStatus != STATUS_RED ||
@@ -865,7 +875,8 @@ namespace
                 const INT32 next = NewGridNo(grid, DirectionInc(direction));
                 if (next == grid || TileIsOutOfBounds(next) ||
                     (shortFlank && PythSpacesAway(start, next) > shortFlankRadius) ||
-                    ((!coverApproach || seekDetour) && !flank && RecentlyLeftExposedTile(soldier, next)) ||
+                    ((!coverApproach || seekDetour) && !flank &&
+                        (RecentlyLeftExposedTile(soldier, next) || RecentlyLeftBlockedDoor(soldier, next))) ||
                     (seekDetour && next == avoidDetourReturn))
                     continue;
                 const auto edge = gubWorldMovementCosts[next][direction][0];
@@ -1559,10 +1570,15 @@ namespace
             if (cost > soldier->bActionPoints)
                 break;
             grid = next;
-            if (action == AI_ACTION_SEEK_OPPONENT && RecentlyLeftExposedTile(soldier, grid))
+            if (action == AI_ACTION_SEEK_OPPONENT)
             {
-                TraceAIDecision(soldier, "FALLBACK_LEG", "status=limited reason=recent_cover_exit tile=%d", grid);
-                break;
+                const bool blockedDoor = RecentlyLeftBlockedDoor(soldier, grid);
+                if (blockedDoor || RecentlyLeftExposedTile(soldier, grid))
+                {
+                    TraceAIDecision(soldier, "FALLBACK_LEG", "status=limited reason=%s tile=%d",
+                        blockedDoor ? "recent_doorway_detour" : "recent_cover_exit", grid);
+                    break;
+                }
             }
             if (flank)
             {
@@ -2145,8 +2161,15 @@ bool AIHasShelteredRoofApproach(SOLDIERTYPE* soldier, INT32 ground, INT32 landin
     if (soldier->ubID.i >= TOTAL_SOLDIERS || TileIsOutOfBounds(ground) || TileIsOutOfBounds(landing))
         return false;
     auto& visibility = GetRouteVisibility(soldier);
-    if (visibility.CountVisible(ground, 0, ANIM_STAND) || visibility.CountVisible(landing, 1, ANIM_STAND))
+    if (visibility.CountVisible(ground, 0, ANIM_STAND))
         return false;
+    // Taro: the ascent stays concealed, but a visible landing can still give projectile cover.
+    if (visibility.CountVisible(landing, 1, ANIM_STAND))
+    {
+        const auto landingExposure = visibility.ProjectileExposure(landing, 1, ANIM_STAND);
+        if (!landingExposure.sampledContacts || landingExposure.worstCTGT > maxCoverApproachCTGT)
+            return false;
+    }
     const int climbAP = GetAPsToClimbRoof(soldier, FALSE);
     if (ground == soldier->sGridNo)
         return soldier->bActionPoints >= climbAP;

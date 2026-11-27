@@ -6401,11 +6401,19 @@ INT16 ubMinAPCost;
 			coverPressure, currentProjectileExposure);
 	const bool protectedShot = coverPressure == 0 && ubBestAttackAction == AI_ACTION_FIRE_GUN &&
 		currentProjectileExposure >= 0 && currentProjectileExposure <= 40;
+	// Taro: when the shot is viable, keep pressure on the contact instead of
+	// leaving to search for perfect cover. Hard hits and sustained fire still take priority.
+	const bool directShot = canUseBlackCover && ubBestAttackAction == AI_ACTION_FIRE_GUN &&
+		BestAttack.ubOpponent != NOBODY && PersonalKnowledge(pSoldier, BestAttack.ubOpponent) == SEEN_CURRENTLY;
+	const bool usefulShot = directShot && coverPressure < 2 &&
+		BestAttack.ubChanceToReallyHit >= 12 && BestAttack.ubAPCost <= pSoldier->bActionPoints &&
+		(!pSoldier->aiData.bUnderFire || currentProjectileExposure <= 40);
+	const bool stayEngaged = protectedShot || usefulShot;
 	// Taro: a weak shot or an exposed firing position can yield to a covered flank,
 	// as long as a teammate is still engaging this opponent.
 	if (canUseBlackCover && coverPressure < 2 && peekReturnAP == 0 && ubCanMove && !gTacticalStatus.fInterruptOccurred &&
 		pSoldier->aiData.bNextAction == AI_ACTION_NONE &&
-		(!protectedShot || BestAttack.ubChanceToReallyHit < 35))
+		!stayEngaged && !AIFiredAtRecently(pSoldier, BestAttack.sTarget))
 	{
 		SoldierID flankOpponent = NOBODY;
 		INT8 flankLevel = -1;
@@ -6454,7 +6462,10 @@ INT16 ubMinAPCost;
 
 	// Taro: shift to nearby projectile cover even when the move leaves no shot this turn.
 	constexpr int localCoverShiftTiles = 4;
-	if (canUseBlackCover && !protectedShot && peekReturnAP == 0 && ubCanMove && pSoldier->pathing.bLevel == 0 &&
+	if (usefulShot && !protectedShot)
+		TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=stay_engaged chance=%d incoming=%d pressure=%d",
+			BestAttack.ubChanceToReallyHit, currentProjectileExposure, coverPressure);
+	if (canUseBlackCover && !stayEngaged && peekReturnAP == 0 && ubCanMove && pSoldier->pathing.bLevel == 0 &&
 		pSoldier->aiData.bOrders != STATIONARY && currentProjectileExposure >= 15)
 	{
 		AIFiringCover request{NOWHERE, 0, 0, currentProjectileExposure, 0, false, localCoverShiftTiles};
@@ -6472,7 +6483,7 @@ INT16 ubMinAPCost;
 
 	// Taro: being exposed is a reason to look for cover even after missing a shot.
 	const bool exposedGunfighter = currentProjectileExposure >= 15 && pSoldier->aiData.bOrders != STATIONARY;
-	const bool checkNearbyCover = (!protectedShot && peekReturnAP == 0 && ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
+	const bool checkNearbyCover = (!stayEngaged && peekReturnAP == 0 && ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
 		((ubBestAttackAction == AI_ACTION_NONE) || pSoldier->aiData.bLastAttackHit || exposedGunfighter || coverPressure > 0) &&
 		(pSoldier->bTeam != gbPlayerNum || pSoldier->aiData.fAIFlags & AI_RTP_OPTION_CAN_SEEK_COVER) &&
 		!(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER) )
@@ -6492,7 +6503,7 @@ INT16 ubMinAPCost;
 	const bool protectCoverPath = canUseBlackCover && pSoldier->pathing.bLevel == 0 &&
 		currentProjectileExposure >= 0;
 	const auto coverArrivalStance = gAnimControl[DetermineMovementMode(pSoldier, AI_ACTION_TAKE_COVER)].ubEndHeight;
-	if (protectedShot || peekReturnAP > 0)
+	if (stayEngaged || peekReturnAP > 0)
 		sBestCover = NOWHERE;
 	if (protectCoverPath && !TileIsOutOfBounds(sBestCover) &&
 		!AIHasProtectedCoverPath(pSoldier, sBestCover, coverArrivalStance, 0))
@@ -6927,7 +6938,8 @@ L_NEWAIM:
 			}
 
 			// IF WAY OUT OF EFFECTIVE RANGE TRY TO ADVANCE RESERVING ENOUGH AP FOR A SHOT IF NOT ACTED YET
-			if ((firingBudget > BestAttack.ubAPCost && firingBudget == pSoldier->bActionPoints) &&
+			// Taro: use the protected firing position rather than stepping into the open for a weak shot.
+			if (!stayEngaged && (firingBudget > BestAttack.ubAPCost && firingBudget == pSoldier->bActionPoints) &&
 				(pSoldier->aiData.bShock == 0) && 
 				(pSoldier->stats.bLife >= pSoldier->stats.bLifeMax / 2) && 
 				(BestAttack.ubChanceToReallyHit < 8) &&
