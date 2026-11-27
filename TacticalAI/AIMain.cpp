@@ -230,6 +230,29 @@ namespace
 {
     constexpr int TraceAllSoldiers = -2;
     unsigned traceTeamTurn = 0;
+    unsigned enemyMovementTurn = 0;
+
+    // Taro: stop a red-alert seek from immediately undoing an exposed cover retreat.
+    struct RecentCoverExit
+    {
+        INT32 grid = NOWHERE;
+        unsigned turn = 0;
+        int sectorX = 0;
+        int sectorY = 0;
+        int sectorZ = -1;
+    };
+
+    RecentCoverExit recentCoverExits[TOTAL_SOLDIERS];
+
+    bool RecentlyLeftExposedTile(const SOLDIERTYPE* soldier, INT32 grid)
+    {
+        if (soldier->bTeam != ENEMY_TEAM || soldier->aiData.bAlertStatus != STATUS_RED ||
+            soldier->ubID.i >= TOTAL_SOLDIERS)
+            return false;
+        const auto& exit = recentCoverExits[soldier->ubID.i];
+        return exit.grid == grid && exit.sectorX == gWorldSectorX && exit.sectorY == gWorldSectorY &&
+            exit.sectorZ == gbWorldSectorZ && enemyMovementTurn - exit.turn < 2;
+    }
     unsigned traceDecisionSequence = 0;
     unsigned traceDecisionBySoldier[TOTAL_SOLDIERS] = {};
 
@@ -644,7 +667,8 @@ namespace
     SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, RouteVisibilityContext& visibility,
         int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure,
         const RouteTraceThreat* advanceThreat = nullptr, int attackReserveAP = 0,
-        bool respectRoaming = false, bool flank = false, bool coverApproach = false, INT32 laneAlly = NOWHERE)
+        bool respectRoaming = false, bool flank = false, bool coverApproach = false, INT32 laneAlly = NOWHERE,
+        int exposedExitSteps = 1)
     {
 
         struct Node
@@ -803,7 +827,8 @@ namespace
             {
                 const INT32 next = NewGridNo(grid, DirectionInc(direction));
                 if (next == grid || TileIsOutOfBounds(next) ||
-                    (shortFlank && PythSpacesAway(start, next) > shortFlankRadius))
+                    (shortFlank && PythSpacesAway(start, next) > shortFlankRadius) ||
+                    (!coverApproach && !flank && RecentlyLeftExposedTile(soldier, next)))
                     continue;
                 const auto edge = gubWorldMovementCosts[next][direction][0];
                 if (edge < TRAVELCOST_DIRTROAD || edge > TRAVELCOST_DEBRIS ||
@@ -824,7 +849,9 @@ namespace
                 if (coverApproach)
                 {
                     const auto lane = visibility.ProjectileExposure(next, 0, movementStance);
-                    const bool canLeaveExposure = grid == start && startExposure.sampledContacts &&
+                    // Taro: the emergency exit allows one extra exposed step only at the start.
+                    const bool leavingStart = grid == start || (exposedExitSteps > 1 && current.parent == start);
+                    const bool canLeaveExposure = leavingStart && startExposure.sampledContacts &&
                         startExposure.worstCTGT > maxCoverApproachCTGT && lane.sampledContacts &&
                         lane.worstCTGT <= startExposure.worstCTGT;
                     const bool exposed = lane.sampledContacts
@@ -1227,6 +1254,12 @@ namespace
 
         // Taro: with a sightline, let the next combat decision use the reserved AP.
         const bool endTurn = advance ? !leg.contactView : protectedSeek || alternateFlank || stop != goal;
+        if (alternateFlank)
+        {
+            // Taro: an alternate approach ends the blocked flank instead of returning to it next turn.
+            soldier->numFlanks = MAX_FLANKS_RED;
+            TraceAIDecision(soldier, "FLANK_EXPOSURE", "status=completed_by_alternate goal=%d stop=%d", goal, stop);
+        }
         safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), endTurn};
         if (advance)
         {
@@ -1309,6 +1342,11 @@ namespace
             if (cost > soldier->bActionPoints)
                 break;
             grid = next;
+            if (action == AI_ACTION_SEEK_OPPONENT && RecentlyLeftExposedTile(soldier, grid))
+            {
+                TraceAIDecision(soldier, "FALLBACK_LEG", "status=limited reason=recent_cover_exit tile=%d", grid);
+                break;
+            }
             if (flank)
             {
                 exposureStreak = visibility.CountVisible(grid, 0, stance) ? exposureStreak + 1 : 0;
@@ -1619,7 +1657,7 @@ namespace
         const UINT16 mode = DetermineMovementMode(soldier, AI_ACTION_TAKE_COVER);
         const UINT16 previousMode = soldier->usUIMovementMode;
         auto& visibility = GetRouteVisibility(soldier);
-        const auto plan = [&](UINT16 moveMode)
+        const auto plan = [&](UINT16 moveMode, int exposedExitSteps = 1)
         {
             const UINT8 movingStance = gAnimControl[moveMode].ubEndHeight;
             const bool standTransition = stance != movingStance && (stance == ANIM_STAND || movingStance == ANIM_STAND);
@@ -1629,7 +1667,7 @@ namespace
             soldier->usUIMovementMode = moveMode;
             auto leg = FindSafeGroundLeg(soldier, soldier->sGridNo, grid, visibility,
                 soldier->bActionPoints - stanceAP - shotAP, soldier->usAnimState,
-                true, 0, nullptr, 0, false, false, true);
+                true, 0, nullptr, 0, false, false, true, NOWHERE, exposedExitSteps);
             soldier->usUIMovementMode = previousMode;
             return leg;
         };
@@ -1655,6 +1693,22 @@ namespace
             SafeLeg crouched = plan(SWATTING);
             if (CrouchWalkReducesExposure(visibility, crouched, preferred))
                 return crouched;
+        }
+        // Taro: when pinned in an exposed spot, accept a bounded dash if the
+        // stop itself gives real cover. This is a defensive move, with no shot reserved.
+        const auto current = visibility.ProjectileExposure(soldier->sGridNo, 0,
+            gAnimControl[soldier->usAnimState].ubEndHeight);
+        if (preferred.tiles.empty() && shotAP == 0 && soldier->aiData.bAlertStatus == STATUS_BLACK &&
+            current.sampledContacts && current.worstCTGT >= 75 && !TileIsOutOfBounds(grid))
+        {
+            const auto destination = visibility.ProjectileExposure(grid, 0, stance);
+            if (destination.sampledContacts && destination.worstCTGT <= maxCoverApproachCTGT)
+            {
+                SafeLeg escape = plan(RUNNING, 2);
+                if (!escape.tiles.empty())
+                    return escape;
+                return plan(SWATTING, 2);
+            }
         }
         return preferred;
     }
@@ -1682,7 +1736,18 @@ namespace
         path.usPathIndex = 0;
         path.bPathStored = FALSE;
         soldier->usUIMovementMode = leg.movementMode;
-        return soldier->EVENT_InternalGetNewSoldierPath(stop.grid, leg.movementMode, FALSE, FALSE, TRUE);
+        const INT32 origin = soldier->sGridNo;
+        const bool black = soldier->aiData.bAlertStatus == STATUS_BLACK;
+        const auto exposure = black ? GetRouteVisibility(soldier).ProjectileExposure(origin, 0,
+            gAnimControl[soldier->usAnimState].ubEndHeight) : RouteProjectileExposure{};
+        const bool started = soldier->EVENT_InternalGetNewSoldierPath(stop.grid, leg.movementMode, FALSE, FALSE, TRUE);
+        if (started && black && exposure.sampledContacts && exposure.worstCTGT >= 75)
+        {
+            recentCoverExits[soldier->ubID.i] = {origin, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
+            TraceAIDecision(soldier, "BLACK_COVER_EXIT", "avoidTile=%d stop=%d incoming=%d",
+                origin, stop.grid, exposure.worstCTGT);
+        }
+        return started;
     }
 }
 
@@ -1976,6 +2041,8 @@ void TraceAILoadedSave(int slot)
     // Taro: remembered route goals belong to the current loaded battle.
     routeVisibility.owner = nullptr;
     advanceAssignments.clear();
+    for (auto& exit : recentCoverExits)
+        exit = {};
     for (auto& threat : routeTraceThreats)
         threat = {};
 
@@ -2654,6 +2721,9 @@ void HandleSoldierAI( SOLDIERTYPE *pSoldier ) // FIXME - this function is named 
 
 void TraceAITeamTurn(UINT8 team)
 {
+    if (team == ENEMY_TEAM)
+        ++enemyMovementTurn;
+
     if (AITraceSoldier() == -1)
         return;
 
