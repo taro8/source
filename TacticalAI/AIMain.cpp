@@ -232,10 +232,17 @@ namespace
 
     // Taro: give routes a buffer beyond the configured normal visibility range.
     int PredictedRouteSightRange()
-    {
-        const int baseRange = MaxNormalDistanceVisible();
-        return baseRange > 0 ? baseRange + min((baseRange + 9) / 10, 10) : baseRange;
-    }
+	{
+		const int bonusPercent = 25; // <--- Change this single value (e.g., 10, 25, 50)
+		const int maxBonus = 10;     // <--- Optional cap
+
+		const int baseRange = MaxNormalDistanceVisible();
+		if (baseRange <= 0)
+			return baseRange;
+
+		const int bonus = (baseRange * bonusPercent + 99) / 100;
+		return baseRange + (std::min)(bonus, maxBonus);
+	}
 
     struct RouteTraceThreat
     {

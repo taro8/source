@@ -211,12 +211,22 @@ private:
     const SOLDIERTYPE* previous;
 };
 int AIPathVisibleContactCount(SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT16 movementMode);
+
 // Taro: stack overlapping sightlines within the per-tile exposure penalty cap.
 inline int AIPathExposureCost(int streak, int visibleContacts)
 {
-    const int cost = streak * visibleContacts;
-    return cost < 60 ? cost : 60;
+	// Taro: start at the original flat penalty, then add extraStepPenalty per extra visible step.
+	constexpr int firstVisibleStepCost = 10;
+	constexpr int extraStepPenalty = 2; // <--- Change this single value (e.g., 1, 2, 5)
+	constexpr int maxTileExposureCost = 100;
+
+	if (streak <= 0 || visibleContacts <= 0)
+		return 0;
+
+	const int cost = (firstVisibleStepCost + (streak - 1) * extraStepPenalty) * visibleContacts;
+	return cost < maxTileExposureCost ? cost : maxTileExposureCost;
 }
+
 void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     INT32 targetGrid, INT8 targetLevel, INT8 previous);
 
