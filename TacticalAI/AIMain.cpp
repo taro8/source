@@ -321,11 +321,12 @@ namespace
         int endStance = ANIM_STAND;
         int exposedSteps = 0;
         int longestExposure = 0;
+        int endingExposure = 0;
         bool concealed = false;
     };
 
     SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, const RouteTraceThreat& threat,
-        int availableAP, UINT16 startingAnimation, bool preferProgress)
+        int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure)
     {
 
         struct Node
@@ -371,6 +372,8 @@ namespace
         using QueueEntry = std::pair<int, INT32>;
         std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> pending;
         nodes[start].score = 0;
+        // Taro: an exposed turn boundary carries the active streak into the next leg.
+        nodes[start].streak = incomingExposure;
         pending.emplace(0, start);
         SafeLeg best;
         INT32 bestGrid = NOWHERE;
@@ -399,10 +402,16 @@ namespace
                         continue;
 
                     const bool concealed = !visibleFromThreat(grid, stances[stanceIndex]);
-                    // Taro: among equally exposed stops, make progress before saving spare AP.
+                    const int endingExposure = concealed ? 0 : max(1, current.streak);
+                    const int longestExposure = max(current.longest, endingExposure);
+
+                    // Taro: prefer concealed stops. If a stop must be visible, make progress
+                    // instead of stretching the same exposed crossing across several turns.
                     const auto rank = preferProgress
-                        ? std::make_tuple(distance, totalAP, static_cast<int>(!concealed), current.longest, current.exposed)
-                        : std::make_tuple(static_cast<int>(!concealed), current.longest, current.exposed, distance, totalAP);
+                        ? std::make_tuple(distance, totalAP, static_cast<int>(!concealed), longestExposure, current.exposed)
+                        : (concealed
+                            ? std::make_tuple(0, longestExposure, current.exposed, distance, totalAP)
+                            : std::make_tuple(1, distance, longestExposure, current.exposed, totalAP));
                     if (bestGrid != NOWHERE && bestRank <= rank)
                         continue;
 
@@ -412,7 +421,8 @@ namespace
                     best.stanceAP = stanceAP[stanceIndex];
                     best.endStance = stances[stanceIndex];
                     best.exposedSteps = current.exposed;
-                    best.longestExposure = current.longest;
+                    best.longestExposure = longestExposure;
+                    best.endingExposure = endingExposure;
                     best.concealed = concealed;
                 }
             }
@@ -467,11 +477,12 @@ namespace
     {
         constexpr unsigned maxLegs = 20;
         SafeRoute route;
+        int incomingExposure = 0;
         for (unsigned index = 0; index < maxLegs && start != goal; ++index)
         {
             const int availableAP = index == 0 ? firstTurnAP : futureTurnAP;
             SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, threat, availableAP,
-                startingAnimation, preferProgress);
+                startingAnimation, preferProgress, incomingExposure);
             if (leg.tiles.empty())
             {
                 route.status = "no_progress";
@@ -479,6 +490,7 @@ namespace
             }
 
             start = leg.tiles.front();
+            incomingExposure = leg.endingExposure;
             startingAnimation = leg.endStance == ANIM_PRONE ? PRONE :
                 (leg.endStance == ANIM_CROUCH ? CROUCHING : STANDING);
             route.legs.push_back(std::move(leg));
@@ -497,6 +509,7 @@ namespace
         int longestExposure = 0;
         INT32 stop = soldier->sGridNo;
         unsigned number = 0;
+        int incomingExposure = 0;
 
         for (const SafeLeg& leg : route.legs)
         {
@@ -517,10 +530,11 @@ namespace
                 tiles += std::to_string(*tile);
             }
             TraceAIDecision(soldier, "SAFE_ROUTE_LEG",
-                "preference=%s leg=%u from=%d stop=%d budget=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d tiles=%s",
+                "preference=%s leg=%u from=%d stop=%d budget=%d movementAP=%d stance=%d stanceAP=%d apLeft=%d concealed=%d exposedSteps=%d longestExposure=%d exposureIn=%d exposureOut=%d tiles=%s",
                 preference, number, leg.tiles.back(), stop, budget, leg.movementAP, leg.endStance,
                 leg.stanceAP, budget - legAP, static_cast<int>(leg.concealed),
-                leg.exposedSteps, leg.longestExposure, tiles.c_str());
+                leg.exposedSteps, leg.longestExposure, incomingExposure, leg.endingExposure, tiles.c_str());
+            incomingExposure = leg.endingExposure;
         }
 
         TraceAIDecision(soldier, "SAFE_ROUTE",
