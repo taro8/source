@@ -199,6 +199,7 @@ void TraceAILoadedSave(int slot);
 void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* format, ...);
 // Taro: use the soldier's believed disturbance when ranking seek and flank paths.
 void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level);
+void SetAIAdvanceToContact(const SOLDIERTYPE* soldier);
 class ScopedAIPathExposure
 {
 public:

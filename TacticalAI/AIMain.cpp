@@ -249,6 +249,7 @@ namespace
     {
         INT32 grid = NOWHERE;
         INT8 level = -1;
+        bool advanceToContact = false;
     };
     RouteTraceThreat routeTraceThreats[TOTAL_SOLDIERS];
     thread_local const SOLDIERTYPE* exposurePathSoldier = nullptr;
@@ -495,10 +496,12 @@ namespace
         int stopVisibleContacts = 0;
         RouteProjectileExposure stopProjectile;
         bool concealed = false;
+        bool contactView = false;
     };
 
     SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, RouteVisibilityContext& visibility,
-        int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure)
+        int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure,
+        const RouteTraceThreat* advanceThreat = nullptr)
     {
 
         struct Node
@@ -578,7 +581,17 @@ namespace
                     const bool covered = projectile.sampledContacts > 0 && projectile.worstCTGT == 0;
                     const int protection = covered ? 0 : (concealed ? 1 : 2);
                     const int ctgt = projectile.sampledContacts > 0 ? projectile.worstCTGT : 100;
-                    const auto rank = preferProgress
+                    // Taro: advance can accept being seen. Prioritize projectile protection,
+                    // then a sightline from the planned stance to the suspected contact.
+                    const FLOAT viewHeight = stances[stanceIndex] == ANIM_PRONE ? PRONE_LOS_POS :
+                        (stances[stanceIndex] == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+                    const bool contactView = advanceThreat && LocationToLocationLineOfSightTest(
+                        grid, 0, advanceThreat->grid, advanceThreat->level, TRUE,
+                        MaxNormalDistanceVisible(), viewHeight, STANDING_LOS_POS) != 0;
+                    const auto rank = advanceThreat
+                        ? std::make_tuple(ctgt, !contactView ? 1 : 0, distance, current.score,
+                            stopVisibleContacts, totalAP, 0)
+                        : preferProgress
                         ? std::make_tuple(distance, totalAP, stopVisibleContacts, current.exposureCost,
                             longestExposure, current.exposed, 0)
                         : std::make_tuple(protection, concealed ? 0 : stopVisibleContacts,
@@ -597,6 +610,7 @@ namespace
                     best.exposureCost = current.exposureCost;
                     best.stopVisibleContacts = stopVisibleContacts;
                     best.stopProjectile = projectile;
+                    best.contactView = contactView;
                     best.concealed = concealed;
                 }
             }
@@ -625,7 +639,13 @@ namespace
                 const bool visible = visibleContacts > 0;
                 const int streak = visible ? current.streak + 1 : 0;
                 const int exposureCost = AIPathExposureCost(streak, visibleContacts);
-                const int score = current.score + stepAP + (preferProgress ? 0 : exposureCost);
+                // Taro: for the direct approach, score the projectile lane along the route.
+                const auto projectile = advanceThreat ? visibility.ProjectileExposure(next, 0, movementStance) :
+                    RouteProjectileExposure{};
+                const int routePenalty = advanceThreat
+                    ? (projectile.sampledContacts ? projectile.worstCTGT / 10 : 10) + exposureCost / 4
+                    : (preferProgress ? 0 : exposureCost);
+                const int score = current.score + stepAP + routePenalty;
                 if (score >= candidate.score)
                     continue;
 
@@ -751,15 +771,31 @@ namespace
 
         const INT32 start = soldier->sGridNo;
         const INT32 goal = soldier->aiData.usActionData;
+        const RouteTraceThreat& threat = routeTraceThreats[soldier->ubID.i];
+        const bool advance = action == AI_ACTION_SEEK_OPPONENT && threat.advanceToContact;
         const int availableAP = soldier->bActionPoints;
+        // Taro: keep enough AP for a basic attack and a crouch after contact.
+        const int reserveAP = advance ? MinAPsToAttack(soldier, threat.grid, ADDTURNCOST, 0, TRUE) +
+            GetAPsCrouch(soldier, TRUE) : 0;
         const UINT16 startingAnimation = soldier->usAnimState;
         const UINT16 previousMode = soldier->usUIMovementMode;
         soldier->usUIMovementMode = DetermineMovementMode(soldier, action);
         // Taro: estimate future turns from the soldier's current full-turn AP budget.
         const int futureAP = soldier->bInitialActionPoints > 0 ? soldier->bInitialActionPoints : availableAP;
-        const SafeRoute concealed = CalculateSafeGroundRoute(soldier, start, goal, visibility,
-            availableAP, futureAP, startingAnimation, false);
-        if (AITraceDecisionId(soldier->ubID.i))
+        SafeRoute concealed;
+        if (advance)
+        {
+            SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, visibility,
+                availableAP - reserveAP, startingAnimation, false, 0, &threat);
+            if (!leg.tiles.empty())
+                concealed.legs.push_back(std::move(leg));
+        }
+        else
+        {
+            concealed = CalculateSafeGroundRoute(soldier, start, goal, visibility,
+                availableAP, futureAP, startingAnimation, false);
+        }
+        if (!advance && AITraceDecisionId(soldier->ubID.i))
         {
             TraceSafeGroundRoute(soldier, concealed, "concealment", goal, availableAP, futureAP);
             const SafeRoute progress = CalculateSafeGroundRoute(soldier, start, goal, visibility,
@@ -767,10 +803,21 @@ namespace
             TraceSafeGroundRoute(soldier, progress, "progress", goal, availableAP, futureAP);
         }
 
+        // Taro: preserve the combat AP reserve if no cautious leg can be dispatched.
+        const auto holdAdvance = [&]()
+        {
+            TraceAIDecision(soldier, "ADVANCE_CONTACT", "status=hold goal=%d reserveAP=%d", goal, reserveAP);
+            ActionDone(soldier);
+            EndAIGuysTurn(soldier);
+            return true;
+        };
+
         if (concealed.legs.empty() || concealed.legs.front().tiles.size() < 2 ||
             concealed.legs.front().tiles.size() > MAX_PATH_LIST_SIZE + 1)
         {
             soldier->usUIMovementMode = previousMode;
+            if (advance)
+                return holdAdvance();
             TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_no_usable_leg goal=%d", goal);
             return false;
         }
@@ -798,6 +845,8 @@ namespace
             if (direction == NUM_WORLD_DIRECTIONS || !NewOKDestination(soldier, *tile, TRUE, 0))
             {
                 soldier->usUIMovementMode = previousMode;
+                if (advance)
+                    return holdAdvance();
                 TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_invalid_step goal=%d tile=%d", goal, *tile);
                 return false;
             }
@@ -817,13 +866,21 @@ namespace
             soldier->aiData.usActionData = goal;
             soldier->usUIMovementMode = previousMode;
             path.usPathDataSize = path.usPathIndex = 0;
+            if (advance)
+                return holdAdvance();
             TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_start_failed goal=%d stop=%d", goal, stop);
             return false;
         }
 
-        safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), stop != goal};
+        // Taro: with a sightline, let the next combat decision use the reserved AP.
+        const bool endTurn = advance ? !leg.contactView : stop != goal;
+        safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), endTurn};
+        if (advance)
+            TraceAIDecision(soldier, "ADVANCE_CONTACT",
+                "status=applied threat=%d stop=%d contactView=%d reserveAP=%d endTurn=%d",
+                threat.grid, stop, static_cast<int>(leg.contactView), reserveAP, static_cast<int>(endTurn));
         TraceAIDecision(soldier, "SAFE_LEG", "status=applied goal=%d stop=%d steps=%u stance=%d endTurn=%d",
-            goal, stop, static_cast<unsigned>(count), leg.endStance, static_cast<int>(stop != goal));
+            goal, stop, static_cast<unsigned>(count), leg.endStance, static_cast<int>(endTurn));
         int step = 0;
         for (auto planned = leg.tiles.rbegin(); planned != leg.tiles.rend(); ++planned)
             TraceAIDecision(soldier, "SAFE_LEG_TILE", "step=%d tile=%d", step++, *planned);
@@ -985,6 +1042,13 @@ namespace
 }
 
 // Taro: scope route exposure to the current soldier's turn-based movement.
+// Taro: attach this movement role to the current decision's threat.
+void SetAIAdvanceToContact(const SOLDIERTYPE* soldier)
+{
+    if (soldier->ubID.i < TOTAL_SOLDIERS)
+        routeTraceThreats[soldier->ubID.i].advanceToContact = true;
+}
+
 void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level)
 {
     if (soldier->ubID.i < TOTAL_SOLDIERS)
@@ -3028,6 +3092,8 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
             const UINT16 routeStartingAnimation = pSoldier->usAnimState;
             if (DispatchSafeGroundLeg(pSoldier))
             {
+                if (pSoldier->aiData.bAction == AI_ACTION_NONE)
+                    return FALSE;
                 TraceAIRouteVisibility(pSoldier, routeStartingAP, routeStartingAnimation, true);
                 pSoldier->pathing.sBlackList = NOWHERE;
                 break;
