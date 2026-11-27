@@ -613,7 +613,7 @@ UINT8 NumberOfTeamMatesAdjacent( SOLDIERTYPE * pSoldier, INT32 sGridNo )
 	return( ubCount );
 }
 
-INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *piPercentBetter)
+INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *piPercentBetter, AIFiringCover* firingCover)
 {
 	DebugMsg(TOPIC_JA2AI,DBG_LEVEL_3,String("FindBestNearbyCover"));
 
@@ -1027,6 +1027,16 @@ INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *piPercentB
 
 			// OK, this place shows potential.	How useful is it as cover?
 			// EVALUATE EACH GRID #, remembering the BEST PROTECTED ONE
+			// Taro: require a usable firing stance before ranking this cover tile.
+			int firingStance = -1;
+			if (firingCover)
+			{
+				firingStance = ChooseAIFiringCoverStance(pSoldier, sGridNo, gAnimControl[usMovementMode].ubEndHeight,
+					pSoldier->bActionPoints - iPathCost, *firingCover);
+				if (firingStance < 0)
+					continue;
+			}
+
 			iCoverValue = 0;
 			iCoverScale = 0;
 
@@ -1155,6 +1165,8 @@ INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *piPercentB
 #endif
 				// remember it instead
 				sBestCover = sGridNo;
+				if (firingCover)
+					firingCover->stance = static_cast<UINT8>(firingStance);
 				iBestCoverValue = iCoverValue;
 				iBestCoverScale = iCoverScale;
 			}

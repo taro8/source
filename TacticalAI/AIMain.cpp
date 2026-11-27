@@ -1242,6 +1242,94 @@ namespace
 }
 
 // Taro: elect the closest eligible rifleman who knows this contact.
+// Taro: use projectile protection independently from visibility when choosing a firing stance.
+int AICurrentProjectileExposure(SOLDIERTYPE* soldier)
+{
+    const auto result = GetRouteVisibility(soldier).ProjectileExposure(soldier->sGridNo, soldier->pathing.bLevel,
+        gAnimControl[soldier->usAnimState].ubEndHeight);
+    return result.sampledContacts ? result.worstCTGT : -1;
+}
+
+int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalStance,
+    int availableAP, const AIFiringCover& request)
+{
+    constexpr int minimumCoverGain = 15;
+    if (request.currentExposure < minimumCoverGain || availableAP < request.shotAP ||
+        grid == request.target || TileIsOutOfBounds(grid) || TileIsOutOfBounds(request.target) ||
+        request.level < 0 || request.level > 1 ||
+        GetRangeInCellCoordsFromGridNoDiff(grid, request.target) > request.weaponRange)
+        return -1;
+
+    const int level = soldier->pathing.bLevel;
+    auto& visibility = GetRouteVisibility(soldier);
+    int bestExposure = request.currentExposure - minimumCoverGain;
+    int bestStanceAP = availableAP + 1;
+    int best = -1;
+    const int stances[] = {ANIM_STAND, ANIM_CROUCH, ANIM_PRONE};
+    for (const int stance : stances)
+    {
+        if (grid == soldier->sGridNo && !IsValidStance(soldier, static_cast<UINT8>(stance)))
+            continue;
+
+        const bool standTransition = stance != arrivalStance && (stance == ANIM_STAND || arrivalStance == ANIM_STAND);
+        const bool proneTransition = stance != arrivalStance && (stance == ANIM_PRONE || arrivalStance == ANIM_PRONE);
+        const int stanceAP = (standTransition ? GetAPsCrouch(soldier, TRUE) : 0) +
+            (proneTransition ? GetAPsProne(soldier, TRUE) : 0);
+        if (stanceAP + request.shotAP > availableAP)
+            continue;
+
+        const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
+            (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+        if (!LocationToLocationLineOfSightTest(grid, level, request.target, request.level,
+            TRUE, MaxNormalDistanceVisible(), height, STANDING_LOS_POS))
+            continue;
+
+        const auto incoming = visibility.ProjectileExposure(grid, level, stance);
+        if (!incoming.sampledContacts || incoming.worstCTGT > bestExposure ||
+            (incoming.worstCTGT == bestExposure && stanceAP >= bestStanceAP))
+            continue;
+
+        // Taro: sample the outgoing lane from this position and stance with the generic projectile.
+        INT16 x, y, targetX, targetY;
+        ConvertGridNoToCenterCellXY(grid, &x, &y);
+        ConvertGridNoToCenterCellXY(request.target, &targetX, &targetY);
+        const FLOAT z = STANDING_TORSO_TARGET_POS + request.level * PROFILE_Z_SIZE * HEIGHT_UNITS_PER_INDEX +
+            CONVERT_PIXELS_TO_HEIGHTUNITS(gpWorldLevelData[request.target].sHeight);
+        const INT32 oldGrid = soldier->sGridNo;
+        const FLOAT oldX = soldier->dXPos, oldY = soldier->dYPos;
+        const UINT16 oldAnimation = soldier->usAnimState;
+        const UINT16 oldWeapon = soldier->usAttackingWeapon;
+        const SoldierID oldTarget = soldier->ubCTGTTargetID;
+        soldier->sGridNo = grid;
+        soldier->dXPos = static_cast<FLOAT>(x);
+        soldier->dYPos = static_cast<FLOAT>(y);
+        soldier->usAnimState = stance == ANIM_PRONE ? PRONE : (stance == ANIM_CROUCH ? CROUCHING : STANDING);
+        soldier->usAttackingWeapon = 0;
+        soldier->ubCTGTTargetID = NOBODY;
+        const int outgoing = ChanceToGetThrough(soldier, static_cast<FLOAT>(targetX), static_cast<FLOAT>(targetY), z);
+        soldier->ubCTGTTargetID = oldTarget;
+        soldier->usAttackingWeapon = oldWeapon;
+        soldier->usAnimState = oldAnimation;
+        soldier->dYPos = oldY;
+        soldier->dXPos = oldX;
+        soldier->sGridNo = oldGrid;
+        if (outgoing <= 0)
+            continue;
+
+        bestExposure = incoming.worstCTGT;
+        bestStanceAP = stanceAP;
+        best = stance;
+    }
+    return best;
+}
+
+void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance)
+{
+    // Taro: use the normal movement completion hook to switch stance on arrival.
+    if (soldier->ubID.i < TOTAL_SOLDIERS)
+        safeMovementStops[soldier->ubID.i] = {grid, AI_ACTION_TAKE_COVER, stance, false};
+}
+
 bool TryAIProtectedSeek(SOLDIERTYPE* soldier, INT32 goal)
 {
     // Taro: a failed long path can still have a reachable protected local stop.

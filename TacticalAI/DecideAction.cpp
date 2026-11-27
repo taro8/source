@@ -6230,9 +6230,50 @@ INT16 ubMinAPCost;
 	// and either he can't attack any more, or his attack did wound someone
 	iCoverPercentBetter = 0;
 	
-	// Taro: expose when black-alert logic skips the nearby cover search.
+	// Taro: prefer a protected firing position when we can also afford the shot.
+	int currentProjectileExposure = -1;
+	if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
+		IS_MERC_BODY_TYPE(pSoldier) && !pSoldier->IsZombie() && !bInWater &&
+		!gfHiddenInterrupt && !(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER) &&
+		ubBestAttackAction == AI_ACTION_FIRE_GUN && !TileIsOutOfBounds(BestAttack.sTarget) &&
+		usRange > 0 && GetRangeInCellCoordsFromGridNoDiff(pSoldier->sGridNo, BestAttack.sTarget) <= usRange)
+	{
+		const int exposure = AICurrentProjectileExposure(pSoldier);
+		currentProjectileExposure = exposure;
+		AIFiringCover request{BestAttack.sTarget, BestAttack.bTargetLevel, BestAttack.ubAPCost, exposure, usRange};
+		const auto currentStance = gAnimControl[pSoldier->usAnimState].ubEndHeight;
+		const int stance = ChooseAIFiringCoverStance(pSoldier, pSoldier->sGridNo, currentStance,
+			pSoldier->bActionPoints, request);
+		if (stance >= 0 && stance != currentStance)
+		{
+			TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=stance target=%d stance=%d incoming=%d shotAP=%d",
+				request.target, stance, exposure, request.shotAP);
+			pSoldier->aiData.usActionData = stance;
+			return AI_ACTION_CHANGE_STANCE;
+		}
+
+		if (ubCanMove && exposure >= 15 && pSoldier->aiData.bOrders != STATIONARY)
+		{
+			INT32 coverGain = 0;
+			const INT32 cover = FindBestNearbyCover(pSoldier, pSoldier->aiData.bAIMorale, &coverGain, &request);
+			if (!TileIsOutOfBounds(cover))
+			{
+				TraceAIDecision(pSoldier, "BLACK_FIRE_COVER",
+					"choice=move_before_fire target=%d stop=%d stance=%d incoming=%d coverGain=%d shotAP=%d",
+					request.target, cover, request.stance, exposure, coverGain, request.shotAP);
+				AIPlanCoverStance(pSoldier, cover, request.stance);
+				pSoldier->aiData.usActionData = cover;
+				return AI_ACTION_TAKE_COVER;
+			}
+			TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=no_affordable_position target=%d incoming=%d shotAP=%d",
+				request.target, exposure, request.shotAP);
+		}
+	}
+
+	// Taro: being exposed is a reason to look for cover even after missing a shot.
+	const bool exposedGunfighter = currentProjectileExposure >= 15 && pSoldier->aiData.bOrders != STATIONARY;
 	const bool checkNearbyCover = (ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
-		((ubBestAttackAction == AI_ACTION_NONE) || pSoldier->aiData.bLastAttackHit) &&
+		((ubBestAttackAction == AI_ACTION_NONE) || pSoldier->aiData.bLastAttackHit || exposedGunfighter) &&
 		(pSoldier->bTeam != gbPlayerNum || pSoldier->aiData.fAIFlags & AI_RTP_OPTION_CAN_SEEK_COVER) &&
 		!(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER) )
 		|| fAllowCoverCheck;
@@ -6323,12 +6364,14 @@ INT16 ubMinAPCost;
 
 		DebugAI(AI_MSG_INFO, pSoldier, String("iOffense %d iDefense %d", iOffense, iDefense));
 
-		// Taro: record the final scores before committing to fire or reposition.
-		TraceAIDecision(pSoldier, "BLACK_ATTACK_COVER", "offense=%d defense=%d choice=%s",
-			iOffense, iDefense, iDefense > iOffense ? "cover" : "attack");
+		// Taro: under fire, a substantial cover improvement can take priority
+		// when there is no affordable position that also lets us fire this turn.
+		const bool urgentCover = exposedGunfighter && pSoldier->aiData.bUnderFire && iCoverPercentBetter >= 25;
+		const bool chooseCover = urgentCover || iDefense > iOffense;
+		TraceAIDecision(pSoldier, "BLACK_ATTACK_COVER", "offense=%d defense=%d urgentCover=%d choice=%s",
+			iOffense, iDefense, static_cast<int>(urgentCover), chooseCover ? "cover" : "attack");
 
-		// if his defensive instincts win out, forget all about the attack
-		if (iDefense > iOffense)
+		if (chooseCover)
 		{
 			DebugAI(AI_MSG_INFO, pSoldier, String("[decided taking cover, disable attack]"));
 			ubBestAttackAction = AI_ACTION_NONE;

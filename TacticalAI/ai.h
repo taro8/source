@@ -235,7 +235,23 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
 INT8	ExecuteAction(SOLDIERTYPE *pSoldier);
 
 INT32 FindAdjacentSpotBeside(SOLDIERTYPE *pSoldier, INT32 sGridNo);
-INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *pPercentBetter);
+// Taro: optional constraints for moving to cover and firing in the same turn.
+struct AIFiringCover
+{
+    INT32 target;
+    INT8 level;
+    int shotAP;
+    int currentExposure;
+    int weaponRange;
+    UINT8 stance = 0;
+};
+
+int AICurrentProjectileExposure(SOLDIERTYPE* soldier);
+int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalStance,
+    int availableAP, const AIFiringCover& request);
+void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance);
+INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *pPercentBetter,
+    AIFiringCover* firingCover = nullptr);
 INT32 FindClosestDoor( SOLDIERTYPE * pSoldier );
 INT32 FindNearbyPointOnEdgeOfMap( SOLDIERTYPE * pSoldier, INT8 * pbDirection );
 INT32 FindNearestEdgePoint( INT32 sGridNo );
