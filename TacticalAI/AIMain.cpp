@@ -230,6 +230,13 @@ namespace
     unsigned traceDecisionSequence = 0;
     unsigned traceDecisionBySoldier[TOTAL_SOLDIERS] = {};
 
+    // Taro: give routes a buffer beyond the configured normal visibility range.
+    int PredictedRouteSightRange()
+    {
+        const int baseRange = MaxNormalDistanceVisible();
+        return baseRange > 0 ? baseRange + min((baseRange + 9) / 10, 10) : baseRange;
+    }
+
     struct RouteTraceThreat
     {
         INT32 grid = NOWHERE;
@@ -338,7 +345,7 @@ namespace
 
         const UINT16 mode = soldier->usUIMovementMode;
         const auto movementStance = gAnimControl[mode].ubHeight;
-        const int range = MaxNormalDistanceVisible();
+        const int range = PredictedRouteSightRange();
         const auto visibleFromThreat = [&](INT32 grid, int stance)
         {
             const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
@@ -577,7 +584,7 @@ namespace
 
         TraceSafeGroundLeg(soldier, threat, startingAP, startingAnimation);
 
-        const int sightRange = MaxNormalDistanceVisible();
+        const int sightRange = PredictedRouteSightRange();
         const auto height = gAnimControl[soldier->usUIMovementMode].ubHeight;
         const FLOAT targetHeight = height == ANIM_PRONE ? PRONE_LOS_POS :
             (height == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
@@ -717,7 +724,7 @@ bool AIPathTileVisible(const SOLDIERTYPE* soldier, INT32 grid, INT8 level, UINT1
     if (TileIsOutOfBounds(threat.grid) || threat.level < 0 || threat.level > 1)
         return false;
 
-    const int range = MaxNormalDistanceVisible();
+    const int range = PredictedRouteSightRange();
     const auto height = gAnimControl[movementMode].ubHeight;
     const FLOAT targetHeight = height == ANIM_PRONE ? PRONE_LOS_POS :
         (height == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
