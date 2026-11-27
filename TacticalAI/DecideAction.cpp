@@ -3891,7 +3891,8 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 			traceScores("initial");
 
 			// Taro: score Watch using the same visible tile the soldier can actually watch.
-			const INT8 bHighestWatchLoc = GetHighestVisibleWatchedLoc(pSoldier->ubID);
+			// Taro: don't abandon an advance to watch a tile an ally already holds.
+			const INT8 bHighestWatchLoc = GetHighestVisibleWatchedLoc(pSoldier->ubID, pSoldier->bTeam == ENEMY_TEAM);
 			const bool hasVisibleWatchLoc = bHighestWatchLoc != -1;
 			const INT32 watchGrid = hasVisibleWatchLoc ? gsWatchedLoc[pSoldier->ubID][bHighestWatchLoc] : NOWHERE;
 			const int watchLevel = hasVisibleWatchLoc ? gbWatchedLocLevel[pSoldier->ubID][bHighestWatchLoc] : -1;

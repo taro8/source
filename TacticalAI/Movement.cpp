@@ -486,7 +486,9 @@ INT32 InternalGoAsFarAsPossibleTowards(SOLDIERTYPE *pSoldier, INT32 sDesGrid, IN
 	}
 
 	pSoldier->usUIMovementMode = DetermineMovementMode(pSoldier, bAction );
-	if ( pSoldier->usUIMovementMode == RUNNING && fFlags & FLAG_CAUTIOUS )
+	// Taro: an unready standing enemy keeps the running mode even on a cautious plot.
+	if ( pSoldier->usUIMovementMode == RUNNING && fFlags & FLAG_CAUTIOUS &&
+		!AIUsesStandingCombatMovement(pSoldier, bAction) )
 	{
 		pSoldier->usUIMovementMode = WALKING;
 	}

@@ -8812,8 +8812,9 @@ static void HandleSuppressionFire( SoldierID ubTargetedMerc, SoldierID ubCausedA
             DebugMsg(TOPIC_JA2,DBG_LEVEL_3,String("HandleSuppressionFire: soldier id = %d, life = %d, suppression points = %d",pSoldier->ubID,pSoldier->stats.bLife, pSoldier->ubSuppressionPoints));
             DebugMsg(TOPIC_JA2,DBG_LEVEL_3,String("HandleSuppressionFire: calc suppression tolerance"));
 
-			// sevenfm: set attack spot as watched location
-			if (pAttacker && pSoldier->bTeam == ENEMY_TEAM && !TileIsOutOfBounds(pAttacker->sGridNo))
+			// Taro: only a hostile attack can seed a watched shooter position.
+			if (pAttacker && pSoldier->bTeam == ENEMY_TEAM && pAttacker->bSide != pSoldier->bSide &&
+				!CONSIDERED_NEUTRAL(pSoldier, pAttacker) && !TileIsOutOfBounds(pAttacker->sGridNo))
 			{
 				IncrementWatchedLoc(pSoldier->ubID, pAttacker->sGridNo, pAttacker->pathing.bLevel);
 			}

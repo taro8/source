@@ -337,8 +337,36 @@ UINT8 ShootingStanceChange( SOLDIERTYPE * pSoldier, ATTACKTYPE * pAttack, INT8 b
 }
 
 
+// Taro: use standing combat movement for enemy infantry repositioning.
+bool AIUsesStandingCombatMovement(SOLDIERTYPE* soldier, INT8 action)
+{
+	return gfTurnBasedAI && soldier->bTeam == ENEMY_TEAM && IS_MERC_BODY_TYPE(soldier) &&
+		!soldier->IsZombie() && soldier->aiData.bAlertStatus >= STATUS_RED &&
+		gAnimControl[soldier->usAnimState].ubEndHeight == ANIM_STAND &&
+		!soldier->MercInWater() && !soldier->bReverse && soldier->bBlindedCounter == 0 &&
+		!(soldier->flags.uiStatusFlags & SOLDIER_BOXER) &&
+		(action == AI_ACTION_SEEK_OPPONENT || action == AI_ACTION_GET_CLOSER ||
+		 action == AI_ACTION_TAKE_COVER || action == AI_ACTION_RUN_AWAY ||
+		 action == AI_ACTION_FLANK_LEFT || action == AI_ACTION_FLANK_RIGHT);
+}
+
 UINT16 DetermineMovementMode( SOLDIERTYPE * pSoldier, INT8 bAction )
 {
+	if (AIUsesStandingCombatMovement(pSoldier, bAction))
+	{
+		// Taro: the engine converts WALKING to the matching ready animation.
+		const bool approaching = bAction == AI_ACTION_SEEK_OPPONENT || bAction == AI_ACTION_GET_CLOSER;
+		const bool deliberate = (pSoldier->aiData.fAIFlags & AI_CAUTIOUS) || pSoldier->aiData.bAlertStatus == STATUS_BLACK;
+		const bool weaponReady = gGameExternalOptions.fAllowWalkingWithWeaponRaised &&
+			(gAnimControl[pSoldier->usAnimState].uiFlags & (ANIM_FIREREADY | ANIM_FIRE)) &&
+			pSoldier->inv[HANDPOS].exists() && Item[pSoldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
+			!ItemIsRocketLauncher(pSoldier->inv[HANDPOS].usItem);
+		if (approaching && deliberate && weaponReady && !pSoldier->aiData.bUnderFire)
+			return WALKING;
+
+		return RUNNING;
+	}
+
 	if ( pSoldier->IsFastMovement() )
 	{
 		return( RUNNING );
@@ -588,7 +616,8 @@ void NewDest(SOLDIERTYPE *pSoldier, INT32 usGridNo)
 		//pSoldier->pathing.sDestination = usGridNo;
 		BOOLEAN fSet = FALSE;
 
-		if (IS_MERC_BODY_TYPE(pSoldier) && pSoldier->aiData.bAction == AI_ACTION_TAKE_COVER && (pSoldier->aiData.bAttitude == DEFENSIVE || pSoldier->aiData.bAttitude == CUNNINGSOLO || pSoldier->aiData.bAttitude == CUNNINGAID) && (SoldierDifficultyLevel(pSoldier) >= 2))
+		if (!AIUsesStandingCombatMovement(pSoldier, pSoldier->aiData.bAction) &&
+			IS_MERC_BODY_TYPE(pSoldier) && pSoldier->aiData.bAction == AI_ACTION_TAKE_COVER && (pSoldier->aiData.bAttitude == DEFENSIVE || pSoldier->aiData.bAttitude == CUNNINGSOLO || pSoldier->aiData.bAttitude == CUNNINGAID) && (SoldierDifficultyLevel(pSoldier) >= 2))
 		{
 			UINT16 usMovementMode;
 

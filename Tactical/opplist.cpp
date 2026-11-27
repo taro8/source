@@ -7587,7 +7587,7 @@ INT8 GetWatchedLocPoints( UINT16 ubID, INT32 sGridNo, INT8 bLevel )
 }
 
 
-INT8 GetHighestVisibleWatchedLoc( UINT16 ubID )
+INT8 GetHighestVisibleWatchedLoc( UINT16 ubID, bool skipFriendlyOccupied )
 {
 	INT8	bLoop;
 	INT8	bHighestLoc = -1;
@@ -7597,6 +7597,15 @@ INT8 GetHighestVisibleWatchedLoc( UINT16 ubID )
 	{		
 		if (!TileIsOutOfBounds(gsWatchedLoc[ ubID ][ bLoop ]) && gubWatchedLocPoints[ ubID ][ bLoop ] > bHighestPoints )
 		{
+			// Taro: a friendly-held tile is already covered by our side.
+			if (skipFriendlyOccupied)
+			{
+				const SoldierID occupant = WhoIsThere2(gsWatchedLoc[ubID][bLoop], gbWatchedLocLevel[ubID][bLoop]);
+				if (occupant != NOBODY && occupant->bSide == MercPtrs[ubID]->bSide &&
+					occupant->stats.bLife >= OKLIFE)
+					continue;
+			}
+
 			// look at standing height
 			if ( SoldierTo3DLocationLineOfSightTest( MercPtrs[ ubID ], gsWatchedLoc[ ubID ][ bLoop ], gbWatchedLocLevel[ ubID ][ bLoop ], 3, TRUE, CALC_FROM_WANTED_DIR ) )
 			{

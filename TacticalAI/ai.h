@@ -201,6 +201,7 @@ void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* 
 void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level);
 bool AssignAIAdvanceToContact(SOLDIERTYPE* soldier, INT32 threatGrid, INT8 threatLevel);
 bool TryAIProtectedSeek(SOLDIERTYPE* soldier, INT32 goal);
+bool AIUsesStandingCombatMovement(SOLDIERTYPE* soldier, INT8 action);
 class ScopedAIPathExposure
 {
 public:

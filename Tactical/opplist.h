@@ -152,7 +152,7 @@ void NoticeUnseenAttacker( SOLDIERTYPE * pAttacker, SOLDIERTYPE * pDefender, INT
 BOOLEAN MercSeesCreature( SOLDIERTYPE * pSoldier );
 
 INT8 GetWatchedLocPoints( UINT16 ubID, INT32 sGridNo, INT8 bLevel );
-INT8 GetHighestVisibleWatchedLoc( UINT16 ubID );
+INT8 GetHighestVisibleWatchedLoc( UINT16 ubID, bool skipFriendlyOccupied = false );
 INT8 GetHighestWatchedLocPoints( UINT16 ubID );
 
 void TurnOffEveryonesMuzzleFlashes( void );
