@@ -2487,6 +2487,10 @@ static INT8 ContinueInfantryFlank(SOLDIERTYPE* soldier, INT32 flankGrid)
 }
 INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 {
+	// Taro: a peek that failed to find contact goes back behind cover.
+	if (AITryReturnFromPeek(pSoldier))
+		return AI_ACTION_TAKE_COVER;
+
 	INT8	bActionReturned;
 	INT32	iDummy;
 	INT32	iChance;
@@ -4963,6 +4967,10 @@ BOOLEAN SoldierCondFalse(SOLDIERTYPE *pSoldier)			{ return FALSE; }
 
 INT8 DecideActionBlack(SOLDIERTYPE *pSoldier)
 {
+	// Taro: finish a peek before starting another black-alert action.
+	if (AIPeekAlreadyFired(pSoldier) && AITryReturnFromPeek(pSoldier))
+		return AI_ACTION_TAKE_COVER;
+
 	INT32	iCoverPercentBetter, iOffense, iDefense, iChance;
 	INT32	sClosestOpponent = NOWHERE,sBestCover = NOWHERE;//dnl ch58 160813
  INT32	sClosestDisturbance;
@@ -6243,12 +6251,24 @@ INT16 ubMinAPCost;
 	// and either he can't attack any more, or his attack did wound someone
 	iCoverPercentBetter = 0;
 	
+	// Taro: fire once on a budgeted peek, then use the reserved AP to get back.
+	const int peekReturnAP = AIPeekReturnReserve(pSoldier);
+	if (peekReturnAP > 0 && (AIPeekAlreadyFired(pSoldier) || ubBestAttackAction != AI_ACTION_FIRE_GUN ||
+		BestAttack.ubAPCost + peekReturnAP > pSoldier->bActionPoints) && AITryReturnFromPeek(pSoldier))
+		return AI_ACTION_TAKE_COVER;
+
 	// Taro: prefer a protected firing position when we can also afford the shot.
 	const bool canUseBlackCover = gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
 		IS_MERC_BODY_TYPE(pSoldier) && !pSoldier->IsZombie() && !bInWater &&
 		!gfHiddenInterrupt && !(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER);
 	const int currentProjectileExposure = canUseBlackCover ? AICurrentProjectileExposure(pSoldier) : -1;
-	if (canUseBlackCover && ubBestAttackAction == AI_ACTION_FIRE_GUN && !TileIsOutOfBounds(BestAttack.sTarget) &&
+	// Taro: use a workable firing lane once we have meaningful protection.
+	const bool protectedShot = ubBestAttackAction == AI_ACTION_FIRE_GUN &&
+		currentProjectileExposure >= 0 && currentProjectileExposure <= 40;
+	if (protectedShot)
+		TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=hold_firing_position incoming=%d shotAP=%d",
+			currentProjectileExposure, BestAttack.ubAPCost);
+	if (canUseBlackCover && !protectedShot && peekReturnAP == 0 && ubBestAttackAction == AI_ACTION_FIRE_GUN && !TileIsOutOfBounds(BestAttack.sTarget) &&
 		usRange > 0 && GetRangeInCellCoordsFromGridNoDiff(pSoldier->sGridNo, BestAttack.sTarget) <= usRange)
 	{
 		const int exposure = currentProjectileExposure;
@@ -6284,7 +6304,7 @@ INT16 ubMinAPCost;
 
 	// Taro: shift to nearby projectile cover even when the move leaves no shot this turn.
 	constexpr int localCoverShiftTiles = 4;
-	if (canUseBlackCover && ubCanMove && pSoldier->pathing.bLevel == 0 &&
+	if (canUseBlackCover && !protectedShot && peekReturnAP == 0 && ubCanMove && pSoldier->pathing.bLevel == 0 &&
 		pSoldier->aiData.bOrders != STATIONARY && currentProjectileExposure >= 15)
 	{
 		AIFiringCover request{NOWHERE, 0, 0, currentProjectileExposure, 0, false, localCoverShiftTiles};
@@ -6294,7 +6314,7 @@ INT16 ubMinAPCost;
 		{
 			TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=local_cover_shift stop=%d stance=%d incoming=%d coverGain=%d",
 				cover, request.stance, currentProjectileExposure, coverGain);
-			AIPlanCoverStance(pSoldier, cover, request.stance, AI_ACTION_TAKE_COVER);
+			AIPlanCoverStance(pSoldier, cover, request.stance, AI_ACTION_TAKE_COVER, 0, true);
 			pSoldier->aiData.usActionData = cover;
 			return AI_ACTION_TAKE_COVER;
 		}
@@ -6302,7 +6322,7 @@ INT16 ubMinAPCost;
 
 	// Taro: being exposed is a reason to look for cover even after missing a shot.
 	const bool exposedGunfighter = currentProjectileExposure >= 15 && pSoldier->aiData.bOrders != STATIONARY;
-	const bool checkNearbyCover = (ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
+	const bool checkNearbyCover = (!protectedShot && peekReturnAP == 0 && ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
 		((ubBestAttackAction == AI_ACTION_NONE) || pSoldier->aiData.bLastAttackHit || exposedGunfighter) &&
 		(pSoldier->bTeam != gbPlayerNum || pSoldier->aiData.fAIFlags & AI_RTP_OPTION_CAN_SEEK_COVER) &&
 		!(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER) )
@@ -6322,6 +6342,8 @@ INT16 ubMinAPCost;
 	const bool protectCoverPath = canUseBlackCover && pSoldier->pathing.bLevel == 0 &&
 		currentProjectileExposure >= 0;
 	const auto coverArrivalStance = gAnimControl[DetermineMovementMode(pSoldier, AI_ACTION_TAKE_COVER)].ubEndHeight;
+	if (protectedShot || peekReturnAP > 0)
+		sBestCover = NOWHERE;
 	if (protectCoverPath && !TileIsOutOfBounds(sBestCover) &&
 		!AIHasProtectedCoverPath(pSoldier, sBestCover, coverArrivalStance, 0))
 	{
@@ -6463,9 +6485,17 @@ INT16 ubMinAPCost;
 			DebugAI(AI_MSG_TOPIC, pSoldier, String("[Prepare shooting]"));
 
 			// Taro: cap optional aiming and bursts when a lower stance offers real cover.
-			int firingBudget = pSoldier->bActionPoints;
+			int firingBudget = pSoldier->bActionPoints - peekReturnAP;
 			const auto originalAim = pSoldier->aiData.bAimTime;
-			if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
+			if (peekReturnAP > 0)
+			{
+				while (pSoldier->aiData.bAimTime > 0 && BestAttack.ubAPCost + sActualAimAP > firingBudget)
+				{
+					--pSoldier->aiData.bAimTime;
+					sActualAimAP = CalcAPCostForAiming(pSoldier, BestAttack.sTarget, pSoldier->aiData.bAimTime);
+				}
+			}
+			if (peekReturnAP == 0 && gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
 				IS_MERC_BODY_TYPE(pSoldier) && !gfHiddenInterrupt && !bInWater &&
 				BestAttack.ubStance == gAnimControl[pSoldier->usAnimState].ubEndHeight &&
 				!Weapon[pSoldier->inv[BestAttack.bWeaponIn].usItem].NoSemiAuto)
@@ -6482,7 +6512,8 @@ INT16 ubMinAPCost;
 					}
 					if (BestAttack.ubAPCost + sActualAimAP <= firingBudget)
 					{
-						AIPlanCoverStance(pSoldier, pSoldier->sGridNo, stance, AI_ACTION_FIRE_GUN);
+						const bool lastShot = firingBudget < 2 * BestAttack.ubAPCost;
+						AIPlanCoverStance(pSoldier, pSoldier->sGridNo, stance, AI_ACTION_FIRE_GUN, 0, lastShot);
 						TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=fire_then_stance stance=%d reservedAP=%d firingBudget=%d",
 							stance, reserve, firingBudget);
 					}
@@ -6507,7 +6538,7 @@ INT16 ubMinAPCost;
 			const bool poorStandingSMGShot = visibleTarget && gun.ubWeaponClass == SMGCLASS &&
 				BestAttack.ubStance == ANIM_STAND && BestAttack.ubChanceToReallyHit < lowStandingSMGAccuracy &&
 				!pSoldier->aiData.bUnderFire && CountFriendsFlankSameSpot(pSoldier, BestAttack.sTarget) == 0;
-			const bool allowOptionalBurst = gun.NoSemiAuto || (!suppressedTarget && !poorStandingSMGShot);
+			const bool allowOptionalBurst = gun.NoSemiAuto || (peekReturnAP == 0 && !suppressedTarget && !poorStandingSMGShot);
 			if (!allowOptionalBurst)
 				TraceAIDecision(pSoldier, "BLACK_FIRE_MODE",
 					"choice=single_shot target=%d chance=%d stance=%d suppressed=%d poorStandingSMG=%d",

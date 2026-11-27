@@ -254,7 +254,10 @@ int AICurrentProjectileExposure(SOLDIERTYPE* soldier);
 int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalStance,
     int availableAP, const AIFiringCover& request);
 bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int shotAP);
-void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP = 0);
+void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP = 0, bool endTurn = false);
+int AIPeekReturnReserve(const SOLDIERTYPE* soldier);
+bool AIPeekAlreadyFired(const SOLDIERTYPE* soldier);
+bool AITryReturnFromPeek(SOLDIERTYPE* soldier);
 int AIStanceAfterFire(SOLDIERTYPE* soldier);
 INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *pPercentBetter,
     AIFiringCover* firingCover = nullptr);

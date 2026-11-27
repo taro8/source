@@ -767,7 +767,9 @@ namespace
                     const bool covered = projectile.sampledContacts > 0 && projectile.worstCTGT == 0;
                     const int protection = covered ? 0 : (concealed ? 1 : 2);
                     const int ctgt = projectile.sampledContacts > 0 ? projectile.worstCTGT : 100;
-                    if (shortFlank && !concealed && ctgt > maxCoverApproachCTGT)
+                    // Taro: exposed stops require a return plan. The normal advance
+                    // can end at cover or concealment and leave the peek to the fallback.
+                    if (advanceThreat && !concealed && ctgt > maxCoverApproachCTGT)
                         continue;
                     // Taro: advance can accept being seen. Prioritize projectile protection,
                     // then a sightline from the planned stance to the suspected contact.
@@ -863,6 +865,12 @@ namespace
 
                 const int visibleContacts = visibility.CountVisible(next, 0, movementStance);
                 const bool visible = visibleContacts > 0;
+                if (advanceThreat && visible && visibility.CountVisible(start, 0, movementStance) == 0)
+                {
+                    const auto lane = visibility.ProjectileExposure(next, 0, movementStance);
+                    if (!lane.sampledContacts || lane.worstCTGT > maxCoverApproachCTGT)
+                        continue;
+                }
                 const int streak = visible ? current.streak + 1 : 0;
                 if ((flank || shortFlank) && streak > maxFlankExposureStreak)
                     continue;
@@ -987,6 +995,19 @@ namespace
     };
 
     SafeMovementStop safeMovementStops[TOTAL_SOLDIERS];
+
+    // Taro: a one-tile peek has a protected return tile and AP reserved for the way back.
+    struct ContactPeek
+    {
+        INT32 exposed = NOWHERE;
+        INT32 cover = NOWHERE;
+        UINT8 coverStance = ANIM_STAND;
+        unsigned turn = 0;
+        int returnAP = 0;
+        bool fired = false;
+    };
+
+    ContactPeek contactPeeks[TOTAL_SOLDIERS];
 
     bool DispatchSafeGroundLeg(SOLDIERTYPE* soldier)
     {
@@ -1196,7 +1217,12 @@ namespace
             concealed.legs.front().tiles.size() > MAX_PATH_LIST_SIZE + 1)
         {
             soldier->usUIMovementMode = previousMode;
-            if (advance || protectedSeek || flank)
+            if (advance)
+            {
+                TraceAIDecision(soldier, "ADVANCE_EXPOSURE", "status=check_staging_or_peek goal=%d", goal);
+                return false;
+            }
+            if (protectedSeek || flank)
                 return holdMove("no_affordable_leg");
             TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_no_usable_leg goal=%d", goal);
             return false;
@@ -1327,6 +1353,9 @@ namespace
             bestProtection = 1;
 
         const bool flank = action == AI_ACTION_FLANK_LEFT || action == AI_ACTION_FLANK_RIGHT;
+        const auto& threat = routeTraceThreats[soldier->ubID.i];
+        const bool advance = action == AI_ACTION_SEEK_OPPONENT && threat.advanceToContact;
+        ContactPeek peek;
         int exposureStreak = 0;
         const unsigned startIndex = path.usPathIndex;
         for (unsigned i = startIndex; i < path.usPathDataSize && i < MAX_PATH_LIST_SIZE; ++i)
@@ -1360,6 +1389,34 @@ namespace
             const auto projectile = visibility.ProjectileExposure(grid, 0, stance);
             const bool concealed = !visibility.contacts.empty() && !visibility.CountVisible(grid, 0, stance);
             const int protection = projectile.sampledContacts && projectile.worstCTGT == 0 ? 0 : (concealed ? 1 : 2);
+            if (advance && !concealed && (!projectile.sampledContacts || projectile.worstCTGT > maxCoverApproachCTGT))
+            {
+                // Taro: stage before the exposure. Only peek from next to cover,
+                // with the conservative AP budget for one shot and the return.
+                const INT32 origin = soldier->sGridNo;
+                if (i == startIndex && bestProtection <= 1 && startProjectile.sampledContacts &&
+                    startProjectile.worstCTGT <= maxCoverApproachCTGT &&
+                    !TileIsOutOfBounds(threat.grid) && PythSpacesAway(grid, threat.grid) <= 6 &&
+                    soldier->inv[HANDPOS].exists() && Item[soldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
+                    !Weapon[soldier->inv[HANDPOS].usItem].NoSemiAuto && AIGunAmmo(soldier) > 0)
+                {
+                    const UINT8 reverse = gOppositeDirection[direction];
+                    const int returnAP = ActionPointCost(soldier, origin, reverse, RUNNING, STANDING) +
+                        GetAPsCrouch(soldier, TRUE) + GetAPsToLook(soldier);
+                    const int shotAP = MinAPsToAttack(soldier, threat.grid, ADDTURNCOST, 0, TRUE);
+                    if (cost + shotAP + returnAP <= soldier->bActionPoints)
+                    {
+                        stop = grid;
+                        stopCost = cost;
+                        bestLength = 1;
+                        peek = {grid, origin, gAnimControl[soldier->usAnimState].ubEndHeight,
+                            enemyMovementTurn, returnAP, false};
+                    }
+                }
+                TraceAIDecision(soldier, "ADVANCE_EXPOSURE", "tile=%d staging=%d peek=%d returnAP=%d",
+                    grid, stop, static_cast<int>(peek.returnAP > 0), peek.returnAP);
+                break;
+            }
             if (grid == goal || protection <= bestProtection)
             {
                 stop = grid;
@@ -1377,22 +1434,34 @@ namespace
             path.usPathIndex = 0;
             path.usPathDataSize = static_cast<UINT16>(bestLength);
             soldier->aiData.usActionData = stop;
+            if (peek.returnAP > 0)
+                contactPeeks[soldier->ubID.i] = peek;
             if (soldier->EVENT_InternalGetNewSoldierPath(stop, mode, FALSE, FALSE, TRUE))
             {
                 const bool shortened = stop != goal;
-                safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(stance), shortened};
+                const bool staging = advance && peek.returnAP == 0 && shortened;
+                safeMovementStops[soldier->ubID.i] = {stop, action,
+                    static_cast<UINT8>(staging && stance == ANIM_STAND &&
+                        soldier->bActionPoints >= GetAPsCrouch(soldier, TRUE) + stopCost ? ANIM_CROUCH : stance),
+                    shortened && peek.returnAP == 0};
+                if (advance)
+                    RecordAdvanceLegResult(soldier, true);
                 TraceAIDecision(soldier, "FALLBACK_LEG", "status=applied goal=%d stop=%d movementAP=%d protection=%d shortened=%d",
                     goal, stop, stopCost, bestProtection, static_cast<int>(shortened));
                 return true;
             }
         }
 
+        if (peek.returnAP > 0)
+            contactPeeks[soldier->ubID.i] = {};
         soldier->aiData.usActionData = goal;
         soldier->usUIMovementMode = previousMode;
         if (soldier->aiData.bNextAction == AI_ACTION_END_TURN)
             soldier->aiData.bNextAction = AI_ACTION_NONE;
         TraceAIDecision(soldier, "FALLBACK_LEG", "status=hold goal=%d reason=%s",
             goal, bestLength ? "movement_start_failed" : "no_affordable_protected_prefix");
+        if (advance)
+            RecordAdvanceLegResult(soldier, false);
         ActionDone(soldier);
         EndAIGuysTurn(soldier);
         return true;
@@ -1756,11 +1825,38 @@ bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int
     return !FindProtectedCoverPath(soldier, grid, stance, shotAP).tiles.empty();
 }
 
-void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP)
+int AIPeekReturnReserve(const SOLDIERTYPE* soldier)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS || !gfTurnBasedAI)
+        return 0;
+    const auto& peek = contactPeeks[soldier->ubID.i];
+    return peek.turn == enemyMovementTurn && peek.exposed == soldier->sGridNo ? peek.returnAP : 0;
+}
+
+bool AIPeekAlreadyFired(const SOLDIERTYPE* soldier)
+{
+    return AIPeekReturnReserve(soldier) && contactPeeks[soldier->ubID.i].fired;
+}
+
+bool AITryReturnFromPeek(SOLDIERTYPE* soldier)
+{
+    if (!AIPeekReturnReserve(soldier))
+        return false;
+    auto& peek = contactPeeks[soldier->ubID.i];
+    if (!AIHasProtectedCoverPath(soldier, peek.cover, peek.coverStance, 0))
+        return false;
+    soldier->aiData.usActionData = peek.cover;
+    AIPlanCoverStance(soldier, peek.cover, peek.coverStance, AI_ACTION_TAKE_COVER, 0, true);
+    TraceAIDecision(soldier, "ADVANCE_EXPOSURE", "status=return cover=%d afterShot=%d", peek.cover, static_cast<int>(peek.fired));
+    peek = {};
+    return true;
+}
+
+void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP, bool endTurn)
 {
     // Taro: apply the stance on successful arrival or at the end of a shot.
     if (soldier->ubID.i < TOTAL_SOLDIERS)
-        safeMovementStops[soldier->ubID.i] = {grid, afterAction, stance, false,
+        safeMovementStops[soldier->ubID.i] = {grid, afterAction, stance, endTurn,
             afterAction == AI_ACTION_TAKE_COVER, shotAP};
 }
 
@@ -2043,6 +2139,8 @@ void TraceAILoadedSave(int slot)
     advanceAssignments.clear();
     for (auto& exit : recentCoverExits)
         exit = {};
+    for (auto& peek : contactPeeks)
+        peek = {};
     for (auto& threat : routeTraceThreats)
         threat = {};
 
@@ -3193,6 +3291,10 @@ void FreeUpNPCFromRoofClimb(SOLDIERTYPE *pSoldier )
 
 void ActionDone(SOLDIERTYPE *pSoldier)
 {
+    // Taro: after one peek shot, spend the remaining budget on the return to cover.
+    if (pSoldier->aiData.bAction == AI_ACTION_FIRE_GUN && AIPeekReturnReserve(pSoldier))
+        contactPeeks[pSoldier->ubID.i].fired = true;
+
     // Taro: spend reserved stance AP only when the planned stop was actually reached.
     if (pSoldier->ubID.i < TOTAL_SOLDIERS)
     {
@@ -4069,7 +4171,9 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
             if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
                 IS_MERC_BODY_TYPE(pSoldier) && pSoldier->pathing.bLevel == 0 &&
                 pSoldier->bActionPoints > 0 && pSoldier->flags.fNoAPToFinishMove &&
-                (pSoldier->aiData.bAction == AI_ACTION_FLANK_LEFT || pSoldier->aiData.bAction == AI_ACTION_FLANK_RIGHT))
+                (pSoldier->aiData.bAction == AI_ACTION_FLANK_LEFT || pSoldier->aiData.bAction == AI_ACTION_FLANK_RIGHT ||
+                    (pSoldier->aiData.bAction == AI_ACTION_SEEK_OPPONENT && pSoldier->ubID.i < TOTAL_SOLDIERS &&
+                        routeTraceThreats[pSoldier->ubID.i].advanceToContact)))
                 pSoldier->AdjustNoAPToFinishMove(FALSE);
             const bool safeLeg = DispatchSafeGroundLeg(pSoldier);
             if (safeLeg || DispatchBudgetedFallback(pSoldier))
