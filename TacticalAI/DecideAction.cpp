@@ -6261,7 +6261,7 @@ INT16 ubMinAPCost;
 				TraceAIDecision(pSoldier, "BLACK_FIRE_COVER",
 					"choice=move_before_fire target=%d stop=%d stance=%d incoming=%d coverGain=%d shotAP=%d",
 					request.target, cover, request.stance, exposure, coverGain, request.shotAP);
-				AIPlanCoverStance(pSoldier, cover, request.stance);
+				AIPlanCoverStance(pSoldier, cover, request.stance, AI_ACTION_TAKE_COVER);
 				pSoldier->aiData.usActionData = cover;
 				return AI_ACTION_TAKE_COVER;
 			}
@@ -6420,10 +6420,42 @@ INT16 ubMinAPCost;
 		{
 			DebugAI(AI_MSG_TOPIC, pSoldier, String("[Prepare shooting]"));
 
+			// Taro: cap optional aiming and bursts when a lower stance offers real cover.
+			int firingBudget = pSoldier->bActionPoints;
+			const auto originalAim = pSoldier->aiData.bAimTime;
+			if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
+				IS_MERC_BODY_TYPE(pSoldier) && !gfHiddenInterrupt && !bInWater &&
+				BestAttack.ubStance == gAnimControl[pSoldier->usAnimState].ubEndHeight &&
+				!Weapon[pSoldier->inv[BestAttack.bWeaponIn].usItem].NoSemiAuto)
+			{
+				const int stance = AIStanceAfterFire(pSoldier);
+				const int reserve = stance >= 0 ? GetAPsToChangeStance(pSoldier, static_cast<INT8>(stance)) : 0;
+				if (reserve > 0 && BestAttack.ubAPCost + reserve <= firingBudget)
+				{
+					firingBudget -= reserve;
+					while (pSoldier->aiData.bAimTime > 0 && BestAttack.ubAPCost + sActualAimAP > firingBudget)
+					{
+						--pSoldier->aiData.bAimTime;
+						sActualAimAP = CalcAPCostForAiming(pSoldier, BestAttack.sTarget, pSoldier->aiData.bAimTime);
+					}
+					if (BestAttack.ubAPCost + sActualAimAP <= firingBudget)
+					{
+						AIPlanCoverStance(pSoldier, pSoldier->sGridNo, stance, AI_ACTION_FIRE_GUN);
+						TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=fire_then_stance stance=%d reservedAP=%d firingBudget=%d",
+							stance, reserve, firingBudget);
+					}
+					else
+					{
+						firingBudget = pSoldier->bActionPoints;
+					}
+				}
+			}
+
 			//////////////////////////////////////////////////////////////////////////
 			// IF ENOUGH APs TO BURST, RANDOM CHANCE OF DOING SO
 			//////////////////////////////////////////////////////////////////////////
 
+			const auto singleShotAim = firingBudget < pSoldier->bActionPoints ? pSoldier->aiData.bAimTime : originalAim;
 			if (IsGunBurstCapable( &pSoldier->inv[BestAttack.bWeaponIn], FALSE, pSoldier ) &&
 				!(Menptr[BestShot.ubOpponent].stats.bLife < OKLIFE) && // don't burst at downed targets
 				pSoldier->inv[BestAttack.bWeaponIn][0]->data.gun.ubGunShotsLeft > 1 &&
@@ -6434,7 +6466,7 @@ INT16 ubMinAPCost;
 				ubBurstAPs = CalcAPsToBurst( pSoldier->CalcActionPoints(), &(pSoldier->inv[BestAttack.bWeaponIn]), pSoldier );
 
 				// HEADROCK HAM 3.6: Use Actual Aiming Time.
-				if (pSoldier->bActionPoints >= BestAttack.ubAPCost + sActualAimAP + ubBurstAPs )
+				if (firingBudget >= BestAttack.ubAPCost + sActualAimAP + ubBurstAPs )
 				{
 					// Base chance of bursting is 25% if best shot was +0 aim, down to 8% at +4
 					if ( ARMED_VEHICLE( pSoldier ) || ENEMYROBOT( pSoldier ) )
@@ -6516,7 +6548,7 @@ L_NEWAIM:
 						dTotalRecoil += AICalcRecoilForShot( pSoldier, &(pSoldier->inv[BestShot.bWeaponIn]), pSoldier->bDoAutofire );
 						ubBurstAPs = CalcAPsToAutofire( pSoldier->CalcActionPoints(), &(pSoldier->inv[BestShot.bWeaponIn]), pSoldier->bDoAutofire, pSoldier );
 					}
-					while(	pSoldier->bActionPoints >= BestShot.ubAPCost + ubBurstAPs + sActualAimAP && pSoldier->inv[ BestAttack.bWeaponIn ][0]->data.gun.ubGunShotsLeft >= pSoldier->bDoAutofire && dTotalRecoil <= 10.0f );//dnl ch64 260813 pSoldier->ubAttackingHand is wrong because decision is to use BestAttack.bWeaponIn
+					while(	firingBudget >= BestAttack.ubAPCost + ubBurstAPs + sActualAimAP && pSoldier->inv[ BestAttack.bWeaponIn ][0]->data.gun.ubGunShotsLeft >= pSoldier->bDoAutofire && dTotalRecoil <= 10.0f );//dnl ch64 260813 pSoldier->ubAttackingHand is wrong because decision is to use BestAttack.bWeaponIn
 				} 
 				else 
 				{
@@ -6525,7 +6557,7 @@ L_NEWAIM:
 						pSoldier->bDoAutofire++;
 						ubBurstAPs = CalcAPsToAutofire( pSoldier->CalcActionPoints(), &(pSoldier->inv[BestAttack.bWeaponIn]), pSoldier->bDoAutofire, pSoldier );
 					}
-					while(	pSoldier->bActionPoints >= BestAttack.ubAPCost + ubBurstAPs + sActualAimAP && pSoldier->inv[ BestAttack.bWeaponIn ][0]->data.gun.ubGunShotsLeft >= pSoldier->bDoAutofire && GetAutoPenalty(&pSoldier->inv[ BestAttack.bWeaponIn ], gAnimControl[ pSoldier->usAnimState ].ubEndHeight == ANIM_PRONE)*pSoldier->bDoAutofire <= 80);//dnl ch64 130913 pSoldier->ubAttackingHand is wrong because decision is to use BestAttack.bWeaponIn, also missing sActualAimTime
+					while(	firingBudget >= BestAttack.ubAPCost + ubBurstAPs + sActualAimAP && pSoldier->inv[ BestAttack.bWeaponIn ][0]->data.gun.ubGunShotsLeft >= pSoldier->bDoAutofire && GetAutoPenalty(&pSoldier->inv[ BestAttack.bWeaponIn ], gAnimControl[ pSoldier->usAnimState ].ubEndHeight == ANIM_PRONE)*pSoldier->bDoAutofire <= 80);//dnl ch64 130913 pSoldier->ubAttackingHand is wrong because decision is to use BestAttack.bWeaponIn, also missing sActualAimTime
 				}
 
 				pSoldier->bDoAutofire--;
@@ -6551,7 +6583,7 @@ L_NEWAIM:
 				{
 					ubBurstAPs = CalcAPsToAutofire( pSoldier->CalcActionPoints(), &(pSoldier->inv[BestAttack.bWeaponIn]), pSoldier->bDoAutofire, pSoldier );
 
-					if (pSoldier->bActionPoints >= BestAttack.ubAPCost + sActualAimAP + ubBurstAPs )
+					if (firingBudget >= BestAttack.ubAPCost + sActualAimAP + ubBurstAPs )
 					{
 						// Base chance of bursting is 25% if best shot was +0 aim, down to 8% at +4
 						if ( ARMED_VEHICLE( pSoldier ) || ENEMYROBOT( pSoldier ) )
@@ -6626,7 +6658,7 @@ L_NEWAIM:
 									iChance += (100 - iChance) / 2;
 							}
 
-							if(Chance(iChance) && pSoldier->bActionPoints >= (2 * BestAttack.ubAPCost + ubHalfBurstAPs + sActualAimAP))
+							if(Chance(iChance) && firingBudget >= (2 * BestAttack.ubAPCost + ubHalfBurstAPs + sActualAimAP))
 							{
 								// Try short autofire to enhance chance of hitting
 								pSoldier->bDoAutofire = 2;
@@ -6648,13 +6680,13 @@ L_NEWAIM:
 
 			if (!pSoldier->bDoBurst)
 			{
-				pSoldier->aiData.bAimTime	= BestAttack.ubAimTime;
+				pSoldier->aiData.bAimTime	= singleShotAim;
 				pSoldier->bDoBurst			= 0;
 				pSoldier->bDoAutofire		= 0;
 			}
 
 			// IF WAY OUT OF EFFECTIVE RANGE TRY TO ADVANCE RESERVING ENOUGH AP FOR A SHOT IF NOT ACTED YET
-			if ((pSoldier->bActionPoints > BestAttack.ubAPCost) &&
+			if ((firingBudget > BestAttack.ubAPCost && firingBudget == pSoldier->bActionPoints) &&
 				(pSoldier->aiData.bShock == 0) && 
 				(pSoldier->stats.bLife >= pSoldier->stats.bLifeMax / 2) && 
 				(BestAttack.ubChanceToReallyHit < 8) &&

@@ -249,7 +249,8 @@ struct AIFiringCover
 int AICurrentProjectileExposure(SOLDIERTYPE* soldier);
 int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalStance,
     int availableAP, const AIFiringCover& request);
-void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance);
+void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction);
+int AIStanceAfterFire(SOLDIERTYPE* soldier);
 INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *pPercentBetter,
     AIFiringCover* firingCover = nullptr);
 INT32 FindClosestDoor( SOLDIERTYPE * pSoldier );
