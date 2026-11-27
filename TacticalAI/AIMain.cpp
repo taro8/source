@@ -497,11 +497,12 @@ namespace
         RouteProjectileExposure stopProjectile;
         bool concealed = false;
         bool contactView = false;
+        int attackReserveAP = 0;
     };
 
     SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, RouteVisibilityContext& visibility,
         int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure,
-        const RouteTraceThreat* advanceThreat = nullptr)
+        const RouteTraceThreat* advanceThreat = nullptr, int attackReserveAP = 0)
     {
 
         struct Node
@@ -535,6 +536,7 @@ namespace
         };
         const int stances[] = {movementStance, ANIM_CROUCH, ANIM_PRONE};
         const int initialDistance = PythSpacesAway(start, goal);
+        const int gunRange = advanceThreat ? AIGunRange(soldier) : 0;
 
         std::unordered_map<INT32, Node> nodes;
         using QueueEntry = std::pair<int, INT32>;
@@ -588,8 +590,16 @@ namespace
                     const bool contactView = advanceThreat && LocationToLocationLineOfSightTest(
                         grid, 0, advanceThreat->grid, advanceThreat->level, TRUE,
                         MaxNormalDistanceVisible(), viewHeight, STANDING_LOS_POS) != 0;
+                    // Taro: spend the full movement budget on staging legs. Only a
+                    // predicted sightline within gun range needs shot and crouch AP.
+                    const bool firingOpportunity = contactView && gunRange > 0 &&
+                        PythSpacesAway(grid, advanceThreat->grid) <= gunRange;
+                    const int reserve = firingOpportunity ? attackReserveAP : 0;
+                    if (totalAP + reserve > availableAP)
+                        continue;
+
                     const auto rank = advanceThreat
-                        ? std::make_tuple(ctgt, !contactView ? 1 : 0, distance, current.score,
+                        ? std::make_tuple(ctgt, firingOpportunity ? 0 : (contactView ? 1 : 2), distance, current.score,
                             stopVisibleContacts, totalAP, 0)
                         : preferProgress
                         ? std::make_tuple(distance, totalAP, stopVisibleContacts, current.exposureCost,
@@ -611,6 +621,7 @@ namespace
                     best.stopVisibleContacts = stopVisibleContacts;
                     best.stopProjectile = projectile;
                     best.contactView = contactView;
+                    best.attackReserveAP = reserve;
                     best.concealed = concealed;
                 }
             }
@@ -786,7 +797,7 @@ namespace
         if (advance)
         {
             SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, visibility,
-                availableAP - reserveAP, startingAnimation, false, 0, &threat);
+                availableAP, startingAnimation, false, 0, &threat, reserveAP);
             if (!leg.tiles.empty())
                 concealed.legs.push_back(std::move(leg));
         }
@@ -803,10 +814,10 @@ namespace
             TraceSafeGroundRoute(soldier, progress, "progress", goal, availableAP, futureAP);
         }
 
-        // Taro: preserve the combat AP reserve if no cautious leg can be dispatched.
+        // Taro: hold if there is no affordable advance or staging leg.
         const auto holdAdvance = [&]()
         {
-            TraceAIDecision(soldier, "ADVANCE_CONTACT", "status=hold goal=%d reserveAP=%d", goal, reserveAP);
+            TraceAIDecision(soldier, "ADVANCE_CONTACT", "status=hold goal=%d potentialShotReserveAP=%d", goal, reserveAP);
             ActionDone(soldier);
             EndAIGuysTurn(soldier);
             return true;
@@ -877,8 +888,9 @@ namespace
         safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), endTurn};
         if (advance)
             TraceAIDecision(soldier, "ADVANCE_CONTACT",
-                "status=applied threat=%d stop=%d contactView=%d reserveAP=%d endTurn=%d",
-                threat.grid, stop, static_cast<int>(leg.contactView), reserveAP, static_cast<int>(endTurn));
+                "status=applied threat=%d stop=%d contactView=%d reserveAP=%d plannedAPLeft=%d endTurn=%d",
+                threat.grid, stop, static_cast<int>(leg.contactView), leg.attackReserveAP,
+                availableAP - leg.movementAP - leg.stanceAP, static_cast<int>(endTurn));
         TraceAIDecision(soldier, "SAFE_LEG", "status=applied goal=%d stop=%d steps=%u stance=%d endTurn=%d",
             goal, stop, static_cast<unsigned>(count), leg.endStance, static_cast<int>(endTurn));
         int step = 0;

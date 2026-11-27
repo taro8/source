@@ -6235,11 +6235,13 @@ INT16 ubMinAPCost;
 	// and either he can't attack any more, or his attack did wound someone
 	iCoverPercentBetter = 0;
 	
-	if ( (ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
+	// Taro: expose when black-alert logic skips the nearby cover search.
+	const bool checkNearbyCover = (ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
 		((ubBestAttackAction == AI_ACTION_NONE) || pSoldier->aiData.bLastAttackHit) &&
 		(pSoldier->bTeam != gbPlayerNum || pSoldier->aiData.fAIFlags & AI_RTP_OPTION_CAN_SEEK_COVER) &&
 		!(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER) )
-		|| fAllowCoverCheck )
+		|| fAllowCoverCheck;
+	if (checkNearbyCover)
 	{
 		// sevenfm: if not found yet
 		if(TileIsOutOfBounds(sBestCover))
@@ -6249,6 +6251,9 @@ INT16 ubMinAPCost;
 		DebugAI(AI_MSG_INFO, pSoldier, String("Found cover spot %d percent better %d movement mode %d", sBestCover, iCoverPercentBetter, DetermineMovementMode(pSoldier, AI_ACTION_TAKE_COVER)));
 	}
 
+
+	TraceAIDecision(pSoldier, "BLACK_COVER", "checked=%d attack=%d lastAttackHit=%d cover=%d coverGain=%d",
+		static_cast<int>(checkNearbyCover), ubBestAttackAction, pSoldier->aiData.bLastAttackHit, sBestCover, iCoverPercentBetter);
 
 #ifdef RETREAT_TESTING
 	sBestCover = NOWHERE;
@@ -6322,6 +6327,10 @@ INT16 ubMinAPCost;
 #endif
 
 		DebugAI(AI_MSG_INFO, pSoldier, String("iOffense %d iDefense %d", iOffense, iDefense));
+
+		// Taro: record the final scores before committing to fire or reposition.
+		TraceAIDecision(pSoldier, "BLACK_ATTACK_COVER", "offense=%d defense=%d choice=%s",
+			iOffense, iDefense, iDefense > iOffense ? "cover" : "attack");
 
 		// if his defensive instincts win out, forget all about the attack
 		if (iDefense > iOffense)
