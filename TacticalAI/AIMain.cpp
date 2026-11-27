@@ -247,6 +247,7 @@ namespace
     // Taro: keep the firing target after the action slot has been reused or the ally ends the turn.
     RecentCoverExit recentGunfire[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
+    RecentCoverExit recentCautiousDetours[TOTAL_SOLDIERS];
 
     // Taro: evaluate repeated attacks at the position where they happened.
     struct IncomingPressure
@@ -690,7 +691,7 @@ namespace
         int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure,
         const RouteTraceThreat* advanceThreat = nullptr, int attackReserveAP = 0,
         bool respectRoaming = false, bool flank = false, bool coverApproach = false, INT32 laneAlly = NOWHERE,
-        int exposedExitSteps = 1, bool concealedClimb = false)
+        int exposedExitSteps = 1, bool concealedClimb = false, bool seekDetour = false)
     {
 
         struct Node
@@ -733,6 +734,11 @@ namespace
         const int gunRange = advanceThreat ? AIGunRange(soldier) : 0;
         const auto startExposure = coverApproach ? visibility.ProjectileExposure(start, 0, movementStance) :
             RouteProjectileExposure{};
+        const auto* previousDetour = seekDetour && soldier->ubID.i < TOTAL_SOLDIERS
+            ? &recentCautiousDetours[soldier->ubID.i] : nullptr;
+        const INT32 avoidDetourReturn = previousDetour && previousDetour->sectorX == gWorldSectorX &&
+            previousDetour->sectorY == gWorldSectorY && previousDetour->sectorZ == gbWorldSectorZ &&
+            enemyMovementTurn - previousDetour->turn < 3 ? previousDetour->grid : NOWHERE;
         const bool checkForTrap = respectRoaming && !ArmySeesOpponents();
         int forwardStops = 0;
         int reserveRejected = 0;
@@ -762,7 +768,8 @@ namespace
             const bool laneProgress = shortFlank && distance <= initialDistance &&
                 AdvanceLaneOffset(laneAlly, goal, grid) >= shortFlankSeparation;
             const bool improvesPosition = shortFlank ? laneProgress : (distance < initialDistance || escapeFlank);
-            if (grid != start && (coverApproach ? grid == goal : improvesPosition) &&
+            const bool detourCandidate = seekDetour && grid != avoidDetourReturn && distance <= initialDistance + 2;
+            if (grid != start && (seekDetour ? detourCandidate : (coverApproach ? grid == goal : improvesPosition)) &&
                 (!checkForTrap || GetNearestRottingCorpseAIWarning(grid) == 0))
             {
                 ++forwardStops;
@@ -789,6 +796,12 @@ namespace
                     const bool covered = projectile.sampledContacts > 0 && projectile.worstCTGT == 0;
                     const int protection = covered ? 0 : (concealed ? 1 : 2);
                     const int ctgt = projectile.sampledContacts > 0 ? projectile.worstCTGT : 100;
+                    // Taro: a detour must either make progress under cover or get us to
+                    // materially better cover when a few steps away from contact are needed.
+                    if (seekDetour && (!projectile.sampledContacts || ctgt > maxCoverApproachCTGT ||
+                        (distance >= initialDistance && (!startExposure.sampledContacts ||
+                            startExposure.worstCTGT - ctgt < 20))))
+                        continue;
                     // Taro: exposed stops require a return plan. The normal advance
                     // can end at cover or concealment and leave the peek to the fallback.
                     if (advanceThreat && !concealed && ctgt > maxCoverApproachCTGT)
@@ -844,7 +857,7 @@ namespace
                 }
             }
 
-            if (coverApproach && bestGrid == goal)
+            if (coverApproach && !seekDetour && bestGrid == goal)
                 break;
 
             for (UINT8 direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
@@ -852,7 +865,8 @@ namespace
                 const INT32 next = NewGridNo(grid, DirectionInc(direction));
                 if (next == grid || TileIsOutOfBounds(next) ||
                     (shortFlank && PythSpacesAway(start, next) > shortFlankRadius) ||
-                    (!coverApproach && !flank && RecentlyLeftExposedTile(soldier, next)))
+                    ((!coverApproach || seekDetour) && !flank && RecentlyLeftExposedTile(soldier, next)) ||
+                    (seekDetour && next == avoidDetourReturn))
                     continue;
                 const auto edge = gubWorldMovementCosts[next][direction][0];
                 if (edge < TRAVELCOST_DIRTROAD || edge > TRAVELCOST_DEBRIS ||
@@ -1437,6 +1451,47 @@ namespace
         return true;
     }
 
+    bool StartProtectedCoverPath(SOLDIERTYPE* soldier, const SafeMovementStop& stop, const SafeLeg& leg);
+
+    // Taro: a rejected direct approach is one route, not proof that the soldier is trapped.
+    bool DispatchCautiousDetour(SOLDIERTYPE* soldier, RouteVisibilityContext& visibility, INT32 threat)
+    {
+        if (TileIsOutOfBounds(threat))
+            return false;
+
+        const auto mode = soldier->usUIMovementMode;
+        const INT32 origin = soldier->sGridNo;
+        soldier->usUIMovementMode = SWATTING;
+        const auto leg = FindSafeGroundLeg(soldier, origin, threat, visibility, soldier->bActionPoints,
+            soldier->usAnimState, false, 0, nullptr, 0, true, false, true, NOWHERE, 1, false, true);
+        soldier->usUIMovementMode = mode;
+        if (leg.tiles.size() < 2)
+            return false;
+
+        const INT32 goal = soldier->aiData.usActionData;
+        const INT32 destination = leg.tiles.front();
+        const SafeMovementStop stop{destination, AI_ACTION_SEEK_OPPONENT, static_cast<UINT8>(leg.endStance), true};
+        // Replace the stock queued end turn so the reserved stance can be applied first.
+        const INT8 previousNext = soldier->aiData.bNextAction;
+        soldier->aiData.bNextAction = AI_ACTION_NONE;
+        soldier->aiData.usActionData = destination;
+        safeMovementStops[soldier->ubID.i] = stop;
+        if (!StartProtectedCoverPath(soldier, stop, leg))
+        {
+            safeMovementStops[soldier->ubID.i] = {};
+            soldier->aiData.usActionData = goal;
+            soldier->aiData.bNextAction = previousNext;
+            soldier->usUIMovementMode = mode;
+            return false;
+        }
+
+        recentCautiousDetours[soldier->ubID.i] = {origin, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
+        TraceAIDecision(soldier, "CAUTIOUS_SEEK",
+            "status=detour rejectedGoal=%d stop=%d threat=%d movementAP=%d exposedSteps=%d",
+            goal, destination, threat, leg.movementAP, leg.exposedSteps);
+        return true;
+    }
+
     // Taro: if the engine route needs more than this turn's AP, stop at its best affordable prefix.
     bool DispatchBudgetedFallback(SOLDIERTYPE* soldier)
     {
@@ -1583,6 +1638,10 @@ namespace
                 return true;
             }
         }
+
+        if (bestLength == 0 && cautiousSeek &&
+            DispatchCautiousDetour(soldier, visibility, threat.grid))
+            return true;
 
         if (peek.returnAP > 0)
             contactPeeks[soldier->ubID.i] = {};
@@ -2487,6 +2546,8 @@ void TraceAILoadedSave(int slot)
         shot = {};
     for (auto& attempt : recentReacquire)
         attempt = {};
+    for (auto& detour : recentCautiousDetours)
+        detour = {};
     for (auto& pressure : incomingPressure)
         pressure = {};
     for (auto& peek : contactPeeks)
