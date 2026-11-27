@@ -6231,15 +6231,14 @@ INT16 ubMinAPCost;
 	iCoverPercentBetter = 0;
 	
 	// Taro: prefer a protected firing position when we can also afford the shot.
-	int currentProjectileExposure = -1;
-	if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
+	const bool canUseBlackCover = gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
 		IS_MERC_BODY_TYPE(pSoldier) && !pSoldier->IsZombie() && !bInWater &&
-		!gfHiddenInterrupt && !(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER) &&
-		ubBestAttackAction == AI_ACTION_FIRE_GUN && !TileIsOutOfBounds(BestAttack.sTarget) &&
+		!gfHiddenInterrupt && !(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER);
+	const int currentProjectileExposure = canUseBlackCover ? AICurrentProjectileExposure(pSoldier) : -1;
+	if (canUseBlackCover && ubBestAttackAction == AI_ACTION_FIRE_GUN && !TileIsOutOfBounds(BestAttack.sTarget) &&
 		usRange > 0 && GetRangeInCellCoordsFromGridNoDiff(pSoldier->sGridNo, BestAttack.sTarget) <= usRange)
 	{
-		const int exposure = AICurrentProjectileExposure(pSoldier);
-		currentProjectileExposure = exposure;
+		const int exposure = currentProjectileExposure;
 		AIFiringCover request{BestAttack.sTarget, BestAttack.bTargetLevel, BestAttack.ubAPCost, exposure, usRange};
 		const auto currentStance = gAnimControl[pSoldier->usAnimState].ubEndHeight;
 		const int stance = ChooseAIFiringCoverStance(pSoldier, pSoldier->sGridNo, currentStance,
@@ -6252,7 +6251,7 @@ INT16 ubMinAPCost;
 			return AI_ACTION_CHANGE_STANCE;
 		}
 
-		if (ubCanMove && exposure >= 15 && pSoldier->aiData.bOrders != STATIONARY)
+		if (ubCanMove && exposure >= 15 && pSoldier->pathing.bLevel == 0 && pSoldier->aiData.bOrders != STATIONARY)
 		{
 			INT32 coverGain = 0;
 			const INT32 cover = FindBestNearbyCover(pSoldier, pSoldier->aiData.bAIMorale, &coverGain, &request);
@@ -6261,12 +6260,30 @@ INT16 ubMinAPCost;
 				TraceAIDecision(pSoldier, "BLACK_FIRE_COVER",
 					"choice=move_before_fire target=%d stop=%d stance=%d incoming=%d coverGain=%d shotAP=%d",
 					request.target, cover, request.stance, exposure, coverGain, request.shotAP);
-				AIPlanCoverStance(pSoldier, cover, request.stance, AI_ACTION_TAKE_COVER);
+				AIPlanCoverStance(pSoldier, cover, request.stance, AI_ACTION_TAKE_COVER, request.shotAP);
 				pSoldier->aiData.usActionData = cover;
 				return AI_ACTION_TAKE_COVER;
 			}
 			TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=no_affordable_position target=%d incoming=%d shotAP=%d",
 				request.target, exposure, request.shotAP);
+		}
+	}
+
+	// Taro: shift to nearby projectile cover even when the move leaves no shot this turn.
+	constexpr int localCoverShiftTiles = 4;
+	if (canUseBlackCover && ubCanMove && pSoldier->pathing.bLevel == 0 &&
+		pSoldier->aiData.bOrders != STATIONARY && currentProjectileExposure >= 15)
+	{
+		AIFiringCover request{NOWHERE, 0, 0, currentProjectileExposure, 0, false, localCoverShiftTiles};
+		INT32 coverGain = 0;
+		const INT32 cover = FindBestNearbyCover(pSoldier, pSoldier->aiData.bAIMorale, &coverGain, &request);
+		if (!TileIsOutOfBounds(cover))
+		{
+			TraceAIDecision(pSoldier, "BLACK_FIRE_COVER", "choice=local_cover_shift stop=%d stance=%d incoming=%d coverGain=%d",
+				cover, request.stance, currentProjectileExposure, coverGain);
+			AIPlanCoverStance(pSoldier, cover, request.stance, AI_ACTION_TAKE_COVER);
+			pSoldier->aiData.usActionData = cover;
+			return AI_ACTION_TAKE_COVER;
 		}
 	}
 
@@ -6287,6 +6304,18 @@ INT16 ubMinAPCost;
 		DebugAI(AI_MSG_INFO, pSoldier, String("Found cover spot %d percent better %d movement mode %d", sBestCover, iCoverPercentBetter, DetermineMovementMode(pSoldier, AI_ACTION_TAKE_COVER)));
 	}
 
+
+	// Taro: the generic cover result must also have a protected approach.
+	const bool protectCoverPath = canUseBlackCover && pSoldier->pathing.bLevel == 0 &&
+		currentProjectileExposure >= 0;
+	const auto coverArrivalStance = gAnimControl[DetermineMovementMode(pSoldier, AI_ACTION_TAKE_COVER)].ubEndHeight;
+	if (protectCoverPath && !TileIsOutOfBounds(sBestCover) &&
+		!AIHasProtectedCoverPath(pSoldier, sBestCover, coverArrivalStance, 0))
+	{
+		TraceAIDecision(pSoldier, "BLACK_COVER_PATH", "stop=%d status=rejected", sBestCover);
+		sBestCover = NOWHERE;
+		iCoverPercentBetter = 0;
+	}
 
 	TraceAIDecision(pSoldier, "BLACK_COVER", "checked=%d attack=%d lastAttackHit=%d cover=%d coverGain=%d",
 		static_cast<int>(checkNearbyCover), ubBestAttackAction, pSoldier->aiData.bLastAttackHit, sBestCover, iCoverPercentBetter);
@@ -7150,6 +7179,8 @@ L_NEWAIM:
 #endif
 		//ScreenMsg( FONT_MCOLOR_LTYELLOW, MSG_TESTVERSION, L"AI %d taking cover, morale %d, from %d to %d", pSoldier->ubID, pSoldier->aiData.bAIMorale, pSoldier->sGridNo, sBestCover );
 		pSoldier->aiData.usActionData = sBestCover;
+		if (protectCoverPath)
+			AIPlanCoverStance(pSoldier, sBestCover, coverArrivalStance, AI_ACTION_TAKE_COVER);
 		if(!TileIsOutOfBounds(sClosestOpponent))//dnl ch58 150913 After taking cover change facing toward recent target or closest enemy, currently such turn not charge APs and seems because AI is still in moving animation from take cover action
 		{
 			if(!TileIsOutOfBounds(pSoldier->sLastTarget))

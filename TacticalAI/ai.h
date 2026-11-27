@@ -243,13 +243,16 @@ struct AIFiringCover
     int shotAP;
     int currentExposure;
     int weaponRange;
+    bool requireFiringLane = true;
+    int maxShiftTiles = 4;
     UINT8 stance = 0;
 };
 
 int AICurrentProjectileExposure(SOLDIERTYPE* soldier);
 int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalStance,
     int availableAP, const AIFiringCover& request);
-void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction);
+bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int shotAP);
+void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP = 0);
 int AIStanceAfterFire(SOLDIERTYPE* soldier);
 INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *pPercentBetter,
     AIFiringCover* firingCover = nullptr);

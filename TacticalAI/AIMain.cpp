@@ -546,6 +546,8 @@ namespace
     // The search reads engine edges and AP costs without plotting into the live path buffer.
     // Taro: a flank should break sight quickly rather than cross a long visible lane.
     constexpr int maxFlankExposureStreak = 3;
+    // Taro: allow one step to leave heavy exposure, then keep the cover approach protected.
+    constexpr int maxCoverApproachCTGT = 40;
 
     struct SafeLeg
     {
@@ -567,7 +569,7 @@ namespace
     SafeLeg FindSafeGroundLeg(SOLDIERTYPE* soldier, INT32 start, INT32 goal, RouteVisibilityContext& visibility,
         int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure,
         const RouteTraceThreat* advanceThreat = nullptr, int attackReserveAP = 0,
-        bool respectRoaming = false, bool flank = false)
+        bool respectRoaming = false, bool flank = false, bool coverApproach = false)
     {
 
         struct Node
@@ -607,6 +609,8 @@ namespace
         const bool limitRoaming = respectRoaming && !TileIsOutOfBounds(roamingOrigin) &&
             SpacesAway(roamingOrigin, goal) > roamingRange;
         const int gunRange = advanceThreat ? AIGunRange(soldier) : 0;
+        const auto startExposure = coverApproach ? visibility.ProjectileExposure(start, 0, movementStance) :
+            RouteProjectileExposure{};
         const bool checkForTrap = respectRoaming && !ArmySeesOpponents();
         int forwardStops = 0;
         int reserveRejected = 0;
@@ -633,7 +637,7 @@ namespace
 
             current.closed = true;
             const int distance = PythSpacesAway(grid, goal);
-            if (grid != start && (distance < initialDistance || escapeFlank) &&
+            if (grid != start && (coverApproach ? grid == goal : (distance < initialDistance || escapeFlank)) &&
                 (!checkForTrap || GetNearestRottingCorpseAIWarning(grid) == 0))
             {
                 ++forwardStops;
@@ -709,6 +713,9 @@ namespace
                 }
             }
 
+            if (coverApproach && bestGrid == goal)
+                break;
+
             for (UINT8 direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
             {
                 const INT32 next = NewGridNo(grid, DirectionInc(direction));
@@ -729,6 +736,19 @@ namespace
                 Node& candidate = nodes[next];
                 if (candidate.closed)
                     continue;
+
+                if (coverApproach)
+                {
+                    const auto lane = visibility.ProjectileExposure(next, 0, movementStance);
+                    const bool canLeaveExposure = grid == start && startExposure.sampledContacts &&
+                        startExposure.worstCTGT > maxCoverApproachCTGT && lane.sampledContacts &&
+                        lane.worstCTGT <= startExposure.worstCTGT;
+                    const bool exposed = lane.sampledContacts
+                        ? lane.worstCTGT > maxCoverApproachCTGT
+                        : visibility.CountVisible(next, 0, movementStance) > 0;
+                    if (exposed && !canLeaveExposure)
+                        continue;
+                }
 
                 const int visibleContacts = visibility.CountVisible(next, 0, movementStance);
                 const bool visible = visibleContacts > 0;
@@ -851,6 +871,8 @@ namespace
         INT8 action = AI_ACTION_NONE;
         UINT8 stance = ANIM_STAND;
         bool endTurn = false;
+        bool protectedCover = false;
+        int shotAP = 0;
     };
 
     SafeMovementStop safeMovementStops[TOTAL_SOLDIERS];
@@ -1274,10 +1296,12 @@ int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalSta
     int availableAP, const AIFiringCover& request)
 {
     constexpr int minimumCoverGain = 15;
-    if (request.currentExposure < minimumCoverGain || availableAP < request.shotAP ||
-        grid == request.target || TileIsOutOfBounds(grid) || TileIsOutOfBounds(request.target) ||
-        request.level < 0 || request.level > 1 ||
-        GetRangeInCellCoordsFromGridNoDiff(grid, request.target) > request.weaponRange)
+    if (request.currentExposure < minimumCoverGain || availableAP < request.shotAP || TileIsOutOfBounds(grid) ||
+        (request.maxShiftTiles > 0 && PythSpacesAway(soldier->sGridNo, grid) > request.maxShiftTiles))
+        return -1;
+    if (request.requireFiringLane &&
+        (grid == request.target || TileIsOutOfBounds(request.target) || request.level < 0 || request.level > 1 ||
+        GetRangeInCellCoordsFromGridNoDiff(grid, request.target) > request.weaponRange))
         return -1;
 
     const int level = soldier->pathing.bLevel;
@@ -1298,15 +1322,24 @@ int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalSta
         if (stanceAP + request.shotAP > availableAP)
             continue;
 
+        const auto incoming = visibility.ProjectileExposure(grid, level, stance);
+        if (!incoming.sampledContacts || incoming.worstCTGT > bestExposure ||
+            (incoming.worstCTGT == bestExposure && stanceAP >= bestStanceAP))
+            continue;
+
+        // Taro: a purely defensive shift can break the firing lane to gain cover.
+        if (!request.requireFiringLane)
+        {
+            bestExposure = incoming.worstCTGT;
+            bestStanceAP = stanceAP;
+            best = stance;
+            continue;
+        }
+
         const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
             (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
         if (!LocationToLocationLineOfSightTest(grid, level, request.target, request.level,
             TRUE, MaxNormalDistanceVisible(), height, STANDING_LOS_POS))
-            continue;
-
-        const auto incoming = visibility.ProjectileExposure(grid, level, stance);
-        if (!incoming.sampledContacts || incoming.worstCTGT > bestExposure ||
-            (incoming.worstCTGT == bestExposure && stanceAP >= bestStanceAP))
             continue;
 
         // Taro: sample the outgoing lane from this position and stance with the generic projectile.
@@ -1343,11 +1376,70 @@ int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalSta
     return best;
 }
 
-void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction)
+namespace
+{
+    // Taro: use the same protected path at selection and dispatch, with stance and shot AP reserved.
+    SafeLeg FindProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int shotAP)
+    {
+        if (soldier->pathing.bLevel != 0 || soldier->bReverse || soldier->flags.fDelayedMovement ||
+            soldier->flags.fNoAPToFinishMove || soldier->ubID.i >= TOTAL_SOLDIERS)
+            return {};
+
+        const UINT16 mode = DetermineMovementMode(soldier, AI_ACTION_TAKE_COVER);
+        const UINT8 movingStance = gAnimControl[mode].ubEndHeight;
+        const bool standTransition = stance != movingStance && (stance == ANIM_STAND || movingStance == ANIM_STAND);
+        const bool proneTransition = stance != movingStance && (stance == ANIM_PRONE || movingStance == ANIM_PRONE);
+        const int stanceAP = (standTransition ? GetAPsCrouch(soldier, TRUE) : 0) +
+            (proneTransition ? GetAPsProne(soldier, TRUE) : 0);
+        const UINT16 previousMode = soldier->usUIMovementMode;
+        soldier->usUIMovementMode = mode;
+        auto& visibility = GetRouteVisibility(soldier);
+        auto leg = FindSafeGroundLeg(soldier, soldier->sGridNo, grid, visibility,
+            soldier->bActionPoints - stanceAP - shotAP, soldier->usAnimState,
+            true, 0, nullptr, 0, false, false, true);
+        soldier->usUIMovementMode = previousMode;
+        return leg;
+    }
+
+    bool StartProtectedCoverPath(SOLDIERTYPE* soldier, const SafeMovementStop& stop)
+    {
+        const auto leg = FindProtectedCoverPath(soldier, stop.grid, stop.stance, stop.shotAP);
+        if (leg.tiles.size() < 2 || leg.tiles.size() > MAX_PATH_LIST_SIZE + 1)
+            return false;
+
+        auto& path = soldier->pathing;
+        UINT16 count = 0;
+        auto tile = leg.tiles.rbegin();
+        INT32 previous = *tile++;
+        for (; tile != leg.tiles.rend(); ++tile)
+        {
+            UINT8 direction = 0;
+            while (direction < NUM_WORLD_DIRECTIONS && NewGridNo(previous, DirectionInc(direction)) != *tile)
+                ++direction;
+            if (direction == NUM_WORLD_DIRECTIONS)
+                return false;
+            path.usPathingData[count++] = direction;
+            previous = *tile;
+        }
+        path.usPathDataSize = count;
+        path.usPathIndex = 0;
+        path.bPathStored = FALSE;
+        soldier->usUIMovementMode = DetermineMovementMode(soldier, AI_ACTION_TAKE_COVER);
+        return soldier->EVENT_InternalGetNewSoldierPath(stop.grid, soldier->usUIMovementMode, FALSE, FALSE, TRUE);
+    }
+}
+
+bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int shotAP)
+{
+    return !FindProtectedCoverPath(soldier, grid, stance, shotAP).tiles.empty();
+}
+
+void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP)
 {
     // Taro: apply the stance on successful arrival or at the end of a shot.
     if (soldier->ubID.i < TOTAL_SOLDIERS)
-        safeMovementStops[soldier->ubID.i] = {grid, afterAction, stance, false};
+        safeMovementStops[soldier->ubID.i] = {grid, afterAction, stance, false,
+            afterAction == AI_ACTION_TAKE_COVER, shotAP};
 }
 
 int AIStanceAfterFire(SOLDIERTYPE* soldier)
@@ -3598,6 +3690,25 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
             // gridno, etc.)  So we gotta check again that the->pathing.sDestination's legal!
 
             // Taro: use the first safe leg for enemy seek and flank movement.
+            if (pSoldier->aiData.bAction == AI_ACTION_TAKE_COVER && pSoldier->ubID.i < TOTAL_SOLDIERS)
+            {
+                const auto stop = safeMovementStops[pSoldier->ubID.i];
+                if (stop.protectedCover && stop.grid == pSoldier->aiData.usActionData)
+                {
+                    const bool started = StartProtectedCoverPath(pSoldier, stop);
+                    TraceAIDecision(pSoldier, "BLACK_COVER_PATH", "stop=%d status=%s",
+                        stop.grid, started ? "applied" : "blocked");
+                    if (started)
+                    {
+                        pSoldier->pathing.sBlackList = NOWHERE;
+                        break;
+                    }
+                    CancelAIAction(pSoldier, FORCE);
+                    EndAIGuysTurn(pSoldier);
+                    return FALSE;
+                }
+            }
+
             const int routeStartingAP = pSoldier->bActionPoints;
             const UINT16 routeStartingAnimation = pSoldier->usAnimState;
             // Taro: a newly chosen flank starts a fresh leg after an interrupted move.
