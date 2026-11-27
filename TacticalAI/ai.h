@@ -204,6 +204,8 @@ bool TryAIProtectedSeek(SOLDIERTYPE* soldier, INT32 goal);
 bool AIUsesStandingCombatMovement(SOLDIERTYPE* soldier, INT8 action);
 bool AIHasConcealedFlankLeg(SOLDIERTYPE* soldier, INT32 goal, INT8 action);
 bool AIFiredAtRecently(const SOLDIERTYPE* soldier, INT32 target);
+void AIRecordIncomingPressure(SOLDIERTYPE* soldier, SoldierID attacker, int damage, bool volley);
+int AICoverPressure(const SOLDIERTYPE* soldier);
 bool AISeesSuppressedTarget(SOLDIERTYPE* soldier, SoldierID opponent);
 class ScopedAIPathExposure
 {

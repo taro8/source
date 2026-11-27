@@ -248,6 +248,24 @@ namespace
     RecentCoverExit recentGunfire[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
 
+    // Taro: evaluate repeated attacks at the position where they happened.
+    struct IncomingPressure
+    {
+        RecentCoverExit position;
+        INT8 level = -1;
+        int volleys = 0;
+        int damage = 0;
+    };
+    IncomingPressure incomingPressure[TOTAL_SOLDIERS];
+
+    bool PressureApplies(const IncomingPressure& pressure, const SOLDIERTYPE* soldier)
+    {
+        const auto& position = pressure.position;
+        return position.grid == soldier->sGridNo && pressure.level == soldier->pathing.bLevel &&
+            position.sectorX == gWorldSectorX && position.sectorY == gWorldSectorY &&
+            position.sectorZ == gbWorldSectorZ && enemyMovementTurn - position.turn <= 1;
+    }
+
     bool RecentlyLeftExposedTile(const SOLDIERTYPE* soldier, INT32 grid)
     {
         if (soldier->bTeam != ENEMY_TEAM || soldier->aiData.bAlertStatus != STATUS_RED ||
@@ -2089,6 +2107,41 @@ bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int
 }
 
 // Taro: only start a black-alert flank when its first leg can reach concealment.
+void AIRecordIncomingPressure(SOLDIERTYPE* soldier, SoldierID attacker, int damage, bool volley)
+{
+    if (!soldier || soldier->ubID.i >= TOTAL_SOLDIERS || soldier->bTeam != ENEMY_TEAM ||
+        !IS_MERC_BODY_TYPE(soldier) || soldier->IsZombie() || soldier->stats.bLife < OKLIFE ||
+        TileIsOutOfBounds(soldier->sGridNo) || is_networked ||
+        !(gTacticalStatus.uiFlags & TURNBASED) || !(gTacticalStatus.uiFlags & INCOMBAT) ||
+        attacker == NOBODY || attacker->bSide == soldier->bSide || CONSIDERED_NEUTRAL(soldier, attacker))
+        return;
+    auto& pressure = incomingPressure[soldier->ubID.i];
+    if (!PressureApplies(pressure, soldier))
+        pressure = {{soldier->sGridNo, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ},
+            soldier->pathing.bLevel};
+
+    pressure.position.turn = enemyMovementTurn;
+    pressure.damage = min(100, pressure.damage + max(0, damage));
+    pressure.volleys = min(10, pressure.volleys + static_cast<int>(volley));
+    TraceAIDecision(soldier, "INCOMING_PRESSURE", "damage=%d totalDamage=%d volleys=%d attacker=%u",
+        damage, pressure.damage, pressure.volleys, static_cast<unsigned>(attacker.i));
+}
+
+int AICoverPressure(const SOLDIERTYPE* soldier)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS || !gfTurnBasedAI || is_networked)
+        return 0;
+    const auto& pressure = incomingPressure[soldier->ubID.i];
+    if (!PressureApplies(pressure, soldier))
+        return 0;
+    // Taro: a hard hit and sustained fire warrant a stronger response than a glancing hit.
+    if (pressure.damage >= 20 || pressure.volleys >= 3)
+        return 3;
+    if (pressure.damage >= 8 || pressure.volleys >= 2)
+        return 2;
+    return pressure.damage > 0 ? 1 : 0;
+}
+
 bool AIFiredAtRecently(const SOLDIERTYPE* soldier, INT32 target)
 {
     if (soldier->ubID.i >= TOTAL_SOLDIERS)
@@ -2434,6 +2487,8 @@ void TraceAILoadedSave(int slot)
         shot = {};
     for (auto& attempt : recentReacquire)
         attempt = {};
+    for (auto& pressure : incomingPressure)
+        pressure = {};
     for (auto& peek : contactPeeks)
         peek = {};
     for (auto& stage : contactPeekStages)

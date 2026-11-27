@@ -4090,6 +4090,15 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 				traceScores("taro_under_fire");
 			}
 
+			const int coverPressure = AICoverPressure(pSoldier);
+			if (coverPressure > 0 && bHidePts > -90)
+			{
+				bHidePts += 5 * coverPressure;
+				bSeekPts -= 2 * coverPressure;
+				TraceAIDecision(pSoldier, "COVER_PRESSURE", "alert=red severity=%d", coverPressure);
+				traceScores("taro_position_pressure");
+			}
+
 			if (pSoldier->RetreatCounterValue() > 0)
 			{
 				// no seeking when retreating
@@ -6386,11 +6395,15 @@ INT16 ubMinAPCost;
 		!gfHiddenInterrupt && !(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER);
 	const int currentProjectileExposure = canUseBlackCover ? AICurrentProjectileExposure(pSoldier) : -1;
 	// Taro: use a workable firing lane once we have meaningful protection.
-	const bool protectedShot = ubBestAttackAction == AI_ACTION_FIRE_GUN &&
+	const int coverPressure = canUseBlackCover ? AICoverPressure(pSoldier) : 0;
+	if (coverPressure > 0)
+		TraceAIDecision(pSoldier, "COVER_PRESSURE", "alert=black severity=%d incoming=%d",
+			coverPressure, currentProjectileExposure);
+	const bool protectedShot = coverPressure == 0 && ubBestAttackAction == AI_ACTION_FIRE_GUN &&
 		currentProjectileExposure >= 0 && currentProjectileExposure <= 40;
 	// Taro: a weak shot or an exposed firing position can yield to a covered flank,
 	// as long as a teammate is still engaging this opponent.
-	if (canUseBlackCover && peekReturnAP == 0 && ubCanMove && !gTacticalStatus.fInterruptOccurred &&
+	if (canUseBlackCover && coverPressure < 2 && peekReturnAP == 0 && ubCanMove && !gTacticalStatus.fInterruptOccurred &&
 		pSoldier->aiData.bNextAction == AI_ACTION_NONE &&
 		(!protectedShot || BestAttack.ubChanceToReallyHit < 35))
 	{
@@ -6460,7 +6473,7 @@ INT16 ubMinAPCost;
 	// Taro: being exposed is a reason to look for cover even after missing a shot.
 	const bool exposedGunfighter = currentProjectileExposure >= 15 && pSoldier->aiData.bOrders != STATIONARY;
 	const bool checkNearbyCover = (!protectedShot && peekReturnAP == 0 && ubCanMove && !SkipCoverCheck && !gfHiddenInterrupt &&
-		((ubBestAttackAction == AI_ACTION_NONE) || pSoldier->aiData.bLastAttackHit || exposedGunfighter) &&
+		((ubBestAttackAction == AI_ACTION_NONE) || pSoldier->aiData.bLastAttackHit || exposedGunfighter || coverPressure > 0) &&
 		(pSoldier->bTeam != gbPlayerNum || pSoldier->aiData.fAIFlags & AI_RTP_OPTION_CAN_SEEK_COVER) &&
 		!(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER) )
 		|| fAllowCoverCheck;
@@ -6567,7 +6580,8 @@ INT16 ubMinAPCost;
 
 		// Taro: under fire, a substantial cover improvement can take priority
 		// when there is no affordable position that also lets us fire this turn.
-		const bool urgentCover = exposedGunfighter && pSoldier->aiData.bUnderFire && iCoverPercentBetter >= 25;
+		const bool urgentCover = (exposedGunfighter && pSoldier->aiData.bUnderFire && iCoverPercentBetter >= 25) ||
+			(coverPressure >= 2 && iCoverPercentBetter >= (coverPressure >= 3 ? 10 : 20));
 		const bool chooseCover = urgentCover || iDefense > iOffense;
 		TraceAIDecision(pSoldier, "BLACK_ATTACK_COVER", "offense=%d defense=%d urgentCover=%d choice=%s",
 			iOffense, iDefense, static_cast<int>(urgentCover), chooseCover ? "cover" : "attack");

@@ -10276,6 +10276,10 @@ UINT8 SOLDIERTYPE::SoldierTakeDamage( INT8 bHeight, INT16 sLifeDeduct, INT16 sBr
 	if ( sLifeDeduct > 0 )
 		this->usSoldierFlagMask |= SOLDIER_FRESHWOUND;
 
+	// Taro: record actual HP loss independently of the volley count.
+	if (ubReason == TAKE_DAMAGE_GUNFIRE && this->stats.bLife < bOldLife)
+		AIRecordIncomingPressure(this, ubAttacker, bOldLife - this->stats.bLife, false);
+
 	// Flugente we might get a disease from this...
 	if ( gGameExternalOptions.fDisease && sLifeDeduct > 0 )
 	{

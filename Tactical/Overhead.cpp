@@ -8812,6 +8812,10 @@ static void HandleSuppressionFire( SoldierID ubTargetedMerc, SoldierID ubCausedA
             DebugMsg(TOPIC_JA2,DBG_LEVEL_3,String("HandleSuppressionFire: soldier id = %d, life = %d, suppression points = %d",pSoldier->ubID,pSoldier->stats.bLife, pSoldier->ubSuppressionPoints));
             DebugMsg(TOPIC_JA2,DBG_LEVEL_3,String("HandleSuppressionFire: calc suppression tolerance"));
 
+			// Taro: count a near miss on a bystander. Count the intended target at attack completion.
+			if (pAttacker && pSoldier->ubID != ubTargetedMerc)
+				AIRecordIncomingPressure(pSoldier, pAttacker->ubID, 0, true);
+
 			// Taro: only a hostile attack can seed a watched shooter position.
 			if (pAttacker && pSoldier->bTeam == ENEMY_TEAM && pAttacker->bSide != pSoldier->bSide &&
 				!CONSIDERED_NEUTRAL(pSoldier, pAttacker) && !TileIsOutOfBounds(pAttacker->sGridNo))
@@ -9687,6 +9691,9 @@ static SOLDIERTYPE *InternalReduceAttackBusyCount( )
                 }
                 // "under fire" lasts for 2 turns
                 pTarget->aiData.bUnderFire = 2;
+                // Taro: count a volley even if it misses, independently of actual HP loss.
+                if (pSoldier->usAttackingWeapon && (Item[pSoldier->usAttackingWeapon].usItemClass & IC_GUN))
+                    AIRecordIncomingPressure(pTarget, pSoldier->ubID, 0, true);
             }
 
         }
