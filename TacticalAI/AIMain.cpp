@@ -246,6 +246,16 @@ namespace
     RecentCoverExit recentCoverExits[TOTAL_SOLDIERS];
     // Taro: keep the firing target after the action slot has been reused or the ally ends the turn.
     RecentCoverExit recentGunfire[TOTAL_SOLDIERS];
+    // Taro: a buddy belongs to only one pair, and can provide one bound per round.
+    struct BuddyTeam
+    {
+        int partner = -1;
+        int sectorX = 0;
+        int sectorY = 0;
+        int sectorZ = -1;
+        unsigned lastBound = static_cast<unsigned>(-1);
+    };
+    BuddyTeam buddyTeams[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
     // Taro: keep the preceding tile of an interrupted advance for the next combat decision.
     RecentCoverExit interruptedAdvanceSteps[TOTAL_SOLDIERS];
@@ -309,6 +319,7 @@ namespace
         INT8 level = -1;
         bool advanceToContact = false;
         bool protectedSeek = false;
+        bool buddySupported = false;
     };
     RouteTraceThreat routeTraceThreats[TOTAL_SOLDIERS];
 
@@ -853,7 +864,14 @@ namespace
                     if (advanceThreat && ((!concealed && ctgt > maxCoverApproachCTGT && !firingOpportunity) ||
                         (current.exposed > 0 && ctgt > maxCoverApproachCTGT && !firingOpportunity)))
                         continue;
-                    const int reserve = firingOpportunity ? attackReserveAP : 0;
+                    // Taro: a covered bound can spend the shot reserve on movement
+                    // when the stop itself gives projectile protection or concealment.
+                    const bool canFire = firingOpportunity && totalAP + attackReserveAP <= availableAP;
+                    const bool supportedBound = advanceThreat && advanceThreat->buddySupported;
+                    if (supportedBound && !canFire && !covered &&
+                        (!concealed || ctgt > maxCoverApproachCTGT))
+                        continue;
+                    const int reserve = firingOpportunity && (!supportedBound || canFire) ? attackReserveAP : 0;
                     if (totalAP + reserve > availableAP)
                     {
                         ++reserveRejected;
@@ -861,8 +879,9 @@ namespace
                     }
 
                     const auto rank = advanceThreat
-                        ? std::make_tuple(firingOpportunity ? 0 : 1,
-                            distance * 12 + crowding + ctgt / 2 + current.exposureCost,
+                        ? std::make_tuple(!supportedBound && firingOpportunity ? 0 : 1,
+                            distance * 12 + crowding + ctgt / 2 + current.exposureCost -
+                                (supportedBound && canFire ? 12 : 0),
                             stopVisibleContacts, current.score, distance, totalAP, ctgt)
                         : seekDetour
                         ? std::make_tuple(0, distance * 12 + crowding + ctgt / 2, current.score,
@@ -1188,19 +1207,116 @@ namespace
         return false;
     }
 
+    // Taro: pair nearby soldiers who share the contact estimate. A pair persists
+    // across rounds while its members remain able to support each other.
+    SOLDIERTYPE* FindContactBuddy(SOLDIERTYPE* soldier, const RouteContact& contact)
+    {
+        constexpr int buddyRange = 12;
+        const int id = soldier->ubID.i;
+        auto& pair = buddyTeams[id];
+        const auto sameSector = [](const BuddyTeam& entry)
+        {
+            return entry.sectorX == gWorldSectorX && entry.sectorY == gWorldSectorY &&
+                entry.sectorZ == gbWorldSectorZ;
+        };
+        const auto eligible = [&](const SOLDIERTYPE* buddy)
+        {
+            return buddy && buddy != soldier && buddy->bActive && buddy->bInSector &&
+                buddy->bTeam == soldier->bTeam && buddy->bSide == soldier->bSide &&
+                IS_MERC_BODY_TYPE(buddy) && !buddy->IsZombie() && !buddy->bCollapsed &&
+                buddy->stats.bLife >= OKLIFE && buddy->pathing.bLevel == soldier->pathing.bLevel &&
+                !TileIsOutOfBounds(buddy->sGridNo) && PythSpacesAway(soldier->sGridNo, buddy->sGridNo) <= buddyRange;
+        };
+        const auto sharesContact = [&](SOLDIERTYPE* buddy)
+        {
+            return Knowledge(buddy, contact.shooter->ubID) != NOT_HEARD_OR_SEEN &&
+                KnownLocation(buddy, contact.shooter->ubID) == contact.grid &&
+                KnownLevel(buddy, contact.shooter->ubID) == contact.level;
+        };
+
+        if (pair.partner >= 0)
+        {
+            auto& partner = buddyTeams[pair.partner];
+            SOLDIERTYPE* buddy = MercPtrs[pair.partner];
+            if (sameSector(pair) && partner.partner == id && eligible(buddy))
+                return sharesContact(buddy) ? buddy : nullptr;
+            if (partner.partner == id)
+                partner = {};
+            pair = {};
+        }
+
+        SOLDIERTYPE* nearest = nullptr;
+        int distance = buddyRange + 1;
+        for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+        {
+            SOLDIERTYPE* buddy = MercSlots[slot];
+            if (!eligible(buddy) || buddy->ubID.i >= TOTAL_SOLDIERS || !sharesContact(buddy))
+                continue;
+            const auto& existing = buddyTeams[buddy->ubID.i];
+            if (existing.partner >= 0 && sameSector(existing))
+            {
+                const int other = existing.partner;
+                SOLDIERTYPE* member = MercPtrs[other];
+                if (buddyTeams[other].partner == buddy->ubID.i && member && member->bActive &&
+                    member->bInSector && member->stats.bLife >= OKLIFE && !member->bCollapsed &&
+                    PythSpacesAway(buddy->sGridNo, member->sGridNo) <= buddyRange)
+                    continue;
+            }
+            const int separation = PythSpacesAway(soldier->sGridNo, buddy->sGridNo);
+            if (separation < distance)
+            {
+                nearest = buddy;
+                distance = separation;
+            }
+        }
+        if (nearest)
+        {
+            const int buddyId = nearest->ubID.i;
+            auto& other = buddyTeams[buddyId];
+            if (other.partner >= 0 && buddyTeams[other.partner].partner == buddyId)
+                buddyTeams[other.partner] = {};
+            pair = {buddyId, gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
+            other = {id, gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
+            TraceAIDecision(soldier, "BUDDY_TEAM", "status=paired buddy=%d threat=%d", buddyId, contact.grid);
+        }
+        return nearest;
+    }
+
+    bool BuddyCanCover(SOLDIERTYPE* buddy, const RouteContact& contact)
+    {
+        const auto& shot = recentGunfire[buddy->ubID.i];
+        if (shot.grid != contact.grid || shot.threat != buddy->sGridNo || shot.turn != enemyMovementTurn ||
+            shot.sectorX != gWorldSectorX || shot.sectorY != gWorldSectorY || shot.sectorZ != gbWorldSectorZ ||
+            PersonalKnowledge(buddy, contact.shooter->ubID) != SEEN_CURRENTLY ||
+            contact.shooter->sGridNo != contact.grid || contact.shooter->pathing.bLevel != contact.level ||
+            !AIGunAmmo(buddy) || PythSpacesAway(buddy->sGridNo, contact.grid) > AIGunRange(buddy) ||
+            AISoldierToSoldierChanceToGetThrough(buddy, contact.shooter) <= 0)
+            return false;
+
+        const UINT8 stance = gAnimControl[buddy->usAnimState].ubEndHeight;
+        const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
+            (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+        return LocationToLocationLineOfSightTest(buddy->sGridNo, buddy->pathing.bLevel, contact.grid,
+            contact.level, TRUE, MaxNormalDistanceVisible(), height, STANDING_LOS_POS) != 0;
+    }
+
     bool DispatchSafeGroundLeg(SOLDIERTYPE* soldier)
     {
         const INT8 action = soldier->aiData.bAction;
         const bool cautiousSeek = action == AI_ACTION_SEEK_OPPONENT && soldier->aiData.bAlertStatus == STATUS_RED &&
             (soldier->aiData.fAIFlags & AI_CAUTIOUS);
+        const bool blackAdvance = action == AI_ACTION_GET_CLOSER && soldier->aiData.bAlertStatus == STATUS_BLACK &&
+            !(soldier->flags.uiStatusFlags & SOLDIER_BOXER);
+
         if (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
             soldier->ubID.i >= TOTAL_SOLDIERS || soldier->pathing.bLevel != 0 ||
             soldier->ubQuoteActionID || !TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) ||
             soldier->flags.fDelayedMovement || soldier->flags.fNoAPToFinishMove ||
             soldier->bCollapsed || soldier->bReverse || soldier->MercInWater() ||
             (soldier->aiData.bNextAction != AI_ACTION_NONE &&
-                !(cautiousSeek && soldier->aiData.bNextAction == AI_ACTION_END_TURN)) ||
-            (action != AI_ACTION_SEEK_OPPONENT && action != AI_ACTION_FLANK_LEFT && action != AI_ACTION_FLANK_RIGHT))
+                !(cautiousSeek && soldier->aiData.bNextAction == AI_ACTION_END_TURN) &&
+                !(blackAdvance && soldier->aiData.bNextAction == AI_ACTION_FIRE_GUN)) ||
+            (!blackAdvance && action != AI_ACTION_SEEK_OPPONENT && action != AI_ACTION_FLANK_LEFT && action != AI_ACTION_FLANK_RIGHT))
             return false;
 
         auto& visibility = GetRouteVisibility(soldier);
@@ -1209,10 +1325,10 @@ namespace
 
         const INT32 start = soldier->sGridNo;
         const INT32 goal = soldier->aiData.usActionData;
-        const RouteTraceThreat& threat = routeTraceThreats[soldier->ubID.i];
+        RouteTraceThreat threat = routeTraceThreats[soldier->ubID.i];
         const bool flank = action == AI_ACTION_FLANK_LEFT || action == AI_ACTION_FLANK_RIGHT;
         const bool assignedAdvance = action == AI_ACTION_SEEK_OPPONENT && threat.advanceToContact;
-        const bool advance = (assignedAdvance || cautiousSeek) && !TileIsOutOfBounds(threat.grid) &&
+        const bool advance = (assignedAdvance || cautiousSeek || blackAdvance) && !TileIsOutOfBounds(threat.grid) &&
             threat.level >= 0 && threat.level <= 1;
         // Taro: keep the stock cautious move when there is no valid contact estimate.
         if (cautiousSeek && !advance)
@@ -1220,6 +1336,21 @@ namespace
         const INT32 advanceGoal = advance ? threat.grid : goal;
         if (assignedAdvance && DispatchStagedContactPeek(soldier, visibility, threat))
             return true;
+        SOLDIERTYPE* buddy = nullptr;
+        if (advance)
+        {
+            const auto contact = std::find_if(visibility.contacts.begin(), visibility.contacts.end(),
+                [&threat](const RouteContact& entry)
+                {
+                    return entry.shooter && entry.grid == threat.grid && entry.level == threat.level;
+                });
+            if (contact != visibility.contacts.end())
+                buddy = FindContactBuddy(soldier, *contact);
+            if (buddy && buddyTeams[soldier->ubID.i].lastBound != enemyMovementTurn)
+                threat.buddySupported = BuddyCanCover(buddy, *contact);
+        }
+        if (blackAdvance && !threat.buddySupported)
+            return false;
         const bool protectedSeek = action == AI_ACTION_SEEK_OPPONENT && threat.protectedSeek;
         const int availableAP = soldier->bActionPoints;
         // Taro: keep enough AP for a basic attack and a crouch after contact.
@@ -1461,7 +1592,8 @@ namespace
         path.bPathStored = FALSE;
         soldier->aiData.usActionData = stop;
         const INT8 queuedAction = soldier->aiData.bNextAction;
-        if (advance && queuedAction == AI_ACTION_END_TURN)
+        if ((advance && queuedAction == AI_ACTION_END_TURN) ||
+            (blackAdvance && queuedAction == AI_ACTION_FIRE_GUN))
             soldier->aiData.bNextAction = AI_ACTION_NONE;
         if (!soldier->EVENT_InternalGetNewSoldierPath(stop, soldier->usUIMovementMode, FALSE, FALSE, TRUE))
         {
@@ -1469,7 +1601,7 @@ namespace
             soldier->aiData.usActionData = goal;
             soldier->usUIMovementMode = previousMode;
             path.usPathDataSize = path.usPathIndex = 0;
-            if (advance || protectedSeek || flank)
+            if (!blackAdvance && (advance || protectedSeek || flank))
                 return holdMove("movement_start_failed");
             TraceAIDecision(soldier, "SAFE_LEG", "status=fallback_start_failed goal=%d stop=%d", goal, stop);
             return false;
@@ -1492,6 +1624,13 @@ namespace
                 TraceAIDecision(soldier, "ADVANCE_SHORT_FLANK",
                     "threat=%d allyGrid=%d stop=%d displacement=%d radius=%d",
                     threat.grid, laneAlly, stop, PythSpacesAway(start, stop), shortFlankRadius);
+            }
+            if (threat.buddySupported && buddy)
+            {
+                buddyTeams[soldier->ubID.i].lastBound = enemyMovementTurn;
+                TraceAIDecision(soldier, "BUDDY_TEAM",
+                    "status=bound buddy=%u threat=%d stop=%d baseReserveAP=%d keptReserveAP=%d",
+                    static_cast<unsigned>(buddy->ubID.i), threat.grid, stop, reserveAP, leg.attackReserveAP);
             }
             RecordAdvanceLegResult(soldier, true);
             TraceAIDecision(soldier, "ADVANCE_CONTACT",
@@ -2753,6 +2892,8 @@ void TraceAILoadedSave(int slot)
         exit = {};
     for (auto& shot : recentGunfire)
         shot = {};
+    for (auto& pair : buddyTeams)
+        pair = {};
     for (auto& attempt : recentReacquire)
         attempt = {};
     for (auto& detour : recentCautiousDetours)
@@ -3844,7 +3985,8 @@ void FreeUpNPCFromAttacking(SoldierID ubID)
 	// Taro: flank decisions can use completed allied fire in the current or previous turn.
 	if (ubID.i < TOTAL_SOLDIERS && ubID->bTeam == ENEMY_TEAM && gfTurnBasedAI &&
 		ubID->aiData.bAction == AI_ACTION_FIRE_GUN && !TileIsOutOfBounds(ubID->aiData.usActionData))
-		recentGunfire[ubID.i] = {ubID->aiData.usActionData, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ};
+		recentGunfire[ubID.i] = {ubID->aiData.usActionData, enemyMovementTurn,
+            gWorldSectorX, gWorldSectorY, gbWorldSectorZ, ubID->sGridNo};
 	ActionDone(ubID);
 	ubID->pathing.bNeedToLook = TRUE;
 }

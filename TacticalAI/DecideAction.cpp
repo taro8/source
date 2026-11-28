@@ -6230,6 +6230,9 @@ INT16 ubMinAPCost;
 				{
 					DebugAI(AI_MSG_INFO, pSoldier, String("cover advance spot ok"));
 					pSoldier->aiData.usActionData = sAdvanceSpot;
+					// Taro: expose the contact estimate to the buddy movement planner.
+					if (!fClimb)
+						SetAIRouteThreat(pSoldier, sClosestDisturbance, pSoldier->pathing.bLevel);
 
 					//ScreenMsg(FONT_MCOLOR_LTGREEN, MSG_INTERFACE, L"[%d] found cover advance spot %d", pSoldier->ubID, sAdvanceSpot);
 					//BeginMultiPurposeLocator(sAdvanceSpot, pSoldier->pathing.bLevel, FALSE);
@@ -6971,6 +6974,8 @@ L_NEWAIM:
 						pSoldier->aiData.usNextActionData = BestAttack.sTarget;
 						pSoldier->aiData.bNextTargetLevel = BestAttack.bTargetLevel;
 
+						// Taro: a buddy already firing can support a bound instead of a move-and-shot.
+						SetAIRouteThreat(pSoldier, BestAttack.sTarget, BestAttack.bTargetLevel);
 						DebugAI(AI_MSG_INFO, pSoldier, String("try to get closer before shooting, move to %d", pSoldier->aiData.usActionData));
 						return( AI_ACTION_GET_CLOSER );
 					}
