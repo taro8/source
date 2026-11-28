@@ -267,16 +267,6 @@ namespace
             position.sectorZ == gbWorldSectorZ && enemyMovementTurn - position.turn <= 1;
     }
 
-    bool RecentlyLeftBlockedDoor(const SOLDIERTYPE* soldier, INT32 grid)
-    {
-        if (soldier->bTeam != ENEMY_TEAM || soldier->aiData.bAlertStatus != STATUS_RED ||
-            soldier->ubID.i >= TOTAL_SOLDIERS)
-            return false;
-        const auto& detour = recentCautiousDetours[soldier->ubID.i];
-        return detour.grid == grid && detour.sectorX == gWorldSectorX && detour.sectorY == gWorldSectorY &&
-            detour.sectorZ == gbWorldSectorZ && enemyMovementTurn - detour.turn < 4;
-    }
-
     bool RecentlyLeftExposedTile(const SOLDIERTYPE* soldier, INT32 grid)
     {
         if (soldier->bTeam != ENEMY_TEAM || soldier->aiData.bAlertStatus != STATUS_RED ||
@@ -907,7 +897,7 @@ namespace
                 if (next == grid || TileIsOutOfBounds(next) ||
                     (shortFlank && PythSpacesAway(start, next) > shortFlankRadius) ||
                     ((!coverApproach || seekDetour) && !flank &&
-                        (RecentlyLeftExposedTile(soldier, next) || RecentlyLeftBlockedDoor(soldier, next))) ||
+                        RecentlyLeftExposedTile(soldier, next)) ||
                     (seekDetour && next == avoidDetourReturn))
                     continue;
                 const auto edge = gubWorldMovementCosts[next][direction][0];
@@ -945,10 +935,8 @@ namespace
                 const bool visible = visibleContacts > 0;
                 if (concealedClimb && visible)
                     continue;
-                // Taro: don't cross a long firing lane just to get into position.
-                constexpr int maxAdvanceVisibleSteps = 2;
-                if (advanceThreat && visible && current.exposed >= maxAdvanceVisibleSteps)
-                    continue;
+                // Taro: charge exposure in the route score. An affordable firing
+                // position can justify crossing more than two visible tiles.
                 const int streak = visible ? current.streak + 1 : 0;
                 if ((flank || shortFlank) && streak > maxFlankExposureStreak)
                     continue;
@@ -1118,6 +1106,12 @@ namespace
         if (mode == RUNNING && Water(exposed, 0))
             return "water";
 
+        // Taro: a peek must open a sightline, even at point-blank range.
+        const FLOAT peekHeight = mode == SWATTING ? CROUCHED_LOS_POS : STANDING_LOS_POS;
+        if (!LocationToLocationLineOfSightTest(exposed, 0, threat.grid, threat.level, TRUE,
+            MaxNormalDistanceVisible(), peekHeight, STANDING_LOS_POS))
+            return "no_peek_sightline";
+
         const UINT8 reverse = gOppositeDirection[direction];
         const int returnAP = ActionPointCost(soldier, origin, reverse, RUNNING, STANDING) +
             GetAPsCrouch(soldier, TRUE) + GetAPsToLook(soldier);
@@ -1177,15 +1171,11 @@ namespace
             reason = "movement_start_failed";
         }
 
-        // Taro: a blocked peek waits at its staging tile. Repeated failures release
-        // the advance assignment instead of marching to a different staging tile.
-        TraceAIDecision(soldier, "ADVANCE_EXPOSURE", "status=staged_hold cover=%d tile=%d reason=%s",
+        // Taro: replan immediately when the staged peek cannot produce a shot.
+        TraceAIDecision(soldier, "ADVANCE_EXPOSURE", "status=staged_replan cover=%d tile=%d reason=%s",
             stage.cover, stage.exposed, reason);
-        stage.turn = enemyMovementTurn;
-        RecordAdvanceLegResult(soldier, false);
-        ActionDone(soldier);
-        EndAIGuysTurn(soldier);
-        return true;
+        stage = {};
+        return false;
     }
 
     bool DispatchSafeGroundLeg(SOLDIERTYPE* soldier)
@@ -1600,6 +1590,16 @@ namespace
                 startProjectile.worstCTGT <= maxCoverApproachCTGT));
         ContactPeek peek;
         ContactPeekStage stagingPoint;
+        // Taro: the stock path can traverse doors and other special transitions.
+        // Check it for an affordable shot before falling back to staging.
+        const bool seekShot = (advance || cautiousSeek) && !TileIsOutOfBounds(threat.grid) &&
+            threat.level >= 0 && threat.level <= 1 && AIGunAmmo(soldier);
+        const int shotRange = seekShot ? AIGunRange(soldier) : 0;
+        const int shotAP = shotRange > 0 ? MinAPsToAttack(soldier, threat.grid, ADDTURNCOST, 0, TRUE) : 0;
+        const FLOAT firingHeight = stance == ANIM_PRONE ? PRONE_LOS_POS :
+            (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+        bool crossedExposure = false;
+        bool stopToFire = false;
         int exposureStreak = 0;
         const unsigned startIndex = path.usPathIndex;
         for (unsigned i = startIndex; i < path.usPathDataSize && i < MAX_PATH_LIST_SIZE; ++i)
@@ -1617,12 +1617,18 @@ namespace
             grid = next;
             if (action == AI_ACTION_SEEK_OPPONENT)
             {
-                const bool blockedDoor = RecentlyLeftBlockedDoor(soldier, grid);
-                if (blockedDoor || RecentlyLeftExposedTile(soldier, grid))
+                // Taro: only apply the recent cover-exit check to this path.
+                if (RecentlyLeftExposedTile(soldier, grid))
                 {
-                    TraceAIDecision(soldier, "FALLBACK_LEG", "status=limited reason=%s tile=%d",
-                        blockedDoor ? "recent_doorway_detour" : "recent_cover_exit", grid);
-                    break;
+                    if (shotAP > 0 && !soldier->aiData.bUnderFire)
+                    {
+                        crossedExposure = true;
+                    }
+                    else
+                    {
+                        TraceAIDecision(soldier, "FALLBACK_LEG", "status=limited reason=recent_cover_exit tile=%d", grid);
+                        break;
+                    }
                 }
             }
             if (flank)
@@ -1633,6 +1639,22 @@ namespace
             }
             // Special transitions may pass through a tile where the soldier cannot stop.
             if (!NewOKDestination(soldier, grid, TRUE, 0))
+                continue;
+
+            if (shotAP > 0 && cost + shotAP <= soldier->bActionPoints &&
+                PythSpacesAway(grid, threat.grid) <= shotRange &&
+                LocationToLocationLineOfSightTest(grid, 0, threat.grid, threat.level, TRUE,
+                    MaxNormalDistanceVisible(), firingHeight, STANDING_LOS_POS))
+            {
+                stop = grid;
+                stopCost = cost;
+                bestLength = i - startIndex + 1;
+                stopToFire = true;
+                peek = {};
+                stagingPoint = {};
+                break;
+            }
+            if (crossedExposure)
                 continue;
 
             const auto projectile = visibility.ProjectileExposure(grid, 0, stance);
@@ -1659,7 +1681,10 @@ namespace
                     "tile=%d staging=%d peek=%d returnAP=%d remembered=%d",
                     grid, stop, static_cast<int>(peek.returnAP > 0), peek.returnAP,
                     static_cast<int>(stagingPoint.cover != NOWHERE));
-                break;
+                if (shotAP <= 0)
+                    break;
+                crossedExposure = true;
+                continue;
             }
             if (grid == goal || protection <= bestProtection)
             {
@@ -1683,11 +1708,19 @@ namespace
             if (soldier->EVENT_InternalGetNewSoldierPath(stop, mode, FALSE, FALSE, TRUE))
             {
                 const bool shortened = stop != goal;
-                const bool staging = advance && peek.returnAP == 0 && shortened;
+                const bool staging = advance && !stopToFire && peek.returnAP == 0 && shortened;
+                if (stopToFire)
+                {
+                    if (soldier->aiData.bNextAction == AI_ACTION_END_TURN)
+                        soldier->aiData.bNextAction = AI_ACTION_NONE;
+                    TraceAIDecision(soldier, "ADVANCE_CONTACT",
+                        "status=door_or_stock_path_shot threat=%d stop=%d movementAP=%d shotAP=%d",
+                        threat.grid, stop, stopCost, shotAP);
+                }
                 safeMovementStops[soldier->ubID.i] = {stop, action,
                     static_cast<UINT8>(staging && stance == ANIM_STAND &&
                         soldier->bActionPoints >= GetAPsCrouch(soldier, TRUE) + stopCost ? ANIM_CROUCH : stance),
-                    shortened && peek.returnAP == 0};
+                    shortened && !stopToFire && peek.returnAP == 0};
                 if (advance)
                 {
                     if (stagingPoint.cover != NOWHERE)
