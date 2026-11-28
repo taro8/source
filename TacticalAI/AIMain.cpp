@@ -660,6 +660,7 @@ namespace
         bool contactView = false;
         int attackReserveAP = 0;
         UINT16 movementMode = WALKING;
+        int crowdingCost = 0;
     };
 
     // Taro: near any known contact, consider whether a lower movement stance breaks sight.
@@ -742,6 +743,19 @@ namespace
         const bool limitRoaming = respectRoaming && !TileIsOutOfBounds(roamingOrigin) &&
             SpacesAway(roamingOrigin, goal) > roamingRange;
         const int gunRange = advanceThreat ? AIGunRange(soldier) : 0;
+        // Taro: prefer separate approach and firing lanes, including on maps without rooms.
+        std::vector<INT32> nearbyAllies;
+        if (advanceThreat || seekDetour)
+        {
+            for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+            {
+                const SOLDIERTYPE* ally = MercSlots[slot];
+                if (ally && ally != soldier && ally->bTeam == soldier->bTeam && ally->bActive &&
+                    ally->bInSector && ally->stats.bLife >= OKLIFE && ally->pathing.bLevel == 0 &&
+                    !TileIsOutOfBounds(ally->sGridNo) && PythSpacesAway(start, ally->sGridNo) <= 25)
+                    nearbyAllies.push_back(ally->sGridNo);
+            }
+        }
         const auto startExposure = coverApproach ? visibility.ProjectileExposure(start, 0, movementStance) :
             RouteProjectileExposure{};
         const auto* previousDetour = seekDetour && soldier->ubID.i < TOTAL_SOLDIERS
@@ -783,6 +797,18 @@ namespace
                 (!checkForTrap || GetNearestRottingCorpseAIWarning(grid) == 0))
             {
                 ++forwardStops;
+                int crowding = 0;
+                for (const INT32 ally : nearbyAllies)
+                {
+                    const int separation = PythSpacesAway(grid, ally);
+                    if (separation < 6)
+                    {
+                        crowding += (6 - separation) * 10;
+                        if (AdvanceLaneOffset(ally, goal, grid) < shortFlankSeparation)
+                            crowding += 12;
+                    }
+                }
+
                 for (int stanceIndex = 0; stanceIndex < 3; ++stanceIndex)
                 {
                     if ((stanceIndex == 1 && movementStance != ANIM_STAND) ||
@@ -812,12 +838,8 @@ namespace
                         (distance >= initialDistance && (!startExposure.sampledContacts ||
                             startExposure.worstCTGT - ctgt < 20))))
                         continue;
-                    // Taro: exposed stops require a return plan. The normal advance
-                    // can end at cover or concealment and leave the peek to the fallback.
-                    if (advanceThreat && !concealed && ctgt > maxCoverApproachCTGT)
-                        continue;
-                    // Taro: advance can accept being seen. Prioritize projectile protection,
-                    // then a sightline from the planned stance to the suspected contact.
+                    // Taro: advance looks for a firing opportunity, with cover and
+                    // spacing used to compare positions that can perform the same job.
                     const FLOAT viewHeight = stances[stanceIndex] == ANIM_PRONE ? PRONE_LOS_POS :
                         (stances[stanceIndex] == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
                     const bool contactView = advanceThreat && LocationToLocationLineOfSightTest(
@@ -827,6 +849,10 @@ namespace
                     // predicted sightline within gun range needs shot and crouch AP.
                     const bool firingOpportunity = contactView && gunRange > 0 &&
                         PythSpacesAway(grid, advanceThreat->grid) <= gunRange;
+                    // Taro: bounded exposure is worthwhile only if we can fire on arrival.
+                    if (advanceThreat && ((!concealed && ctgt > maxCoverApproachCTGT && !firingOpportunity) ||
+                        (current.exposed > 0 && ctgt > maxCoverApproachCTGT && !firingOpportunity)))
+                        continue;
                     const int reserve = firingOpportunity ? attackReserveAP : 0;
                     if (totalAP + reserve > availableAP)
                     {
@@ -835,8 +861,12 @@ namespace
                     }
 
                     const auto rank = advanceThreat
-                        ? std::make_tuple(ctgt, firingOpportunity ? 0 : (contactView ? 1 : 2), distance, current.score,
-                            stopVisibleContacts, totalAP, 0)
+                        ? std::make_tuple(firingOpportunity ? 0 : 1,
+                            distance * 12 + crowding + ctgt / 2 + current.exposureCost,
+                            stopVisibleContacts, current.score, distance, totalAP, ctgt)
+                        : seekDetour
+                        ? std::make_tuple(0, distance * 12 + crowding + ctgt / 2, current.score,
+                            longestExposure, distance, totalAP, ctgt)
                         : flank && !preferProgress
                         // Taro: trade AP-equivalent progress against exposure within the flank limit.
                         ? std::make_tuple(concealed ? 0 : 1, distance * 8 + current.exposureCost,
@@ -853,6 +883,7 @@ namespace
                     bestRank = rank;
                     best.movementAP = current.ap;
                     best.movementMode = mode;
+                    best.crowdingCost = crowding;
                     best.stanceAP = stanceAP[stanceIndex];
                     best.endStance = stances[stanceIndex];
                     best.exposedSteps = current.exposed;
@@ -914,12 +945,10 @@ namespace
                 const bool visible = visibleContacts > 0;
                 if (concealedClimb && visible)
                     continue;
-                if (advanceThreat && visible && visibility.CountVisible(start, 0, movementStance) == 0)
-                {
-                    const auto lane = visibility.ProjectileExposure(next, 0, movementStance);
-                    if (!lane.sampledContacts || lane.worstCTGT > maxCoverApproachCTGT)
-                        continue;
-                }
+                // Taro: don't cross a long firing lane just to get into position.
+                constexpr int maxAdvanceVisibleSteps = 2;
+                if (advanceThreat && visible && current.exposed >= maxAdvanceVisibleSteps)
+                    continue;
                 const int streak = visible ? current.streak + 1 : 0;
                 if ((flank || shortFlank) && streak > maxFlankExposureStreak)
                     continue;
@@ -1162,12 +1191,15 @@ namespace
     bool DispatchSafeGroundLeg(SOLDIERTYPE* soldier)
     {
         const INT8 action = soldier->aiData.bAction;
+        const bool cautiousSeek = action == AI_ACTION_SEEK_OPPONENT && soldier->aiData.bAlertStatus == STATUS_RED &&
+            (soldier->aiData.fAIFlags & AI_CAUTIOUS);
         if (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
             soldier->ubID.i >= TOTAL_SOLDIERS || soldier->pathing.bLevel != 0 ||
             soldier->ubQuoteActionID || !TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) ||
             soldier->flags.fDelayedMovement || soldier->flags.fNoAPToFinishMove ||
             soldier->bCollapsed || soldier->bReverse || soldier->MercInWater() ||
-            soldier->aiData.bNextAction != AI_ACTION_NONE ||
+            (soldier->aiData.bNextAction != AI_ACTION_NONE &&
+                !(cautiousSeek && soldier->aiData.bNextAction == AI_ACTION_END_TURN)) ||
             (action != AI_ACTION_SEEK_OPPONENT && action != AI_ACTION_FLANK_LEFT && action != AI_ACTION_FLANK_RIGHT))
             return false;
 
@@ -1179,8 +1211,14 @@ namespace
         const INT32 goal = soldier->aiData.usActionData;
         const RouteTraceThreat& threat = routeTraceThreats[soldier->ubID.i];
         const bool flank = action == AI_ACTION_FLANK_LEFT || action == AI_ACTION_FLANK_RIGHT;
-        const bool advance = action == AI_ACTION_SEEK_OPPONENT && threat.advanceToContact;
-        if (advance && DispatchStagedContactPeek(soldier, visibility, threat))
+        const bool assignedAdvance = action == AI_ACTION_SEEK_OPPONENT && threat.advanceToContact;
+        const bool advance = (assignedAdvance || cautiousSeek) && !TileIsOutOfBounds(threat.grid) &&
+            threat.level >= 0 && threat.level <= 1;
+        // Taro: keep the stock cautious move when there is no valid contact estimate.
+        if (cautiousSeek && !advance)
+            return false;
+        const INT32 advanceGoal = advance ? threat.grid : goal;
+        if (assignedAdvance && DispatchStagedContactPeek(soldier, visibility, threat))
             return true;
         const bool protectedSeek = action == AI_ACTION_SEEK_OPPONENT && threat.protectedSeek;
         const int availableAP = soldier->bActionPoints;
@@ -1195,7 +1233,7 @@ namespace
         SafeRoute concealed;
         AdvanceOwner* advanceOwner = nullptr;
         INT32 laneAlly = NOWHERE;
-        if (advance)
+        if (assignedAdvance)
         {
             const int id = soldier->ubID.i;
             for (auto& assignment : advanceAssignments)
@@ -1215,11 +1253,12 @@ namespace
         bool shortFlank = false;
         if (advance || protectedSeek)
         {
-            SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, visibility,
-                availableAP, startingAnimation, false, 0, advance ? &threat : nullptr, reserveAP, protectedSeek);
+            SafeLeg leg = FindSafeGroundLeg(soldier, start, advanceGoal, visibility,
+                availableAP, startingAnimation, false, 0, advance ? &threat : nullptr, reserveAP,
+                protectedSeek || (cautiousSeek && !assignedAdvance));
             // Taro: preserve an immediate firing opportunity. Otherwise, try to
             // get out of the lead soldier's lane while continuing toward contact.
-            if (!TileIsOutOfBounds(laneAlly) && !leg.contactView)
+            if (!TileIsOutOfBounds(laneAlly) && leg.attackReserveAP == 0)
             {
                 SafeLeg lateral = FindSafeGroundLeg(soldier, start, threat.grid, visibility, availableAP,
                     startingAnimation, false, 0, &threat, reserveAP, false, false, false, laneAlly);
@@ -1267,7 +1306,7 @@ namespace
         const bool readyWalk = plannedMode == WALKING && AIUsesStandingCombatMovement(soldier, action);
         if (!readyWalk && (plannedMode == WALKING || plannedMode == SWATTING) && (exposedStart || concealedStaging))
         {
-            const INT32 stagingGoal = alternateFlank || shortFlank ? threat.grid : goal;
+            const INT32 stagingGoal = alternateFlank || shortFlank ? threat.grid : advanceGoal;
             soldier->usUIMovementMode = RUNNING;
             SafeLeg running = FindSafeGroundLeg(soldier, start, stagingGoal, visibility,
                 availableAP, startingAnimation, false, 0, advance ? &threat : nullptr,
@@ -1289,7 +1328,9 @@ namespace
                     running.exposedSteps <= maxFlankExposureStreak &&
                     (!cautious || running.exposedSteps <= cautious->exposedSteps);
                 const bool safeStaging = concealedStaging && running.concealed && running.exposedSteps == 0;
-                useRunning = (betterProgress || cheaperSameStop) && comparableCover &&
+                // Taro: keep an affordable firing position ahead of a staging move.
+                useRunning = (!advance || !cautious || cautious->attackReserveAP == 0) &&
+                    (betterProgress || cheaperSameStop) && comparableCover &&
                     !running.contactView && (safeEscape || safeStaging);
             }
             if (useRunning)
@@ -1313,7 +1354,7 @@ namespace
             WithinPossibleContactView(visibility, start) &&
             (concealed.legs.front().exposedSteps > 0 || RouteProjectileCost(visibility, concealed.legs.front()) > 0))
         {
-            const INT32 stagingGoal = alternateFlank || shortFlank ? threat.grid : goal;
+            const INT32 stagingGoal = alternateFlank || shortFlank ? threat.grid : advanceGoal;
             const SafeLeg& standing = concealed.legs.front();
             soldier->usUIMovementMode = SWATTING;
             SafeLeg crouched = FindSafeGroundLeg(soldier, start, stagingGoal, visibility,
@@ -1419,8 +1460,12 @@ namespace
         path.usPathDataSize = count;
         path.bPathStored = FALSE;
         soldier->aiData.usActionData = stop;
+        const INT8 queuedAction = soldier->aiData.bNextAction;
+        if (advance && queuedAction == AI_ACTION_END_TURN)
+            soldier->aiData.bNextAction = AI_ACTION_NONE;
         if (!soldier->EVENT_InternalGetNewSoldierPath(stop, soldier->usUIMovementMode, FALSE, FALSE, TRUE))
         {
+            soldier->aiData.bNextAction = queuedAction;
             soldier->aiData.usActionData = goal;
             soldier->usUIMovementMode = previousMode;
             path.usPathDataSize = path.usPathIndex = 0;
@@ -1431,7 +1476,7 @@ namespace
         }
 
         // Taro: with a sightline, let the next combat decision use the reserved AP.
-        const bool endTurn = advance ? !leg.contactView : protectedSeek || alternateFlank || stop != goal;
+        const bool endTurn = advance ? leg.attackReserveAP == 0 : protectedSeek || alternateFlank || stop != goal;
         if (alternateFlank)
         {
             // Taro: an alternate approach ends the blocked flank instead of returning to it next turn.
@@ -1450,9 +1495,9 @@ namespace
             }
             RecordAdvanceLegResult(soldier, true);
             TraceAIDecision(soldier, "ADVANCE_CONTACT",
-                "status=applied threat=%d stop=%d contactView=%d reserveAP=%d plannedAPLeft=%d endTurn=%d",
+                "status=applied threat=%d stop=%d contactView=%d reserveAP=%d plannedAPLeft=%d endTurn=%d crowding=%d exposedSteps=%d",
                 threat.grid, stop, static_cast<int>(leg.contactView), leg.attackReserveAP,
-                availableAP - leg.movementAP - leg.stanceAP, static_cast<int>(endTurn));
+                availableAP - leg.movementAP - leg.stanceAP, static_cast<int>(endTurn), leg.crowdingCost, leg.exposedSteps);
         }
         TraceAIDecision(soldier, "SAFE_LEG", "status=applied goal=%d stop=%d steps=%u stance=%d endTurn=%d",
             goal, stop, static_cast<unsigned>(count), leg.endStance, static_cast<int>(endTurn));
