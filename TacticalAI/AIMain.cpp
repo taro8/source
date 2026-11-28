@@ -2565,6 +2565,63 @@ bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int
     return !FindProtectedCoverPath(soldier, grid, stance, shotAP).tiles.empty();
 }
 
+// Taro: predict where a contact could first see the cover tile without moving
+// either soldier or altering the engine's live paths.
+static INT32 PredictCoverApproachTile(const SOLDIERTYPE* soldier, INT32 threat, INT8 level)
+{
+    if (level != soldier->pathing.bLevel || level < 0 || level > 1)
+        return threat;
+
+    const UINT8 stance = gAnimControl[soldier->usAnimState].ubEndHeight;
+    const FLOAT height = stance == ANIM_PRONE ? PRONE_LOS_POS :
+        (stance == ANIM_CROUCH ? CROUCHED_LOS_POS : STANDING_LOS_POS);
+    const int sightRange = MaxNormalDistanceVisible();
+
+    // Orthogonal steps cost two units and diagonal steps cost three.
+    // Limit the prediction to a nearby approach and bound its search cost.
+    constexpr int maxApproachCost = 32;
+    constexpr unsigned maxExpandedTiles = 768;
+    using ApproachEntry = std::pair<int, INT32>;
+    std::priority_queue<ApproachEntry, std::vector<ApproachEntry>, std::greater<ApproachEntry>> open;
+    std::unordered_map<INT32, int> costs;
+    open.emplace(0, threat);
+    costs.emplace(threat, 0);
+    unsigned expanded = 0;
+    while (!open.empty() && expanded < maxExpandedTiles)
+    {
+        const auto entry = open.top();
+        open.pop();
+        const INT32 grid = entry.second;
+        if (entry.first != costs.at(grid))
+            continue;
+        ++expanded;
+
+        if (LocationToLocationLineOfSightTest(grid, level, soldier->sGridNo, level, TRUE,
+            sightRange, STANDING_LOS_POS, height))
+            return grid;
+
+        for (UINT8 direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
+        {
+            const INT32 next = NewGridNo(grid, DirectionInc(direction));
+            if (next == grid || next == soldier->sGridNo || TileIsOutOfBounds(next))
+                continue;
+            const auto edge = gubWorldMovementCosts[next][direction][level];
+            if (edge < TRAVELCOST_DIRTROAD || edge > TRAVELCOST_DEBRIS)
+                continue;
+
+            const int cost = entry.first + (direction % 2 == 0 ? 2 : 3);
+            if (cost > maxApproachCost)
+                continue;
+            const auto old = costs.find(next);
+            if (old != costs.end() && old->second <= cost)
+                continue;
+            costs[next] = cost;
+            open.emplace(cost, next);
+        }
+    }
+    return threat;
+}
+
 extern UINT16 PickSoldierReadyAnimation(SOLDIERTYPE* soldier, BOOLEAN endReady, BOOLEAN hipStance);
 
 // Taro: preserve the ready walk when resuming the approach from this cover.
@@ -4335,18 +4392,20 @@ void ActionDone(SOLDIERTYPE *pSoldier)
             if (pending.action == AI_ACTION_NONE && stop.faceThreat &&
                 GetAPsToLook(pSoldier) <= pSoldier->bActionPoints)
             {
-                const INT32 threat = ClosestKnownOpponent(pSoldier, nullptr, nullptr);
+                INT8 threatLevel = -1;
+                const INT32 threat = ClosestKnownOpponent(pSoldier, nullptr, &threatLevel);
                 if (!TileIsOutOfBounds(threat) && threat != pSoldier->sGridNo)
                 {
-                    const UINT8 direction = GetDirectionFromGridNo(threat, pSoldier);
+                    const INT32 approach = PredictCoverApproachTile(pSoldier, threat, threatLevel);
+                    const UINT8 direction = GetDirectionFromGridNo(approach, pSoldier);
                     const UINT8 stance = gAnimControl[pSoldier->usAnimState].ubEndHeight;
                     if (direction != pSoldier->ubDirection && pSoldier->InternalIsValidStance(direction, stance))
                     {
                         pSoldier->aiData.bNextAction = AI_ACTION_CHANGE_FACING;
                         pSoldier->aiData.usNextActionData = direction;
                         pending = {stop.grid, AI_ACTION_CHANGE_FACING, stance, stop.endTurn};
-                        TraceAIDecision(pSoldier, "COVER_FACING", "threat=%d direction=%d stance=%d",
-                            threat, direction, stance);
+                        TraceAIDecision(pSoldier, "COVER_FACING", "threat=%d approach=%d direction=%d stance=%d",
+                            threat, approach, direction, stance);
                     }
                 }
             }
