@@ -875,26 +875,23 @@ namespace
                     // predicted sightline within gun range needs shot and crouch AP.
                     const bool firingOpportunity = contactView && gunRange > 0 &&
                         PythSpacesAway(grid, advanceThreat->grid) <= gunRange;
-                    // Taro: bounded exposure is worthwhile only if we can fire on arrival.
-                    if (advanceThreat && ((!concealed && ctgt > maxCoverApproachCTGT && !firingOpportunity) ||
-                        (current.exposed > 0 && ctgt > maxCoverApproachCTGT && !firingOpportunity)))
-                        continue;
-                    // Taro: a covered bound can spend the shot reserve on movement
-                    // when the stop itself gives projectile protection or concealment.
-                    const bool canFire = firingOpportunity && totalAP + attackReserveAP <= availableAP;
+                    // Taro: cover with a view is useful even without a shot this turn.
+                    const bool canFire = firingOpportunity && attackReserveAP > 0 &&
+                        totalAP + attackReserveAP <= availableAP;
+                    const bool protectedContact = contactView && projectile.sampledContacts &&
+                        ctgt <= maxCoverApproachCTGT;
                     const bool supportedBound = advanceThreat && advanceThreat->buddySupported;
-                    if (supportedBound && !canFire && !covered &&
-                        (!concealed || ctgt > maxCoverApproachCTGT))
-                        continue;
-                    const int reserve = firingOpportunity && (!supportedBound || canFire) ? attackReserveAP : 0;
-                    if (totalAP + reserve > availableAP)
+                    if (advanceThreat && !canFire && ctgt > maxCoverApproachCTGT &&
+                        (!concealed || current.exposed > 0 || supportedBound))
                     {
-                        ++reserveRejected;
+                        if (firingOpportunity)
+                            ++reserveRejected;
                         continue;
                     }
+                    const int reserve = canFire ? attackReserveAP : 0;
 
                     const auto rank = advanceThreat
-                        ? std::make_tuple(!supportedBound && firingOpportunity ? 0 : 1,
+                        ? std::make_tuple(supportedBound ? 0 : canFire ? 0 : protectedContact ? 1 : 2,
                             distance * 12 + crowding + ctgt / 2 + current.exposureCost -
                                 (supportedBound && canFire ? 12 : 0),
                             stopVisibleContacts, current.score, distance, totalAP, ctgt)
@@ -1636,6 +1633,15 @@ namespace
         safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), endTurn};
         if (advance)
         {
+            // Taro: use spare AP for facing and weapon readiness after settling into cover.
+            if (endTurn && leg.contactView && leg.stopProjectile.sampledContacts &&
+                leg.stopProjectile.worstCTGT <= maxCoverApproachCTGT)
+            {
+                contactPreparations[soldier->ubID.i] = {{stop, enemyMovementTurn,
+                    gWorldSectorX, gWorldSectorY, gbWorldSectorZ, threat.grid}};
+                TraceAIDecision(soldier, "ADVANCE_CONTACT", "status=prepare_at_stop threat=%d stop=%d",
+                    threat.grid, stop);
+            }
             if (shortFlank)
             {
                 advanceOwner->shiftedLane = true;
@@ -2743,7 +2749,7 @@ bool TryAIProtectedSeek(SOLDIERTYPE* soldier, INT32 goal)
     return true;
 }
 
-bool AssignAIAdvanceToContact(SOLDIERTYPE* soldier, INT32 threatGrid, INT8 threatLevel)
+bool AssignAIAdvanceToContact(SOLDIERTYPE* soldier, INT32 threatGrid, INT8 threatLevel, bool advanceChosen)
 {
     if (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM ||
         soldier->ubID.i >= TOTAL_SOLDIERS || TileIsOutOfBounds(threatGrid) ||
@@ -2882,11 +2888,12 @@ bool AssignAIAdvanceToContact(SOLDIERTYPE* soldier, INT32 threatGrid, INT8 threa
     }
 
     const bool assigned = std::any_of(owners.begin(), owners.end(), isSoldier);
-    routeTraceThreats[soldierId].advanceToContact = assigned;
+    // Taro: slots guide the initial flank split and do not veto a chosen advance.
+    routeTraceThreats[soldierId].advanceToContact = assigned || advanceChosen;
     TraceAIDecision(soldier, "ADVANCE_ASSIGN", "threat=%d contact=%d group=%u slots=%u filled=%u assigned=%d",
         threatGrid, assignment->contact, groupSize, advanceSlots, static_cast<unsigned>(owners.size()),
         static_cast<int>(assigned));
-    return assigned;
+    return assigned || advanceChosen;
 }
 
 void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level)

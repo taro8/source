@@ -4258,6 +4258,18 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 								return AI_ACTION_SEEK_OPPONENT;
 							}
 
+							// Taro: let the route planner budget the actual stop if a flank is unavailable.
+							const INT32 seekEndpoint = pSoldier->aiData.usActionData;
+							const auto chooseUnslottedAdvance = [&]()
+							{
+								if (fClimb || !AssignAIAdvanceToContact(pSoldier, sClosestDisturbance, disturbanceLevel, true))
+									return false;
+								pSoldier->aiData.usActionData = seekEndpoint;
+								pSoldier->aiData.fAIFlags |= AI_CAUTIOUS;
+								TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen role=advance_without_slot score=%d", bSeekPts);
+								return true;
+							};
+
 							// Taro: let infantry try a flank while spread out, regardless of attitude or incoming fire.
 							if ( pSoldier->bTeam == ENEMY_TEAM &&
 								gAnimControl[ pSoldier->usAnimState ].ubHeight != ANIM_PRONE &&
@@ -4290,12 +4302,16 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 									}
 
 									if (action == AI_ACTION_SEEK_OPPONENT) {
+										if (chooseUnslottedAdvance())
+											return AI_ACTION_SEEK_OPPONENT;
 										TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 										return action;
 									}
 								}
 								else
 								{
+									if (chooseUnslottedAdvance())
+										return AI_ACTION_SEEK_OPPONENT;
 									TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=chosen score=%d", bSeekPts);
 									return AI_ACTION_SEEK_OPPONENT ;
 								}
@@ -4304,6 +4320,8 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 								
 								if (TileIsOutOfBounds(pSoldier->aiData.usActionData) || pSoldier->numFlanks >= MAX_FLANKS_RED )
 								{
+									if (chooseUnslottedAdvance())
+										return AI_ACTION_SEEK_OPPONENT;
 									pSoldier->aiData.usActionData = InternalGoAsFarAsPossibleTowards(pSoldier,sClosestDisturbance,GetAPsCrouch( pSoldier, TRUE), AI_ACTION_SEEK_OPPONENT,0);
 									//pSoldier->numFlanks = 0;
 									if ( PythSpacesAway( pSoldier->aiData.usActionData, sClosestDisturbance ) < 5 || LocationToLocationLineOfSightTest( pSoldier->aiData.usActionData, pSoldier->pathing.bLevel, sClosestDisturbance, pSoldier->pathing.bLevel, TRUE, CALC_FROM_ALL_DIRS ) )
@@ -4353,6 +4371,8 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 							}
 							else
 							{
+								if (chooseUnslottedAdvance())
+									return AI_ACTION_SEEK_OPPONENT;
 								// let's be a bit cautious about going right up to a location without enough APs to shoot
 								if ( PythSpacesAway( pSoldier->aiData.usActionData, sClosestDisturbance ) < 5 || LocationToLocationLineOfSightTest( pSoldier->aiData.usActionData, pSoldier->pathing.bLevel, sClosestDisturbance, pSoldier->pathing.bLevel, TRUE, CALC_FROM_ALL_DIRS ) )
 								{
