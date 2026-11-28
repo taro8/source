@@ -275,6 +275,7 @@ namespace
         INT32 origin = NOWHERE;
         INT32 stop = NOWHERE;
         INT8 action = AI_ACTION_NONE;
+        unsigned unconnectedLegs = 0;
     };
     FlankObjective flankObjectives[TOTAL_SOLDIERS];
     // Taro: preserve firing intent and remember failed positions for this contact.
@@ -1501,8 +1502,10 @@ namespace
                     goal, concealed.legs.front().tiles.front(), flankThreat);
             }
         }
-        // Taro: keep the flank destination if a wider protected first leg
-        // connects to it. A dead-end detour falls back to a fresh decision.
+        // Taro: try connecting to the flank waypoint, then allow a few safe
+        // staging legs to get around geometry outside the current AP budget.
+        constexpr unsigned maxUnconnectedFlankLegs = 3;
+        const unsigned unconnectedLegs = continuingFlank ? flankPlan.unconnectedLegs : 0;
         bool alternateFlank = false;
         if (flank && concealed.legs.empty())
         {
@@ -1524,7 +1527,8 @@ namespace
                         goal, concealed.legs.front().tiles.front());
                 }
             }
-            if (concealed.legs.empty() && !TileIsOutOfBounds(flankThreat) && flankThreat != goal)
+            if (concealed.legs.empty() && unconnectedLegs < maxUnconnectedFlankLegs &&
+                !TileIsOutOfBounds(flankThreat) && flankThreat != goal)
             {
                 SafeLeg alternate = FindSafeGroundLeg(soldier, start, flankThreat, visibility,
                     availableAP, startingAnimation, false, 0, nullptr, 0, false, true,
@@ -1533,9 +1537,16 @@ namespace
                     PythSpacesAway(alternate.tiles.front(), flankThreat) < PythSpacesAway(start, flankThreat))
                 {
                     alternateFlank = true;
-                    concealed.status = "alternate_first_leg";
+                    concealed.status = "flank_staging";
                     concealed.legs.push_back(std::move(alternate));
                 }
+            }
+            if (concealed.legs.empty() && unconnectedLegs < maxUnconnectedFlankLegs &&
+                !detour.tiles.empty())
+            {
+                alternateFlank = true;
+                concealed.status = "flank_staging";
+                concealed.legs.push_back(std::move(detour));
             }
         }
 
@@ -1550,7 +1561,7 @@ namespace
             !cautious->contactView && cautious->exposedSteps == 0 && cautious->concealed;
         // Taro: preserve the ready-walk selected for a deliberate standing approach.
         const bool readyWalk = plannedMode == WALKING && AIUsesStandingCombatMovement(soldier, action);
-        if (!breakaway && !readyWalk && (plannedMode == WALKING || plannedMode == SWATTING) && (exposedStart || concealedStaging))
+        if (!alternateFlank && !breakaway && !readyWalk && (plannedMode == WALKING || plannedMode == SWATTING) && (exposedStart || concealedStaging))
         {
             const INT32 stagingGoal = alternateFlank ? flankThreat : shortFlank ? threat.grid : advanceGoal;
             soldier->usUIMovementMode = RUNNING;
@@ -1597,7 +1608,7 @@ namespace
         }
 
         // Taro: a crouch-walk may avoid a sighting on the way to the same useful stop.
-        if (!breakaway && soldier->usUIMovementMode == RUNNING && !concealed.legs.empty() &&
+        if (!alternateFlank && !breakaway && soldier->usUIMovementMode == RUNNING && !concealed.legs.empty() &&
             WithinPossibleContactView(visibility, start) &&
             (concealed.legs.front().exposedSteps > 0 || RouteProjectileCost(visibility, concealed.legs.front()) > 0))
         {
@@ -1729,18 +1740,15 @@ namespace
         const bool endTurn = advance ? leg.attackReserveAP == 0 : protectedSeek || breakaway || alternateFlank || stop != goal;
         if (flank)
         {
-            if (alternateFlank || stop == goal)
+            if (stop == goal)
                 flankPlan = {};
             else
                 flankPlan = {{goal, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ, flankThreat},
-                    start, stop, action};
+                    start, stop, action, unconnectedLegs + static_cast<unsigned>(alternateFlank)};
         }
         if (alternateFlank)
-        {
-            // Taro: an alternate approach ends the blocked flank instead of returning to it next turn.
-            soldier->numFlanks = MAX_FLANKS_RED;
-            TraceAIDecision(soldier, "FLANK_EXPOSURE", "status=completed_by_alternate goal=%d stop=%d", goal, stop);
-        }
+            TraceAIDecision(soldier, "FLANK_EXPOSURE", "status=staging_kept_goal goal=%d stop=%d stagingLegs=%u",
+                goal, stop, unconnectedLegs + 1);
         safeMovementStops[soldier->ubID.i] = {stop, action, static_cast<UINT8>(leg.endStance), endTurn};
         if (advance)
         {

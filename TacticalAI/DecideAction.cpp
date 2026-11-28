@@ -2458,7 +2458,7 @@ INT8 DecideActionYellow(SOLDIERTYPE *pSoldier)
 // Taro: reuse the flank's chosen side and stop conditions after visual contact.
 static INT8 ContinueInfantryFlank(SOLDIERTYPE* soldier, INT32 flankGrid)
 {
-	if (soldier->numFlanks <= 0 || soldier->numFlanks >= MAX_FLANKS_RED || TileIsOutOfBounds(flankGrid))
+	if (soldier->numFlanks <= 0 || TileIsOutOfBounds(flankGrid))
 		return AI_ACTION_NONE;
 
 	// Taro: a safe flank leg can deliberately end prone. Resume that flank on
@@ -2467,6 +2467,18 @@ static INT8 ContinueInfantryFlank(SOLDIERTYPE* soldier, INT32 flankGrid)
 	if (prone && (!gfTurnBasedAI || is_networked || soldier->bTeam != ENEMY_TEAM ||
 		!IS_MERC_BODY_TYPE(soldier) || soldier->pathing.bLevel != 0 ||
 		soldier->aiData.bAlertStatus != STATUS_RED || soldier->aiData.bUnderFire))
+		return AI_ACTION_NONE;
+
+	// Taro: staging can briefly turn the soldier away from the contact.
+	// Let the route planner finish or reject the retained waypoint first.
+	const INT8 retainedAction = soldier->flags.lastFlankLeft ? AI_ACTION_FLANK_LEFT : AI_ACTION_FLANK_RIGHT;
+	const INT32 retained = AIRetainedFlankGoal(soldier, flankGrid, retainedAction);
+	if (!TileIsOutOfBounds(retained))
+	{
+		soldier->aiData.usActionData = retained;
+		return retainedAction;
+	}
+	if (soldier->numFlanks >= MAX_FLANKS_RED)
 		return AI_ACTION_NONE;
 
 	const INT16 currentDirection = GetDirectionFromGridNo(flankGrid, soldier);
