@@ -1151,6 +1151,7 @@ namespace
         bool endTurn = false;
         bool protectedCover = false;
         int shotAP = 0;
+        bool faceThreat = false;
     };
 
     SafeMovementStop safeMovementStops[TOTAL_SOLDIERS];
@@ -4297,8 +4298,22 @@ void ActionDone(SOLDIERTYPE *pSoldier)
     if (pSoldier->ubID.i < TOTAL_SOLDIERS)
     {
         auto& pending = safeMovementStops[pSoldier->ubID.i];
-        const SafeMovementStop stop = pending;
+        SafeMovementStop stop = pending;
         pending = {};
+        // Taro: both stock and protected cover moves check facing after arrival.
+        if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
+            IS_MERC_BODY_TYPE(pSoldier) && !pSoldier->IsZombie() &&
+            pSoldier->aiData.bAlertStatus >= STATUS_RED &&
+            pSoldier->aiData.bAction == AI_ACTION_TAKE_COVER &&
+            pSoldier->aiData.usActionData == pSoldier->sGridNo &&
+            pSoldier->sOldGridNo != pSoldier->sGridNo)
+        {
+            if (stop.action == AI_ACTION_NONE)
+                stop = {pSoldier->sGridNo, AI_ACTION_TAKE_COVER,
+                    gAnimControl[pSoldier->usAnimState].ubEndHeight};
+            // A move-and-fire plan can spend this AP on turning as part of the shot.
+            stop.faceThreat = stop.shotAP == 0;
+        }
         if (stop.grid == pSoldier->sGridNo && stop.action == pSoldier->aiData.bAction &&
             pSoldier->aiData.bNewSituation != IS_NEW_SITUATION && gfTurnBasedAI &&
             pSoldier->aiData.bNextAction == AI_ACTION_NONE)
@@ -4312,7 +4327,27 @@ void ActionDone(SOLDIERTYPE *pSoldier)
                 {
                     pSoldier->aiData.bNextAction = AI_ACTION_CHANGE_STANCE;
                     pSoldier->aiData.usNextActionData = stop.stance;
-                    pending = {stop.grid, AI_ACTION_CHANGE_STANCE, stop.stance, stop.endTurn};
+                    pending = {stop.grid, AI_ACTION_CHANGE_STANCE, stop.stance, stop.endTurn,
+                        false, 0, stop.faceThreat};
+                }
+            }
+            // Taro: face the closest known contact from the final stance.
+            if (pending.action == AI_ACTION_NONE && stop.faceThreat &&
+                GetAPsToLook(pSoldier) <= pSoldier->bActionPoints)
+            {
+                const INT32 threat = ClosestKnownOpponent(pSoldier, nullptr, nullptr);
+                if (!TileIsOutOfBounds(threat) && threat != pSoldier->sGridNo)
+                {
+                    const UINT8 direction = GetDirectionFromGridNo(threat, pSoldier);
+                    const UINT8 stance = gAnimControl[pSoldier->usAnimState].ubEndHeight;
+                    if (direction != pSoldier->ubDirection && pSoldier->InternalIsValidStance(direction, stance))
+                    {
+                        pSoldier->aiData.bNextAction = AI_ACTION_CHANGE_FACING;
+                        pSoldier->aiData.usNextActionData = direction;
+                        pending = {stop.grid, AI_ACTION_CHANGE_FACING, stance, stop.endTurn};
+                        TraceAIDecision(pSoldier, "COVER_FACING", "threat=%d direction=%d stance=%d",
+                            threat, direction, stance);
+                    }
                 }
             }
             if (pending.action == AI_ACTION_NONE && stop.endTurn)
