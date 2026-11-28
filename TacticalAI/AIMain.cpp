@@ -1219,7 +1219,7 @@ namespace
             return entry.sectorX == gWorldSectorX && entry.sectorY == gWorldSectorY &&
                 entry.sectorZ == gbWorldSectorZ;
         };
-        const auto eligible = [&](const SOLDIERTYPE* buddy)
+        const auto eligible = [&](SOLDIERTYPE* buddy)
         {
             return buddy && buddy != soldier && buddy->bActive && buddy->bInSector &&
                 buddy->bTeam == soldier->bTeam && buddy->bSide == soldier->bSide &&
