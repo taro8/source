@@ -356,7 +356,8 @@ UINT16 DetermineMovementMode( SOLDIERTYPE * pSoldier, INT8 bAction )
 	{
 		// Taro: the engine converts WALKING to the matching ready animation.
 		const bool approaching = bAction == AI_ACTION_SEEK_OPPONENT || bAction == AI_ACTION_GET_CLOSER;
-		const bool deliberate = (pSoldier->aiData.fAIFlags & AI_CAUTIOUS) || pSoldier->aiData.bAlertStatus == STATUS_BLACK;
+		const bool deliberate = (pSoldier->aiData.fAIFlags & AI_CAUTIOUS) ||
+			pSoldier->aiData.bAlertStatus == STATUS_BLACK || (approaching && AIHasPreparedContactApproach(pSoldier));
 		const bool weaponReady = gGameExternalOptions.fAllowWalkingWithWeaponRaised &&
 			(gAnimControl[pSoldier->usAnimState].uiFlags & (ANIM_FIREREADY | ANIM_FIRE)) &&
 			pSoldier->inv[HANDPOS].exists() && Item[pSoldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&

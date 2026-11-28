@@ -6393,6 +6393,10 @@ INT16 ubMinAPCost;
 	const bool canUseBlackCover = gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
 		IS_MERC_BODY_TYPE(pSoldier) && !pSoldier->IsZombie() && !bInWater &&
 		!gfHiddenInterrupt && !(pSoldier->flags.uiStatusFlags & SOLDIER_BOXER);
+	// Taro: recover cover from the approach when contact interrupted a move and no attack is available.
+	if (canUseBlackCover && ubCanMove && ubBestAttackAction == AI_ACTION_NONE &&
+		peekReturnAP == 0 && pSoldier->aiData.bOrders != STATIONARY && AITryStepBackFromContact(pSoldier))
+		return AI_ACTION_TAKE_COVER;
 	const int currentProjectileExposure = canUseBlackCover ? AICurrentProjectileExposure(pSoldier) : -1;
 	// Taro: use a workable firing lane once we have meaningful protection.
 	const int coverPressure = canUseBlackCover ? AICoverPressure(pSoldier) : 0;

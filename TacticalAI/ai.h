@@ -257,6 +257,8 @@ struct AIFiringCover
 int AICurrentProjectileExposure(SOLDIERTYPE* soldier);
 int ChooseAIFiringCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 arrivalStance,
     int availableAP, const AIFiringCover& request);
+bool AITryStepBackFromContact(SOLDIERTYPE* soldier);
+bool AIHasPreparedContactApproach(const SOLDIERTYPE* soldier);
 bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int shotAP);
 void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP = 0, bool endTurn = false);
 int AIPeekReturnReserve(const SOLDIERTYPE* soldier);

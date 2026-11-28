@@ -247,6 +247,16 @@ namespace
     // Taro: keep the firing target after the action slot has been reused or the ally ends the turn.
     RecentCoverExit recentGunfire[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
+    // Taro: keep the preceding tile of an interrupted advance for the next combat decision.
+    RecentCoverExit interruptedAdvanceSteps[TOTAL_SOLDIERS];
+    // Taro: remember where to face after falling back from an interrupted advance.
+    struct ContactPreparation
+    {
+        RecentCoverExit position;
+        bool triedFacing = false;
+        bool triedReady = false;
+    };
+    ContactPreparation contactPreparations[TOTAL_SOLDIERS];
     RecentCoverExit recentCautiousDetours[TOTAL_SOLDIERS];
 
     // Taro: evaluate repeated attacks at the position where they happened.
@@ -2266,6 +2276,104 @@ bool AIHasProtectedCoverPath(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, int
     return !FindProtectedCoverPath(soldier, grid, stance, shotAP).tiles.empty();
 }
 
+extern UINT16 PickSoldierReadyAnimation(SOLDIERTYPE* soldier, BOOLEAN endReady, BOOLEAN hipStance);
+
+// Taro: preserve the ready walk when resuming the approach from this cover.
+bool AIHasPreparedContactApproach(const SOLDIERTYPE* soldier)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS || soldier->pathing.bLevel != 0)
+        return false;
+    const auto& pos = contactPreparations[soldier->ubID.i].position;
+    return pos.grid == soldier->sGridNo && enemyMovementTurn - pos.turn <= 1 &&
+        pos.sectorX == gWorldSectorX && pos.sectorY == gWorldSectorY && pos.sectorZ == gbWorldSectorZ;
+}
+
+// Taro: spend spare AP turning and raising the gun while still behind cover.
+static void QueueContactPreparation(SOLDIERTYPE* soldier)
+{
+    if (!gfTurnBasedAI || soldier->ubID.i >= TOTAL_SOLDIERS ||
+        soldier->aiData.bNextAction != AI_ACTION_END_TURN ||
+        soldier->aiData.bNewSituation == IS_NEW_SITUATION)
+        return;
+    auto& prep = contactPreparations[soldier->ubID.i];
+    const auto& pos = prep.position;
+    if (pos.grid != soldier->sGridNo || pos.turn != enemyMovementTurn ||
+        pos.sectorX != gWorldSectorX || pos.sectorY != gWorldSectorY || pos.sectorZ != gbWorldSectorZ ||
+        TileIsOutOfBounds(pos.threat))
+        return;
+
+    const UINT8 direction = GetDirectionFromGridNo(pos.threat, soldier);
+    const UINT8 stance = gAnimControl[soldier->usAnimState].ubEndHeight;
+    if (!prep.triedFacing && direction != soldier->ubDirection &&
+        soldier->InternalIsValidStance(direction, stance) && GetAPsToLook(soldier) <= soldier->bActionPoints)
+    {
+        prep.triedFacing = true;
+        soldier->aiData.bNextAction = AI_ACTION_CHANGE_FACING;
+        soldier->aiData.usNextActionData = direction;
+        TraceAIDecision(soldier, "BLACK_CONTACT_PREP", "action=face threat=%d direction=%d", pos.threat, direction);
+    }
+    else if (!prep.triedReady && direction == soldier->ubDirection && !WeaponReady(soldier) &&
+        soldier->inv[HANDPOS].exists() && Item[soldier->inv[HANDPOS].usItem].usItemClass == IC_GUN)
+    {
+        const UINT16 animation = PickSoldierReadyAnimation(soldier, FALSE, FALSE);
+        if (animation != INVALID_ANIMATION && GetAPsToReadyWeapon(soldier, animation) <= soldier->bActionPoints)
+        {
+            prep.triedReady = true;
+            soldier->aiData.bNextAction = AI_ACTION_RAISE_GUN;
+            TraceAIDecision(soldier, "BLACK_CONTACT_PREP", "action=raise threat=%d", pos.threat);
+        }
+    }
+}
+
+bool AITryStepBackFromContact(SOLDIERTYPE* soldier)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS || soldier->pathing.bLevel != 0)
+        return false;
+
+    auto& pending = interruptedAdvanceSteps[soldier->ubID.i];
+    const auto step = pending;
+    pending = {};
+    if (step.threat != soldier->sGridNo || TileIsOutOfBounds(step.grid) ||
+        step.turn != enemyMovementTurn || step.sectorX != gWorldSectorX ||
+        step.sectorY != gWorldSectorY || step.sectorZ != gbWorldSectorZ ||
+        SpacesAway(step.grid, soldier->sGridNo) != 1)
+        return false;
+
+    auto& visibility = GetRouteVisibility(soldier);
+    const UINT8 currentStance = gAnimControl[soldier->usAnimState].ubEndHeight;
+    const auto current = visibility.ProjectileExposure(soldier->sGridNo, 0, currentStance);
+    if (!current.sampledContacts || current.worstCTGT <= maxCoverApproachCTGT)
+        return false;
+
+    // Taro: verify concealment, projectile protection and AP before stepping back.
+    for (const UINT8 stance : {currentStance, static_cast<UINT8>(ANIM_CROUCH)})
+    {
+        if (visibility.CountVisible(step.grid, 0, stance))
+            continue;
+        const auto incoming = visibility.ProjectileExposure(step.grid, 0, stance);
+        if (!incoming.sampledContacts || incoming.worstCTGT > maxCoverApproachCTGT ||
+            !AIHasProtectedCoverPath(soldier, step.grid, stance, 0))
+            continue;
+
+        const auto closest = std::min_element(visibility.contacts.begin(), visibility.contacts.end(),
+            [soldier](const RouteContact& lhs, const RouteContact& rhs)
+            {
+                return PythSpacesAway(soldier->sGridNo, lhs.grid) < PythSpacesAway(soldier->sGridNo, rhs.grid);
+            });
+        if (closest != visibility.contacts.end())
+            contactPreparations[soldier->ubID.i] = {{step.grid, enemyMovementTurn,
+                gWorldSectorX, gWorldSectorY, gbWorldSectorZ, closest->grid}};
+        AIPlanCoverStance(soldier, step.grid, stance, AI_ACTION_TAKE_COVER, 0, true);
+        soldier->aiData.usActionData = step.grid;
+        TraceAIDecision(soldier, "BLACK_CONTACT_RETREAT", "status=chosen from=%d stop=%d incoming=%d stopIncoming=%d stance=%d",
+            soldier->sGridNo, step.grid, current.worstCTGT, incoming.worstCTGT, stance);
+        return true;
+    }
+    TraceAIDecision(soldier, "BLACK_CONTACT_RETREAT", "status=rejected from=%d stop=%d incoming=%d",
+        soldier->sGridNo, step.grid, current.worstCTGT);
+    return false;
+}
+
 // Taro: only start a black-alert flank when its first leg can reach concealment.
 void AIRecordIncomingPressure(SOLDIERTYPE* soldier, SoldierID attacker, int damage, bool volley)
 {
@@ -3813,6 +3921,19 @@ void ActionDone(SOLDIERTYPE *pSoldier)
     if (pSoldier->aiData.bAction == AI_ACTION_FIRE_GUN && AIPeekReturnReserve(pSoldier))
         contactPeeks[pSoldier->ubID.i].fired = true;
 
+    if (pSoldier->ubID.i < TOTAL_SOLDIERS && pSoldier->aiData.bNextAction == AI_ACTION_NONE &&
+        pSoldier->aiData.bNewSituation != IS_NEW_SITUATION)
+    {
+        const auto& prep = contactPreparations[pSoldier->ubID.i];
+        if (prep.position.grid == pSoldier->sGridNo && prep.position.turn == enemyMovementTurn &&
+            ((prep.triedFacing && pSoldier->aiData.bAction == AI_ACTION_CHANGE_FACING) ||
+             (prep.triedReady && pSoldier->aiData.bAction == AI_ACTION_RAISE_GUN)))
+        {
+            pSoldier->aiData.bNextAction = AI_ACTION_END_TURN;
+            pSoldier->aiData.usNextActionData = NOWHERE;
+        }
+    }
+
     // Taro: spend reserved stance AP only when the planned stop was actually reached.
     if (pSoldier->ubID.i < TOTAL_SOLDIERS)
     {
@@ -3861,6 +3982,18 @@ void ActionDone(SOLDIERTYPE *pSoldier)
 		//	DebugMsg( TOPIC_JA2, DBG_LEVEL_3, String( "Setting attack busy count to 0 due to Action Done" ) );
 		//	pSoldier->bBulletsLeft = 0;
 		//}
+
+        // Taro: remember the last actual step before clearing an interrupted seek.
+        if (gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
+            pSoldier->ubID.i < TOTAL_SOLDIERS && pSoldier->pathing.bLevel == 0 &&
+            pSoldier->aiData.bAction == AI_ACTION_SEEK_OPPONENT &&
+            pSoldier->sGridNo != pSoldier->aiData.usActionData &&
+            (pSoldier->aiData.bNewSituation == IS_NEW_SITUATION || pSoldier->flags.fNoAPToFinishMove ||
+                pSoldier->aiData.bAlertStatus == STATUS_BLACK))
+        {
+            interruptedAdvanceSteps[pSoldier->ubID.i] = {pSoldier->sOldGridNo, enemyMovementTurn,
+                gWorldSectorX, gWorldSectorY, gbWorldSectorZ, pSoldier->sGridNo};
+        }
 
 		TraceRouteStop(pSoldier, "action_done");
 
@@ -4172,6 +4305,9 @@ void TurnBasedHandleNPCAI(SOLDIERTYPE *pSoldier)
 		// incorrectly set pathStored to TRUE in a process that doesn't end up
 		// calling NewDest()
 		pSoldier->pathing.bPathStored = FALSE;
+
+        // Taro: finish cover preparation before acting on the queued end turn.
+        QueueContactPreparation(pSoldier);
 
         const unsigned traceSoldierId = pSoldier->ubID.i;
         if (traceSoldierId < TOTAL_SOLDIERS)
