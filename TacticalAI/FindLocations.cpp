@@ -2634,6 +2634,13 @@ INT32 FindNearestOpenableNonDoor( INT32 sStartGridNo )
 
 INT32 FindFlankingSpot(SOLDIERTYPE *pSoldier, INT32 sPos, INT8 bAction )
 {
+	// Taro: keep a validated waypoint while this flank is active.
+	if (AICheckIsFlanking(pSoldier))
+	{
+		const INT32 retained = AIRetainedFlankGoal(pSoldier, sPos, bAction);
+		if (!TileIsOutOfBounds(retained))
+			return retained;
+	}
 	INT32 sGridNo;
 	INT32 sBestSpot = NOWHERE;
 	INT32 iSearchRange = 8;	// sevenfm: increase search range

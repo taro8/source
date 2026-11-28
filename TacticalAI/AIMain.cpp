@@ -268,6 +268,15 @@ namespace
     };
     ContactPreparation contactPreparations[TOTAL_SOLDIERS];
     RecentCoverExit recentCautiousDetours[TOTAL_SOLDIERS];
+    // Taro: retain the destination and previous stop of a multi-turn flank.
+    struct FlankObjective
+    {
+        RecentCoverExit destination;
+        INT32 origin = NOWHERE;
+        INT32 stop = NOWHERE;
+        INT8 action = AI_ACTION_NONE;
+    };
+    FlankObjective flankObjectives[TOTAL_SOLDIERS];
     // Taro: preserve firing intent and remember failed positions for this contact.
     RecentCoverExit plannedFiringMoves[TOTAL_SOLDIERS];
     RecentCoverExit failedFiringMoves[TOTAL_SOLDIERS];
@@ -728,7 +737,8 @@ namespace
         int availableAP, UINT16 startingAnimation, bool preferProgress, int incomingExposure,
         const RouteTraceThreat* advanceThreat = nullptr, int attackReserveAP = 0,
         bool respectRoaming = false, bool flank = false, bool coverApproach = false, INT32 laneAlly = NOWHERE,
-        int exposedExitSteps = 1, bool concealedClimb = false, bool seekDetour = false)
+        int exposedExitSteps = 1, bool concealedClimb = false, bool seekDetour = false,
+        INT32 excludedStop = NOWHERE, bool allowFlankDetour = false)
     {
 
         struct Node
@@ -791,6 +801,8 @@ namespace
             enemyMovementTurn - previousDetour->turn < 3 ? previousDetour->grid : NOWHERE;
         const bool checkForTrap = respectRoaming && !ArmySeesOpponents();
         int forwardStops = 0;
+        int visibleStops = 0;
+        int exposureLimited = 0;
         int reserveRejected = 0;
 
         std::unordered_map<INT32, Node> nodes;
@@ -817,9 +829,11 @@ namespace
             const int distance = PythSpacesAway(grid, goal);
             const bool laneProgress = shortFlank && distance <= initialDistance &&
                 AdvanceLaneOffset(laneAlly, goal, grid) >= shortFlankSeparation;
-            const bool improvesPosition = shortFlank ? laneProgress : (distance < initialDistance || escapeFlank);
+            // Taro: allow a sideways or backward staging leg when testing a wider route.
+            const bool improvesPosition = shortFlank ? laneProgress :
+                (distance < initialDistance || escapeFlank || (allowFlankDetour && distance <= initialDistance + 8));
             const bool detourCandidate = seekDetour && grid != avoidDetourReturn && distance <= initialDistance + 2;
-            if (grid != start && (seekDetour ? detourCandidate : (coverApproach ? grid == goal : improvesPosition)) &&
+            if (grid != start && grid != excludedStop && (seekDetour ? detourCandidate : (coverApproach ? grid == goal : improvesPosition)) &&
                 (!checkForTrap || GetNearestRottingCorpseAIWarning(grid) == 0))
             {
                 ++forwardStops;
@@ -847,7 +861,10 @@ namespace
                     const int stopVisibleContacts = visibility.CountVisible(grid, 0, stances[stanceIndex]);
                     const bool concealed = stopVisibleContacts == 0;
                     if (flank && !concealed)
+                    {
+                        ++visibleStops;
                         continue;
+                    }
                     const int endingExposure = concealed ? 0 : max(1, current.streak);
                     const int longestExposure = max(current.longest, endingExposure);
 
@@ -980,7 +997,10 @@ namespace
                 // position can justify crossing more than two visible tiles.
                 const int streak = visible ? current.streak + 1 : 0;
                 if ((flank || shortFlank) && streak > maxFlankExposureStreak)
+                {
+                    ++exposureLimited;
                     continue;
+                }
                 const int exposureCost = AIPathExposureCost(streak, visibleContacts);
                 // Taro: for the direct approach, score the projectile lane along the route.
                 const auto projectile = advanceThreat ? visibility.ProjectileExposure(next, 0, movementStance) :
@@ -999,6 +1019,10 @@ namespace
         }
 
         // Taro: separate a blocked/short search from stops rejected by the shot reserve.
+        if (bestGrid == NOWHERE && flank && start == soldier->sGridNo)
+            TraceAIDecision(soldier, "FLANK_SEARCH",
+                "goal=%d progressStops=%d visibleStancesRejected=%d exposureEdgesRejected=%d excludedStop=%d",
+                goal, forwardStops, visibleStops, exposureLimited, excludedStop);
         if (bestGrid == NOWHERE && (advanceThreat || respectRoaming))
             TraceAIDecision(soldier, "SAFE_SEARCH", "goal=%d budget=%d reachable=%u forwardStops=%d reserveRejected=%d roamingLimited=%d",
                 goal, availableAP, static_cast<unsigned>(nodes.size()), forwardStops, reserveRejected,
@@ -1017,23 +1041,32 @@ namespace
 
     SafeRoute CalculateSafeGroundRoute(SOLDIERTYPE* soldier, INT32 start, INT32 goal,
         RouteVisibilityContext& visibility, int firstTurnAP, int futureTurnAP, UINT16 startingAnimation,
-        bool preferProgress, bool flank = false)
+        bool preferProgress, bool flank = false, INT32 excludedStop = NOWHERE)
     {
         constexpr unsigned maxLegs = 20;
         SafeRoute route;
         int incomingExposure = 0;
+        std::vector<INT32> visited{start};
         for (unsigned index = 0; index < maxLegs && start != goal; ++index)
         {
             const int availableAP = index == 0 ? firstTurnAP : futureTurnAP;
             SafeLeg leg = FindSafeGroundLeg(soldier, start, goal, visibility, availableAP,
-                startingAnimation, preferProgress, incomingExposure, nullptr, 0, false, flank);
+                startingAnimation, preferProgress, incomingExposure, nullptr, 0, false, flank,
+                false, NOWHERE, 1, false, false, excludedStop);
             if (leg.tiles.empty())
             {
                 route.status = "no_progress";
                 return route;
             }
 
+            excludedStop = flank ? start : NOWHERE;
             start = leg.tiles.front();
+            if (flank && std::find(visited.begin(), visited.end(), start) != visited.end())
+            {
+                route.status = "repeated_stop";
+                return route;
+            }
+            visited.push_back(start);
             incomingExposure = leg.endingExposure;
             startingAnimation = leg.endStance == ANIM_PRONE ? PRONE :
                 (leg.endStance == ANIM_CROUCH ? CROUCHING : STANDING);
@@ -1339,9 +1372,16 @@ namespace
             return false;
 
         const INT32 start = soldier->sGridNo;
-        const INT32 goal = soldier->aiData.usActionData;
+        const INT32 selectedGoal = soldier->aiData.usActionData;
         RouteTraceThreat threat = routeTraceThreats[soldier->ubID.i];
         const bool flank = action == AI_ACTION_FLANK_LEFT || action == AI_ACTION_FLANK_RIGHT;
+        auto& flankPlan = flankObjectives[soldier->ubID.i];
+        const INT32 flankThreat = soldier->lastFlankSpot;
+        const bool continuingFlank = flank && flankPlan.action == action &&
+            flankPlan.destination.threat == flankThreat && flankPlan.destination.grid != start &&
+            IsRecentCoverRecord(flankPlan.destination);
+        const INT32 goal = continuingFlank ? flankPlan.destination.grid : selectedGoal;
+        const INT32 excludedFlankStop = continuingFlank && flankPlan.stop == start ? flankPlan.origin : NOWHERE;
         const bool assignedAdvance = action == AI_ACTION_SEEK_OPPONENT && threat.advanceToContact;
         const bool advance = (assignedAdvance || cautiousSeek || blackAdvance) && !TileIsOutOfBounds(threat.grid) &&
             threat.level >= 0 && threat.level <= 1;
@@ -1420,22 +1460,43 @@ namespace
         else
         {
             concealed = CalculateSafeGroundRoute(soldier, start, goal, visibility,
-                availableAP, futureAP, startingAnimation, false, flank);
+                availableAP, futureAP, startingAnimation, false, flank, excludedFlankStop);
         }
-        // Taro: if the flank waypoint is blocked, try a concealed leg toward the contact
-        // instead of retrying the same waypoint without moving.
+        // Taro: keep the flank destination if a wider protected first leg
+        // connects to it. A dead-end detour falls back to a fresh decision.
         bool alternateFlank = false;
-        if (flank && concealed.legs.empty() && !TileIsOutOfBounds(threat.grid) && threat.grid != goal)
+        if (flank && concealed.legs.empty())
         {
-            SafeLeg alternate = FindSafeGroundLeg(soldier, start, threat.grid, visibility,
-                availableAP, startingAnimation, false, 0, nullptr, 0, false, true);
-            if (!alternate.tiles.empty())
+            SafeLeg detour = FindSafeGroundLeg(soldier, start, goal, visibility,
+                availableAP, startingAnimation, false, 0, nullptr, 0, false, true,
+                false, NOWHERE, 1, false, false, excludedFlankStop, true);
+            if (!detour.tiles.empty())
             {
-                alternateFlank = true;
-                concealed.status = "alternate_first_leg";
-                TraceAIDecision(soldier, "FLANK_EXPOSURE", "status=alternate goal=%d threat=%d stop=%d",
-                    goal, threat.grid, alternate.tiles.front());
-                concealed.legs.push_back(std::move(alternate));
+                const UINT16 arrival = detour.endStance == ANIM_PRONE ? PRONE :
+                    (detour.endStance == ANIM_CROUCH ? CROUCHING : STANDING);
+                SafeRoute onward = CalculateSafeGroundRoute(soldier, detour.tiles.front(), goal,
+                    visibility, futureAP, futureAP, arrival, false, true, start);
+                if (detour.tiles.front() == goal ||
+                    (!onward.legs.empty() && onward.legs.back().tiles.front() == goal))
+                {
+                    concealed = std::move(onward);
+                    concealed.legs.insert(concealed.legs.begin(), std::move(detour));
+                    TraceAIDecision(soldier, "FLANK_EXPOSURE", "status=connected_detour goal=%d stop=%d",
+                        goal, concealed.legs.front().tiles.front());
+                }
+            }
+            if (concealed.legs.empty() && !TileIsOutOfBounds(flankThreat) && flankThreat != goal)
+            {
+                SafeLeg alternate = FindSafeGroundLeg(soldier, start, flankThreat, visibility,
+                    availableAP, startingAnimation, false, 0, nullptr, 0, false, true,
+                    false, NOWHERE, 1, false, false, excludedFlankStop);
+                if (!alternate.tiles.empty() &&
+                    PythSpacesAway(alternate.tiles.front(), flankThreat) < PythSpacesAway(start, flankThreat))
+                {
+                    alternateFlank = true;
+                    concealed.status = "alternate_first_leg";
+                    concealed.legs.push_back(std::move(alternate));
+                }
             }
         }
 
@@ -1452,11 +1513,12 @@ namespace
         const bool readyWalk = plannedMode == WALKING && AIUsesStandingCombatMovement(soldier, action);
         if (!readyWalk && (plannedMode == WALKING || plannedMode == SWATTING) && (exposedStart || concealedStaging))
         {
-            const INT32 stagingGoal = alternateFlank || shortFlank ? threat.grid : advanceGoal;
+            const INT32 stagingGoal = alternateFlank ? flankThreat : shortFlank ? threat.grid : advanceGoal;
             soldier->usUIMovementMode = RUNNING;
             SafeLeg running = FindSafeGroundLeg(soldier, start, stagingGoal, visibility,
                 availableAP, startingAnimation, false, 0, advance ? &threat : nullptr,
-                reserveAP, protectedSeek, flank, false, shortFlank ? laneAlly : NOWHERE);
+                reserveAP, protectedSeek, flank, false, shortFlank ? laneAlly : NOWHERE,
+                1, false, false, excludedFlankStop);
             bool useRunning = false;
             if (!running.tiles.empty())
             {
@@ -1500,12 +1562,13 @@ namespace
             WithinPossibleContactView(visibility, start) &&
             (concealed.legs.front().exposedSteps > 0 || RouteProjectileCost(visibility, concealed.legs.front()) > 0))
         {
-            const INT32 stagingGoal = alternateFlank || shortFlank ? threat.grid : advanceGoal;
+            const INT32 stagingGoal = alternateFlank ? flankThreat : shortFlank ? threat.grid : advanceGoal;
             const SafeLeg& standing = concealed.legs.front();
             soldier->usUIMovementMode = SWATTING;
             SafeLeg crouched = FindSafeGroundLeg(soldier, start, stagingGoal, visibility,
                 availableAP, startingAnimation, false, 0, advance ? &threat : nullptr,
-                reserveAP, protectedSeek, flank, false, shortFlank ? laneAlly : NOWHERE);
+                reserveAP, protectedSeek, flank, false, shortFlank ? laneAlly : NOWHERE,
+                1, false, false, excludedFlankStop);
             if (CrouchWalkReducesExposure(visibility, crouched, standing) &&
                 PythSpacesAway(crouched.tiles.front(), stagingGoal) <= PythSpacesAway(standing.tiles.front(), stagingGoal) &&
                 (!standing.contactView || crouched.contactView) && (!standing.concealed || crouched.concealed) &&
@@ -1545,6 +1608,7 @@ namespace
             if (flank && availableAP >= futureAP && concealed.legs.empty())
             {
                 soldier->numFlanks = MAX_FLANKS_RED;
+                flankPlan = {};
                 TraceAIDecision(soldier, "FLANK_EXPOSURE", "status=abandoned goal=%d reason=no_safe_full_turn_leg", goal);
             }
             ActionDone(soldier);
@@ -1624,6 +1688,14 @@ namespace
 
         // Taro: with a sightline, let the next combat decision use the reserved AP.
         const bool endTurn = advance ? leg.attackReserveAP == 0 : protectedSeek || alternateFlank || stop != goal;
+        if (flank)
+        {
+            if (alternateFlank || stop == goal)
+                flankPlan = {};
+            else
+                flankPlan = {{goal, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ, flankThreat},
+                    start, stop, action};
+        }
         if (alternateFlank)
         {
             // Taro: an alternate approach ends the blocked flank instead of returning to it next turn.
@@ -2597,6 +2669,18 @@ bool AIFiredAtRecently(const SOLDIERTYPE* soldier, INT32 target)
         shot.sectorZ == gbWorldSectorZ && enemyMovementTurn - shot.turn <= 1;
 }
 
+// Taro: use the same flank waypoint during action selection and path dispatch.
+INT32 AIRetainedFlankGoal(const SOLDIERTYPE* soldier, INT32 threat, INT8 action)
+{
+    if (!gfTurnBasedAI || soldier->ubID.i >= TOTAL_SOLDIERS || soldier->pathing.bLevel != 0)
+        return NOWHERE;
+    const auto& plan = flankObjectives[soldier->ubID.i];
+    if (plan.action != action || plan.destination.threat != threat ||
+        plan.destination.grid == soldier->sGridNo || !IsRecentCoverRecord(plan.destination))
+        return NOWHERE;
+    return plan.destination.grid;
+}
+
 bool AIHasConcealedFlankLeg(SOLDIERTYPE* soldier, INT32 goal, INT8 action)
 {
     if (soldier->ubID.i >= TOTAL_SOLDIERS || soldier->pathing.bLevel != 0 ||
@@ -2981,6 +3065,8 @@ void TraceAILoadedSave(int slot)
         failed = {};
     for (auto& move : lastCoverMoves)
         move = {};
+    for (auto& objective : flankObjectives)
+        objective = {};
     for (auto& pressure : incomingPressure)
         pressure = {};
     for (auto& peek : contactPeeks)

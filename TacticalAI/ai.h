@@ -202,6 +202,7 @@ void SetAIRouteThreat(const SOLDIERTYPE* soldier, INT32 grid, INT8 level);
 bool AssignAIAdvanceToContact(SOLDIERTYPE* soldier, INT32 threatGrid, INT8 threatLevel, bool advanceChosen = false);
 bool TryAIProtectedSeek(SOLDIERTYPE* soldier, INT32 goal);
 bool AIUsesStandingCombatMovement(SOLDIERTYPE* soldier, INT8 action);
+INT32 AIRetainedFlankGoal(const SOLDIERTYPE* soldier, INT32 threat, INT8 action);
 bool AIHasConcealedFlankLeg(SOLDIERTYPE* soldier, INT32 goal, INT8 action);
 bool AIFiredAtRecently(const SOLDIERTYPE* soldier, INT32 target);
 void AIRecordIncomingPressure(SOLDIERTYPE* soldier, SoldierID attacker, int damage, bool volley);
