@@ -6389,8 +6389,17 @@ INT16 ubMinAPCost;
 	// Taro: fire once on a budgeted peek, then use the reserved AP to get back.
 	const int peekReturnAP = AIPeekReturnReserve(pSoldier);
 	if (peekReturnAP > 0 && (AIPeekAlreadyFired(pSoldier) || ubBestAttackAction != AI_ACTION_FIRE_GUN ||
-		BestAttack.ubAPCost + peekReturnAP > pSoldier->bActionPoints) && AITryReturnFromPeek(pSoldier))
-		return AI_ACTION_TAKE_COVER;
+		BestAttack.ubAPCost + peekReturnAP > pSoldier->bActionPoints))
+	{
+		// Taro: report the live attack result, including AP committed to the return.
+		TraceAIDecision(pSoldier, "ADVANCE_EXPOSURE",
+			"status=peek_checked reason=%s attack=%d shotAP=%d returnAP=%d",
+			AIPeekAlreadyFired(pSoldier) ? "already_fired" :
+				ubBestAttackAction != AI_ACTION_FIRE_GUN ? "no_gun_attack" : "shot_plus_return_exceeds_ap",
+			ubBestAttackAction, ubBestAttackAction == AI_ACTION_FIRE_GUN ? BestAttack.ubAPCost : 0, peekReturnAP);
+		if (AITryReturnFromPeek(pSoldier))
+			return AI_ACTION_TAKE_COVER;
+	}
 
 	// Taro: prefer a protected firing position when we can also afford the shot.
 	const bool canUseBlackCover = gfTurnBasedAI && !is_networked && pSoldier->bTeam == ENEMY_TEAM &&
@@ -6406,8 +6415,7 @@ INT16 ubMinAPCost;
 	if (coverPressure > 0)
 		TraceAIDecision(pSoldier, "COVER_PRESSURE", "alert=black severity=%d incoming=%d",
 			coverPressure, currentProjectileExposure);
-	const bool protectedShot = coverPressure == 0 && ubBestAttackAction == AI_ACTION_FIRE_GUN &&
-		currentProjectileExposure >= 0 && currentProjectileExposure <= 40;
+
 	// Taro: when the shot is viable, keep pressure on the contact instead of
 	// leaving to search for perfect cover. Hard hits and sustained fire still take priority.
 	const bool directShot = canUseBlackCover && ubBestAttackAction == AI_ACTION_FIRE_GUN &&
@@ -6415,6 +6423,13 @@ INT16 ubMinAPCost;
 	const bool usefulShot = directShot && coverPressure < 2 &&
 		BestAttack.ubChanceToReallyHit >= 12 && BestAttack.ubAPCost <= pSoldier->bActionPoints &&
 		(!pSoldier->aiData.bUnderFire || currentProjectileExposure <= 40);
+	// Taro: finish the move-and-fire plan when its live shot still makes sense.
+	const bool followThrough = canUseBlackCover && AIResolveFiringMove(pSoldier,
+		directShot ? BestAttack.sTarget : NOWHERE,
+		directShot && BestAttack.ubChanceToReallyHit >= 12 && BestAttack.ubAPCost <= pSoldier->bActionPoints,
+		coverPressure >= 2 || (pSoldier->aiData.bUnderFire && currentProjectileExposure > 40));
+	const bool protectedShot = followThrough || (coverPressure == 0 && ubBestAttackAction == AI_ACTION_FIRE_GUN &&
+		currentProjectileExposure >= 0 && currentProjectileExposure <= 40);
 	const bool stayEngaged = protectedShot || usefulShot;
 	// Taro: a weak shot or an exposed firing position can yield to a covered flank,
 	// as long as a teammate is still engaging this opponent.
@@ -6458,6 +6473,7 @@ INT16 ubMinAPCost;
 				TraceAIDecision(pSoldier, "BLACK_FIRE_COVER",
 					"choice=move_before_fire target=%d stop=%d stance=%d incoming=%d coverGain=%d shotAP=%d",
 					request.target, cover, request.stance, exposure, coverGain, request.shotAP);
+				AIRecordFiringMove(pSoldier, cover, request.target);
 				AIPlanCoverStance(pSoldier, cover, request.stance, AI_ACTION_TAKE_COVER, request.shotAP);
 				pSoldier->aiData.usActionData = cover;
 				return AI_ACTION_TAKE_COVER;

@@ -268,6 +268,21 @@ namespace
     };
     ContactPreparation contactPreparations[TOTAL_SOLDIERS];
     RecentCoverExit recentCautiousDetours[TOTAL_SOLDIERS];
+    // Taro: preserve firing intent and remember failed positions for this contact.
+    RecentCoverExit plannedFiringMoves[TOTAL_SOLDIERS];
+    RecentCoverExit failedFiringMoves[TOTAL_SOLDIERS];
+    struct CoverMove
+    {
+        RecentCoverExit arrival;
+        INT32 origin = NOWHERE;
+    };
+    CoverMove lastCoverMoves[TOTAL_SOLDIERS];
+
+    bool IsRecentCoverRecord(const RecentCoverExit& record)
+    {
+        return record.sectorX == gWorldSectorX && record.sectorY == gWorldSectorY &&
+            record.sectorZ == gbWorldSectorZ && enemyMovementTurn - record.turn <= 1;
+    }
 
     // Taro: evaluate repeated attacks at the position where they happened.
     struct IncomingPressure
@@ -1100,6 +1115,7 @@ namespace
         unsigned turn = 0;
         int returnAP = 0;
         bool fired = false;
+        INT32 threat = NOWHERE;
     };
 
     ContactPeek contactPeeks[TOTAL_SOLDIERS];
@@ -1148,7 +1164,9 @@ namespace
         if (cost <= 0 || shotAP <= 0 || cost + shotAP + returnAP > soldier->bActionPoints)
             return "insufficient_peek_ap";
 
-        peek = {exposed, origin, stance, enemyMovementTurn, returnAP, false};
+        if (AIRecentlyFailedFiringPosition(soldier, exposed, threat.grid))
+            return "recent_failed_firing_position";
+        peek = {exposed, origin, stance, enemyMovementTurn, returnAP, false, threat.grid};
         return nullptr;
     }
 
@@ -2158,10 +2176,25 @@ namespace
             soldier->flags.fNoAPToFinishMove || soldier->ubID.i >= TOTAL_SOLDIERS)
             return {};
 
+        auto& visibility = GetRouteVisibility(soldier);
+        // Taro: reversing a cover move needs a real projectile protection gain.
+        const auto& previous = lastCoverMoves[soldier->ubID.i];
+        if (!concealedClimb && soldier->aiData.bAlertStatus == STATUS_BLACK &&
+            previous.arrival.grid == soldier->sGridNo && previous.origin == grid &&
+            IsRecentCoverRecord(previous.arrival) && !AIPeekReturnReserve(soldier) &&
+            AICoverPressure(soldier) < 2)
+        {
+            const auto current = visibility.ProjectileExposure(soldier->sGridNo, 0,
+                gAnimControl[soldier->usAnimState].ubEndHeight);
+            const auto reverse = visibility.ProjectileExposure(grid, 0, stance);
+            if (!current.sampledContacts || !reverse.sampledContacts ||
+                current.worstCTGT - reverse.worstCTGT < 20)
+                return {};
+        }
+
         const UINT16 mode = DetermineMovementMode(soldier,
             concealedClimb ? AI_ACTION_MOVE_TO_CLIMB : AI_ACTION_TAKE_COVER);
         const UINT16 previousMode = soldier->usUIMovementMode;
-        auto& visibility = GetRouteVisibility(soldier);
         const auto plan = [&](UINT16 moveMode, int exposedExitSteps = 1)
         {
             const UINT8 movingStance = gAnimControl[moveMode].ubEndHeight;
@@ -2599,8 +2632,45 @@ bool AITryReturnFromPeek(SOLDIERTYPE* soldier)
     soldier->aiData.usActionData = peek.cover;
     AIPlanCoverStance(soldier, peek.cover, peek.coverStance, AI_ACTION_TAKE_COVER, 0, true);
     TraceAIDecision(soldier, "ADVANCE_EXPOSURE", "status=return cover=%d afterShot=%d", peek.cover, static_cast<int>(peek.fired));
+    if (!peek.fired)
+        failedFiringMoves[soldier->ubID.i] = {peek.exposed, enemyMovementTurn,
+            gWorldSectorX, gWorldSectorY, gbWorldSectorZ, peek.threat};
     peek = {};
     return true;
+}
+
+bool AIRecentlyFailedFiringPosition(const SOLDIERTYPE* soldier, INT32 grid, INT32 target)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS || TileIsOutOfBounds(target))
+        return false;
+    const auto& failed = failedFiringMoves[soldier->ubID.i];
+    return failed.grid == grid && failed.threat == target && IsRecentCoverRecord(failed);
+}
+
+void AIRecordFiringMove(const SOLDIERTYPE* soldier, INT32 grid, INT32 target)
+{
+    if (soldier->ubID.i < TOTAL_SOLDIERS)
+        plannedFiringMoves[soldier->ubID.i] = {grid, enemyMovementTurn,
+            gWorldSectorX, gWorldSectorY, gbWorldSectorZ, target};
+}
+
+bool AIResolveFiringMove(SOLDIERTYPE* soldier, INT32 target, bool viable, bool urgent)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS)
+        return false;
+    auto& pending = plannedFiringMoves[soldier->ubID.i];
+    const auto plan = pending;
+    pending = {};
+    if (plan.grid != soldier->sGridNo || !IsRecentCoverRecord(plan))
+        return false;
+
+    const bool fire = viable && !urgent && plan.threat == target;
+    if (!fire)
+        failedFiringMoves[soldier->ubID.i] = plan;
+    TraceAIDecision(soldier, "BLACK_FIRING_MOVE", "status=%s stop=%d plannedTarget=%d target=%d reason=%s",
+        fire ? "follow_through" : "failed", plan.grid, plan.threat, target,
+        urgent ? "incoming_pressure" : !viable ? "no_viable_shot" : plan.threat != target ? "target_changed" : "ready");
+    return fire;
 }
 
 void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afterAction, int shotAP, bool endTurn)
@@ -2898,6 +2968,12 @@ void TraceAILoadedSave(int slot)
         attempt = {};
     for (auto& detour : recentCautiousDetours)
         detour = {};
+    for (auto& plan : plannedFiringMoves)
+        plan = {};
+    for (auto& failed : failedFiringMoves)
+        failed = {};
+    for (auto& move : lastCoverMoves)
+        move = {};
     for (auto& pressure : incomingPressure)
         pressure = {};
     for (auto& peek : contactPeeks)
@@ -4923,12 +4999,16 @@ INT8 ExecuteAction(SOLDIERTYPE *pSoldier)
                 if (stop.protectedCover && stop.action == pSoldier->aiData.bAction &&
                     stop.grid == pSoldier->aiData.usActionData)
                 {
+                    const INT32 origin = pSoldier->sGridNo;
                     const auto leg = FindProtectedCoverPath(pSoldier, stop.grid, stop.stance, stop.shotAP, climbApproach);
                     const bool started = StartProtectedCoverPath(pSoldier, stop, leg);
                     TraceAIDecision(pSoldier, climbApproach ? "ROOF_APPROACH" : "BLACK_COVER_PATH", "stop=%d status=%s mode=%u",
                         stop.grid, started ? "applied" : "blocked", static_cast<unsigned>(pSoldier->usUIMovementMode));
                     if (started)
                     {
+                        if (!climbApproach && pSoldier->aiData.bAlertStatus == STATUS_BLACK)
+                            lastCoverMoves[pSoldier->ubID.i] = {{stop.grid, enemyMovementTurn,
+                                gWorldSectorX, gWorldSectorY, gbWorldSectorZ}, origin};
                         pSoldier->pathing.sBlackList = NOWHERE;
                         break;
                     }

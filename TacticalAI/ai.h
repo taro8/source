@@ -264,6 +264,9 @@ void AIPlanCoverStance(SOLDIERTYPE* soldier, INT32 grid, UINT8 stance, INT8 afte
 int AIPeekReturnReserve(const SOLDIERTYPE* soldier);
 bool AIPeekAlreadyFired(const SOLDIERTYPE* soldier);
 bool AITryReturnFromPeek(SOLDIERTYPE* soldier);
+bool AIRecentlyFailedFiringPosition(const SOLDIERTYPE* soldier, INT32 grid, INT32 target);
+void AIRecordFiringMove(const SOLDIERTYPE* soldier, INT32 grid, INT32 target);
+bool AIResolveFiringMove(SOLDIERTYPE* soldier, INT32 target, bool viable, bool urgent);
 int AIStanceAfterFire(SOLDIERTYPE* soldier);
 INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *pPercentBetter,
     AIFiringCover* firingCover = nullptr);

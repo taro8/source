@@ -1142,8 +1142,8 @@ INT32 FindBestNearbyCover(SOLDIERTYPE *pSoldier, INT32 morale, INT32 *piPercentB
 			// if this is better than the best place found so far
 
 			if (iCoverValue > iBestCoverValue &&
-				(!firingCover || AIHasProtectedCoverPath(pSoldier, sGridNo,
-					static_cast<UINT8>(firingStance), firingCover->shotAP)))
+				(!firingCover || (!AIRecentlyFailedFiringPosition(pSoldier, sGridNo, firingCover->target) &&
+					AIHasProtectedCoverPath(pSoldier, sGridNo, static_cast<UINT8>(firingStance), firingCover->shotAP))))
 			{
 				// ONLY DO THIS CHECK HERE IF WE'RE WAITING FOR OPPCHANCETODECIDE,
 				// OTHERWISE IT WOULD USUALLY BE A WASTE OF TIME
