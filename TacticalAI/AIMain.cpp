@@ -257,6 +257,7 @@ namespace
     };
     BuddyTeam buddyTeams[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
+    RecentCoverExit pursuitDiagnostics[TOTAL_SOLDIERS];
     // Taro: keep the preceding tile of an interrupted advance for the next combat decision.
     RecentCoverExit interruptedAdvanceSteps[TOTAL_SOLDIERS];
     // Taro: remember where to face after falling back from an interrupted advance.
@@ -2426,6 +2427,114 @@ bool AIRecentlyRetreatedFromContact(const SOLDIERTYPE* soldier, INT32 threat)
         PythSpacesAway(exit.threat, threat) <= 2 && PythSpacesAway(exit.grid, soldier->sGridNo) <= 8;
 }
 
+// Taro: estimate pursuit reachability on the movement graph without changing either soldier.
+static std::vector<std::pair<int, INT32>> EstimatePursuitReach(INT32 origin, INT8 level, int budget,
+    unsigned maxTiles, SOLDIERTYPE* observer = nullptr)
+{
+    using Entry = std::pair<int, INT32>;
+    std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
+    std::unordered_map<INT32, int> costs;
+    std::vector<Entry> reachable;
+    open.emplace(0, origin);
+    costs.emplace(origin, 0);
+    while (!open.empty() && reachable.size() < maxTiles)
+    {
+        const auto entry = open.top();
+        open.pop();
+        const INT32 grid = entry.second;
+        if (entry.first != costs.at(grid))
+            continue;
+        reachable.push_back(entry);
+        for (UINT8 direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
+        {
+            const INT32 next = NewGridNo(grid, DirectionInc(direction));
+            if (next == grid || TileIsOutOfBounds(next))
+                continue;
+            const auto terrain = gubWorldMovementCosts[next][direction][level];
+            if (terrain < TRAVELCOST_DIRTROAD || terrain > TRAVELCOST_DEBRIS)
+                continue;
+            if (observer && !NewOKDestination(observer, next, TRUE, level))
+                continue;
+
+            const int step = observer ? ActionPointCost(observer, next, direction, RUNNING,
+                grid == origin ? observer->usAnimState : RUNNING) : (direction % 2 == 0 ? 2 : 3);
+            const int cost = entry.first + step;
+            const auto old = costs.find(next);
+            if (step <= 0 || cost > budget || (old != costs.end() && old->second <= cost))
+                continue;
+            costs[next] = cost;
+            open.emplace(cost, next);
+        }
+    }
+    return reachable;
+}
+
+// Taro: distinguish current observation from evidence that a route was watched earlier.
+// Geometric LOS only lowers a tile's priority here, since camouflaged targets can go unseen.
+static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 level, int age, unsigned contactId)
+{
+    if (!AITraceDecisionId(soldier->ubID.i))
+        return;
+    auto& diagnostic = pursuitDiagnostics[soldier->ubID.i];
+    if (diagnostic.grid == lastSeen && diagnostic.threat == static_cast<INT32>(contactId) &&
+        diagnostic.turn == enemyMovementTurn && IsRecentCoverRecord(diagnostic))
+        return;
+    diagnostic = {lastSeen, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ,
+        static_cast<INT32>(contactId)};
+
+    const int movementBudget = 16 + age * 12;
+    const auto reachable = EstimatePursuitReach(lastSeen, level, movementBudget, 768);
+    std::vector<INT32> unseen;
+    for (const auto& entry : reachable)
+    {
+        if (!SoldierToVirtualSoldierLineOfSightTest(soldier, entry.second, level,
+            ANIM_CROUCH, TRUE, soldier->ubDirection))
+            unseen.push_back(entry.second);
+    }
+
+    const auto observationStops = EstimatePursuitReach(soldier->sGridNo,
+        soldier->pathing.bLevel, soldier->bActionPoints, 160, soldier);
+    const int sightRange = MaxNormalDistanceVisible();
+    INT32 bestStop = NOWHERE;
+    INT32 firstRevealed = NOWHERE;
+    int bestAP = 0;
+    int bestGain = 0;
+    int bestScore = 0;
+    for (const auto& stop : observationStops)
+    {
+        int gain = 0;
+        INT32 revealed = NOWHERE;
+        for (const INT32 grid : unseen)
+        {
+            if (LocationToLocationLineOfSightTest(stop.second, soldier->pathing.bLevel,
+                grid, level, TRUE, sightRange, CROUCHED_LOS_POS, CROUCHED_LOS_POS))
+            {
+                if (revealed == NOWHERE)
+                    revealed = grid;
+                ++gain;
+            }
+        }
+        const int score = gain * 4 - stop.first;
+        if (score > bestScore)
+        {
+            bestScore = score;
+            bestStop = stop.second;
+            firstRevealed = revealed;
+            bestAP = stop.first;
+            bestGain = gain;
+        }
+    }
+
+    TraceAIDecision(soldier, "PURSUIT_ESTIMATE",
+        "contact=%u lastSeen=%d level=%d age=%d movementBudget=%d reachable=%u currentLOS=%u unseen=%u capped=%d",
+        contactId, lastSeen, level, age, movementBudget, static_cast<unsigned>(reachable.size()),
+        static_cast<unsigned>(reachable.size() - unseen.size()), static_cast<unsigned>(unseen.size()),
+        static_cast<int>(reachable.size() == 768));
+    TraceAIDecision(soldier, "PURSUIT_LOOK",
+        "contact=%u stop=%d estimatedMoveAP=%d newlyVisible=%d sampleTile=%d stopsChecked=%u",
+        contactId, bestStop, bestAP, bestGain, firstRevealed, static_cast<unsigned>(observationStops.size()));
+}
+
 // Taro: try one local contact check before red alert gives up and patrols.
 INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
 {
@@ -2448,6 +2557,11 @@ INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
     INT32 threat = NOWHERE;
     INT8 threatLevel = -1;
     int nearest = gunRange + shiftRadius + 1;
+    int pursuitDistance = (std::numeric_limits<int>::max)();
+    INT32 pursuitGrid = NOWHERE;
+    INT8 pursuitLevel = -1;
+    INT8 pursuitKnowledge = NOT_HEARD_OR_SEEN;
+    unsigned pursuitContact = 0;
     for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
     {
         const SOLDIERTYPE* opponent = MercSlots[slot];
@@ -2463,6 +2577,14 @@ INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
             (!TileIsOutOfBounds(preferredThreat) && PythSpacesAway(grid, preferredThreat) > 2))
             continue;
         const int distance = PythSpacesAway(start, grid);
+        if (distance < pursuitDistance && Knowledge(soldier, opponent->ubID) != SEEN_CURRENTLY)
+        {
+            pursuitDistance = distance;
+            pursuitGrid = grid;
+            pursuitLevel = level;
+            pursuitKnowledge = knowledge;
+            pursuitContact = opponent->ubID.i;
+        }
         if (distance < nearest)
         {
             nearest = distance;
@@ -2470,6 +2592,9 @@ INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
             threatLevel = level;
         }
     }
+    if (!TileIsOutOfBounds(pursuitGrid))
+        TracePursuitEstimate(soldier, pursuitGrid, pursuitLevel,
+            pursuitKnowledge == SEEN_THIS_TURN ? 0 : pursuitKnowledge == SEEN_LAST_TURN ? 1 : 2, pursuitContact);
     if (TileIsOutOfBounds(threat))
         return AI_ACTION_NONE;
 
@@ -3171,6 +3296,8 @@ void TraceAILoadedSave(int slot)
         pair = {};
     for (auto& attempt : recentReacquire)
         attempt = {};
+    for (auto& diagnostic : pursuitDiagnostics)
+        diagnostic = {};
     for (auto& detour : recentCautiousDetours)
         detour = {};
     for (auto& plan : plannedFiringMoves)
