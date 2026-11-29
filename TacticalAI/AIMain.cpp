@@ -2571,7 +2571,6 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     // in this sector. Keep proposed stops separate from observations.
     std::vector<INT32> alliedStops;
     std::vector<INT32> alliedPositions;
-    std::vector<SOLDIERTYPE*> searchers{soldier};
     std::vector<SOLDIERTYPE*> watchers{soldier};
     unsigned partners = 0;
     constexpr int pursuitGuardRange = 24;
@@ -2600,12 +2599,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         if (!other.Searched() && !TileIsOutOfBounds(other.proposedStop))
             alliedStops.push_back(other.proposedStop);
         if (ally->pathing.bLevel == soldier->pathing.bLevel && !TileIsOutOfBounds(ally->sGridNo))
-        {
             alliedPositions.push_back(ally->sGridNo);
-            if (!other.Searched() && !ally->bBlindedCounter && !ally->bCollapsed &&
-                !ally->aiData.bUnderFire && ally->aiData.bOrders != STATIONARY)
-                searchers.push_back(ally);
-        }
     }
     const unsigned sharedTiles = static_cast<unsigned>(loss.inspected.size() - oldCoverage);
 
@@ -2658,8 +2652,8 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         contactId, area.expandedTurns, dueTurns, static_cast<int>(!grow), blockedEdges,
         static_cast<unsigned>(crossings.size()), watchedEdges);
 
-    std::vector<INT32> unseenByBand[pursuitMaxTurns];
-    unsigned unseenCount = 0;
+    // Taro: score unchecked tiles from the shared area without assigning bands.
+    std::vector<INT32> unseen;
     for (const auto& entry : reachable)
     {
         // Taro: retain observations of tiles the soldier has actually looked at.
@@ -2671,62 +2665,9 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 ANIM_PRONE, TRUE, CALC_FROM_WANTED_DIR)))
             loss.inspected[entry.second] = true;
         if (!loss.inspected.count(entry.second))
-        {
-            const int band = max(0, entry.first - 1) / (pursuitRunTilesPerTurn * 2);
-            unseenByBand[band].push_back(entry.second);
-            ++unseenCount;
-        }
+            unseen.push_back(entry.second);
     }
-
-    // Taro: fill the innermost unfinished band first, choosing the soldier
-    // closest to its unseen tiles. Then assign the next band to another soldier.
-    unsigned assignedBand = pursuitMaxTurns;
-    for (unsigned band = 0; band < pursuitMaxTurns; ++band)
-    {
-        const auto& tiles = unseenByBand[band];
-        if (tiles.empty())
-            continue;
-
-        auto closest = searchers.end();
-        std::pair<int, unsigned> best{(std::numeric_limits<int>::max)(), 0};
-        for (auto candidate = searchers.begin(); candidate != searchers.end(); ++candidate)
-        {
-            int distance = (std::numeric_limits<int>::max)();
-            for (const INT32 grid : tiles)
-                distance = min(distance, PythSpacesAway((*candidate)->sGridNo, grid));
-            const std::pair<int, unsigned> rank{distance, (*candidate)->ubID.i};
-            if (rank < best)
-            {
-                best = rank;
-                closest = candidate;
-            }
-        }
-        if (closest == searchers.end())
-            continue;
-        if (*closest == soldier)
-        {
-            assignedBand = band;
-            break;
-        }
-        searchers.erase(closest);
-    }
-    if (assignedBand == pursuitMaxTurns && unseenCount > 0)
-    {
-        // Taro: extra searchers can help whichever unfinished band is nearest.
-        int nearest = (std::numeric_limits<int>::max)();
-        for (unsigned band = 0; band < pursuitMaxTurns; ++band)
-            for (const INT32 grid : unseenByBand[band])
-            {
-                const int distance = PythSpacesAway(soldier->sGridNo, grid);
-                if (distance < nearest)
-                {
-                    nearest = distance;
-                    assignedBand = band;
-                }
-            }
-    }
-    const std::vector<INT32> noTiles;
-    const auto& unseen = assignedBand < pursuitMaxTurns ? unseenByBand[assignedBand] : noTiles;
+    const unsigned unseenCount = static_cast<unsigned>(unseen.size());
 
     const auto observationStops = EstimatePursuitReach(soldier->sGridNo,
         soldier->pathing.bLevel, lookBudget, realTime ? 48 : 160, soldier);
@@ -2816,7 +2757,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     loss.proposedStop = bestStop;
     loss.lookAt = firstRevealed;
     loss.approachTargets.clear();
-    // Taro: when local views cannot reveal the assigned band, keep a few
+    // Taro: when local views cannot reveal unchecked ground, keep a few
     // unchecked destinations for the normal pathfinder to approach.
     if (TileIsOutOfBounds(bestStop) && soldier->pathing.bLevel == level)
     {
@@ -2832,9 +2773,8 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         for (size_t index = 0; index < count; ++index)
             loss.approachTargets.push_back(approaches[index].second);
     }
-    TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u band=%u bandUnseen=%u stop=%d supported=%d",
-        contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()),
-        assignedBand < pursuitMaxTurns ? assignedBand + 1 : 0, static_cast<unsigned>(unseen.size()),
+    TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u unseen=%u stop=%d supported=%d",
+        contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()), unseenCount,
         bestStop, static_cast<int>(bestSupport));
 
     TraceAIDecision(soldier, "PURSUIT_ESTIMATE",
