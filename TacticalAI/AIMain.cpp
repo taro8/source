@@ -218,6 +218,7 @@ UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 #include <cstring>
 #include <limits>
 #include <queue>
+#include <memory>
 #include <functional>
 #include <utility>
 #include <tuple>
@@ -257,13 +258,22 @@ namespace
     };
     BuddyTeam buddyTeams[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
-    // Taro: bound the estimate to six full running turns (96 AP / 8 AP per tile).
+    // Taro: bound the estimate to three full running turns (96 AP / 8 AP per tile).
     constexpr int pursuitRunTilesPerTurn = 12;
-    constexpr unsigned pursuitMaxTurns = 6;
+    constexpr unsigned pursuitMaxTurns = 3;
+    constexpr unsigned pursuitCoverageTarget = 95;
     constexpr int pursuitMaxDistance = pursuitRunTilesPerTurn * pursuitMaxTurns;
     constexpr int pursuitMaxMovementCost = pursuitMaxDistance * 2;
     constexpr unsigned pursuitMaxElapsedMs = pursuitMaxDistance * 1000 / 3;
     constexpr unsigned pursuitMaxTiles = (2 * pursuitMaxDistance + 1) * (2 * pursuitMaxDistance + 1);
+
+    // Taro: one reachability map per pursuit lead, shared by its searchers.
+    struct PursuitArea
+    {
+        unsigned expandedTurns = 0;
+        bool searched = false;
+        std::vector<std::pair<int, INT32>> possible;
+    };
 
     // Taro: keep a recent loss through the turn-based to real-time transition.
     struct PursuitLoss
@@ -276,15 +286,15 @@ namespace
         UINT32 estimatedAt = 0;
         bool realTime = false;
         bool searching = false;
-        bool searched = false;
         INT32 lastObserverGrid = NOWHERE;
         UINT8 lastDirection = 0;
         INT32 proposedStop = NOWHERE;
         INT32 lookAt = NOWHERE;
-        unsigned expandedTurns = 0;
-        std::vector<std::pair<int, INT32>> possible;
+        std::shared_ptr<PursuitArea> area;
         std::unordered_map<INT32, bool> watched;
         std::unordered_map<INT32, bool> inspected;
+
+        bool Searched() const { return area && area->searched; }
     };
     PursuitLoss pursuitLosses[TOTAL_SOLDIERS];
     // Taro: keep the preceding tile of an interrupted advance for the next combat decision.
@@ -2502,7 +2512,10 @@ static std::vector<std::pair<int, INT32>> EstimatePursuitReach(INT32 origin, INT
             const INT32 next = NewGridNo(grid, DirectionInc(direction));
             if (next == grid || TileIsOutOfBounds(next))
                 continue;
-            const auto terrain = gubWorldMovementCosts[next][direction][level];
+            auto terrain = gubWorldMovementCosts[next][direction][level];
+            // Taro: an open or usable door can connect rooms to the pursuit graph.
+            if (IS_TRAVELCOST_DOOR(terrain))
+                terrain = DoorTravelCost(observer, next, terrain, FALSE, nullptr);
             // Taro: only known occupancy can affect the fugitive estimate.
             const SoldierID occupant = pursuitOwner ? WhoIsThere2(next, level) : NOBODY;
             const bool knownOccupied = occupant != NOBODY &&
@@ -2547,7 +2560,8 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     // arrives after several movement opportunities.
     const unsigned dueTurns = min(pursuitMaxTurns,
         1u + static_cast<unsigned>(age) + loss.elapsedRealTime / 4000);
-    const unsigned nextTurn = min(dueTurns, loss.expandedTurns + 1);
+    auto& area = *loss.area;
+    const unsigned nextTurn = max(area.expandedTurns, min(dueTurns, area.expandedTurns + 1));
     const int movementBudget = static_cast<int>(nextTurn) * pursuitRunTilesPerTurn * 2;
     const int lookBudget = realTime ? 48 : soldier->bActionPoints;
     unsigned blockedEdges = 0;
@@ -2556,6 +2570,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     // in this sector. Keep proposed stops separate from observations.
     std::vector<INT32> alliedStops;
     std::vector<INT32> alliedPositions;
+    std::vector<SOLDIERTYPE*> searchers{soldier};
     std::vector<SOLDIERTYPE*> watchers{soldier};
     unsigned partners = 0;
     constexpr int pursuitGuardRange = 24;
@@ -2581,34 +2596,43 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
             continue;
         loss.inspected.insert(other.inspected.begin(), other.inspected.end());
         ++partners;
-        if (!other.searched && !TileIsOutOfBounds(other.proposedStop))
+        if (!other.Searched() && !TileIsOutOfBounds(other.proposedStop))
             alliedStops.push_back(other.proposedStop);
         if (ally->pathing.bLevel == soldier->pathing.bLevel && !TileIsOutOfBounds(ally->sGridNo))
+        {
             alliedPositions.push_back(ally->sGridNo);
+            if (!other.Searched() && !ally->bBlindedCounter && !ally->bCollapsed &&
+                !ally->aiData.bUnderFire && ally->aiData.bOrders != STATIONARY)
+                searchers.push_back(ally);
+        }
     }
     const unsigned sharedTiles = static_cast<unsigned>(loss.inspected.size() - oldCoverage);
 
     // Taro: only a repeated close LOS check counts as a watched crossing.
     // Earlier possible positions are kept as seeds, so a newly watched lane
     // cannot erase the far side after the contact could have crossed it.
-    const auto preview = EstimatePursuitReach(lastSeen, level, movementBudget, pursuitMaxTiles,
-        nullptr, &loss.possible, nullptr, nullptr, nullptr, soldier);
     std::unordered_map<INT32, bool> currentWatch;
     std::unordered_map<INT32, bool> crossings;
     std::unordered_map<unsigned, unsigned> watchedBy;
-    for (const auto& entry : preview)
+    constexpr int watchRadius = 8;
+    for (auto* watcher : watchers)
     {
-        const INT32 grid = entry.second;
-        for (auto* watcher : watchers)
+        const int x = watcher->sGridNo % WORLD_COLS;
+        const int y = watcher->sGridNo / WORLD_COLS;
+        for (int row = max(0, y - watchRadius); row <= min(WORLD_ROWS - 1, y + watchRadius); ++row)
         {
-            if (PythSpacesAway(watcher->sGridNo, grid) > 8 ||
-                !SoldierToVirtualSoldierLineOfSightTest(watcher, grid, level,
-                    ANIM_PRONE, TRUE, watcher->ubDirection))
-                continue;
-            currentWatch[grid] = true;
-            if (loss.watched.count(grid))
-                crossings[grid] = true;
-            ++watchedBy[watcher->ubID.i];
+            for (int col = max(0, x - watchRadius); col <= min(WORLD_COLS - 1, x + watchRadius); ++col)
+            {
+                const INT32 grid = row * WORLD_COLS + col;
+                if (PythSpacesAway(watcher->sGridNo, grid) > watchRadius ||
+                    !SoldierToVirtualSoldierLineOfSightTest(watcher, grid, level,
+                        ANIM_PRONE, TRUE, watcher->ubDirection))
+                    continue;
+                currentWatch[grid] = true;
+                if (loss.watched.count(grid))
+                    crossings[grid] = true;
+                ++watchedBy[watcher->ubID.i];
+            }
         }
     }
     for (auto* watcher : watchers)
@@ -2618,19 +2642,21 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 contactId, static_cast<unsigned>(watcher->ubID.i), watcher->sGridNo, watchedBy[watcher->ubID.i]);
     }
     loss.watched = std::move(currentWatch);
-    if (nextTurn > loss.expandedTurns)
+    const bool grow = nextTurn > area.expandedTurns;
+    if (grow)
     {
-        loss.possible = EstimatePursuitReach(lastSeen, level, movementBudget, pursuitMaxTiles,
-            nullptr, &loss.possible, &crossings, &blockedEdges, &watchedEdges, soldier);
-        loss.expandedTurns = nextTurn;
+        area.possible = EstimatePursuitReach(lastSeen, level, movementBudget, pursuitMaxTiles,
+            nullptr, &area.possible, &crossings, &blockedEdges, &watchedEdges, soldier);
+        area.expandedTurns = nextTurn;
     }
-    const auto& reachable = loss.possible;
+    const auto& reachable = area.possible;
     TraceAIDecision(soldier, "PURSUIT_GROWTH",
-        "contact=%d step=%u due=%u blockedEdges=%u watchedTiles=%u watchedEdges=%u",
-        contactId, loss.expandedTurns, dueTurns, blockedEdges,
+        "contact=%d step=%u due=%u cached=%d blockedEdges=%u watchedTiles=%u watchedEdges=%u",
+        contactId, area.expandedTurns, dueTurns, static_cast<int>(!grow), blockedEdges,
         static_cast<unsigned>(crossings.size()), watchedEdges);
 
-    std::vector<INT32> unseen;
+    std::vector<INT32> unseenByBand[pursuitMaxTurns];
+    unsigned unseenCount = 0;
     for (const auto& entry : reachable)
     {
         // Taro: retain observations of tiles the soldier has actually looked at.
@@ -2641,8 +2667,62 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 ANIM_PRONE, TRUE, soldier->ubDirection)))
             loss.inspected[entry.second] = true;
         if (!loss.inspected.count(entry.second))
-            unseen.push_back(entry.second);
+        {
+            const int band = max(0, entry.first - 1) / (pursuitRunTilesPerTurn * 2);
+            unseenByBand[band].push_back(entry.second);
+            ++unseenCount;
+        }
     }
+
+    // Taro: fill the innermost unfinished band first, choosing the soldier
+    // closest to its unseen tiles. Then assign the next band to another soldier.
+    unsigned assignedBand = pursuitMaxTurns;
+    for (unsigned band = 0; band < pursuitMaxTurns; ++band)
+    {
+        const auto& tiles = unseenByBand[band];
+        if (tiles.empty())
+            continue;
+
+        auto closest = searchers.end();
+        std::pair<int, unsigned> best{(std::numeric_limits<int>::max)(), 0};
+        for (auto candidate = searchers.begin(); candidate != searchers.end(); ++candidate)
+        {
+            int distance = (std::numeric_limits<int>::max)();
+            for (const INT32 grid : tiles)
+                distance = min(distance, PythSpacesAway((*candidate)->sGridNo, grid));
+            const std::pair<int, unsigned> rank{distance, (*candidate)->ubID.i};
+            if (rank < best)
+            {
+                best = rank;
+                closest = candidate;
+            }
+        }
+        if (closest == searchers.end())
+            continue;
+        if (*closest == soldier)
+        {
+            assignedBand = band;
+            break;
+        }
+        searchers.erase(closest);
+    }
+    if (assignedBand == pursuitMaxTurns && unseenCount > 0)
+    {
+        // Taro: extra searchers can help whichever unfinished band is nearest.
+        int nearest = (std::numeric_limits<int>::max)();
+        for (unsigned band = 0; band < pursuitMaxTurns; ++band)
+            for (const INT32 grid : unseenByBand[band])
+            {
+                const int distance = PythSpacesAway(soldier->sGridNo, grid);
+                if (distance < nearest)
+                {
+                    nearest = distance;
+                    assignedBand = band;
+                }
+            }
+    }
+    const std::vector<INT32> noTiles;
+    const auto& unseen = assignedBand < pursuitMaxTurns ? unseenByBand[assignedBand] : noTiles;
 
     const auto observationStops = EstimatePursuitReach(soldier->sGridNo,
         soldier->pathing.bLevel, lookBudget, realTime ? 48 : 160, soldier);
@@ -2655,18 +2735,43 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     bool bestSupport = false;
     // Taro: sample large areas for stop ranking. Coverage still checks the full area.
     const size_t sampleStride = max(static_cast<size_t>(1), (unseen.size() + 255) / 256);
+    // Taro: give nearby rooms their own sample so open ground does not
+    // dominate observation scoring by sheer tile count.
+    std::vector<std::pair<INT32, bool>> samples;
+    unsigned roomSamples = 0;
+    for (size_t index = 0; index < unseen.size(); ++index)
+    {
+        const INT32 grid = unseen[index];
+        const bool nearbyRoom = level == 0 && PythSpacesAway(lastSeen, grid) <= pursuitRunTilesPerTurn &&
+            InARoom(grid, nullptr);
+        if (nearbyRoom && roomSamples < 64)
+        {
+            samples.emplace_back(grid, true);
+            ++roomSamples;
+        }
+        else if (index % sampleStride == 0)
+            samples.emplace_back(grid, nearbyRoom);
+    }
     for (const auto& stop : observationStops)
     {
         int gain = 0;
+        int roomGain = 0;
         INT32 revealed = NOWHERE;
-        for (size_t index = 0; index < unseen.size(); index += sampleStride)
+        INT32 revealedRoom = NOWHERE;
+        for (const auto& sample : samples)
         {
-            const INT32 grid = unseen[index];
+            const INT32 grid = sample.first;
             if (LocationToLocationLineOfSightTest(stop.second, soldier->pathing.bLevel,
                 grid, level, TRUE, sightRange, CROUCHED_LOS_POS, PRONE_LOS_POS))
             {
                 if (revealed == NOWHERE)
                     revealed = grid;
+                if (sample.second)
+                {
+                    if (revealedRoom == NOWHERE)
+                        revealedRoom = grid;
+                    ++roomGain;
+                }
                 ++gain;
             }
         }
@@ -2683,12 +2788,12 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 LocationToLocationLineOfSightTest(allyGrid, soldier->pathing.bLevel, stop.second,
                     soldier->pathing.bLevel, TRUE, sightRange, STANDING_LOS_POS, CROUCHED_LOS_POS);
         });
-        const int score = gain * 4 - stop.first - overlap + (support ? 8 : 0);
+        const int score = gain * 4 + roomGain * 8 - stop.first - overlap + (support ? 8 : 0);
         if (score > bestScore)
         {
             bestScore = score;
             bestStop = stop.second;
-            firstRevealed = revealed;
+            firstRevealed = revealedRoom != NOWHERE ? revealedRoom : revealed;
             bestAP = stop.first;
             bestGain = gain;
             bestSupport = support;
@@ -2696,20 +2801,25 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     }
     loss.proposedStop = bestStop;
     loss.lookAt = firstRevealed;
-    TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u stop=%d supported=%d",
-        contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()), bestStop, static_cast<int>(bestSupport));
+    TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u band=%u bandUnseen=%u stop=%d supported=%d",
+        contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()),
+        assignedBand < pursuitMaxTurns ? assignedBand + 1 : 0, static_cast<unsigned>(unseen.size()),
+        bestStop, static_cast<int>(bestSupport));
 
     TraceAIDecision(soldier, "PURSUIT_ESTIMATE",
         "mode=%s contact=%d lastSeen=%d level=%d age=%d elapsedMs=%u movementBudget=%d reachable=%u inspected=%u unseen=%u capped=%d",
         realTime ? "realtime" : "turnbased", contactId, lastSeen, level, age, loss.elapsedRealTime, movementBudget,
         static_cast<unsigned>(reachable.size()),
-        static_cast<unsigned>(reachable.size() - unseen.size()), static_cast<unsigned>(unseen.size()),
+        static_cast<unsigned>(reachable.size() - unseenCount), unseenCount,
         static_cast<int>(movementBudget == pursuitMaxMovementCost));
     TraceAIDecision(soldier, "PURSUIT_LOOK",
-        "contact=%d stop=%d estimatedMoveAP=%d lookBudget=%d newlyVisible=%d sampleTile=%d stopsChecked=%u sampleStride=%u",
+        "contact=%d stop=%d estimatedMoveAP=%d lookBudget=%d newlyVisible=%d sampleTile=%d stopsChecked=%u sampleStride=%u roomSamples=%u",
         contactId, bestStop, bestAP, lookBudget, bestGain, firstRevealed,
-        static_cast<unsigned>(observationStops.size()), static_cast<unsigned>(sampleStride));
-    return unseen.empty() && loss.expandedTurns >= dueTurns;
+        static_cast<unsigned>(observationStops.size()), static_cast<unsigned>(sampleStride), roomSamples);
+    // Taro: hand off once almost all of the due area has been checked.
+    const auto inspectedCount = reachable.size() - unseenCount;
+    return !reachable.empty() && area.expandedTurns >= dueTurns &&
+        inspectedCount * 100 >= reachable.size() * pursuitCoverageTarget;
 }
 
 void AIRecordPursuitLoss(SOLDIERTYPE* soldier, SoldierID target, INT32 lastSeen, INT8 level)
@@ -2759,7 +2869,7 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
                 TileIsOutOfBounds(ally->sGridNo) || PythSpacesAway(soldier->sGridNo, ally->sGridNo) > 12)
                 continue;
             const auto& shared = pursuitLosses[ally->ubID.i];
-            if (!shared.searching || shared.searched || shared.location.sectorX != gWorldSectorX ||
+            if (!shared.searching || shared.Searched() || shared.location.sectorX != gWorldSectorX ||
                 shared.location.sectorY != gWorldSectorY || shared.location.sectorZ != gbWorldSectorZ)
                 continue;
             if (HasVisiblePursuitContact(soldier))
@@ -2767,8 +2877,7 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
             loss.location = shared.location;
             loss.level = shared.level;
             loss.elapsedRealTime = shared.elapsedRealTime;
-            loss.expandedTurns = shared.expandedTurns;
-            loss.possible = shared.possible;
+            loss.area = shared.area;
             loss.watched = shared.watched;
             loss.sampledAt = GetJA2Clock();
             loss.realTime = realTime;
@@ -2779,7 +2888,7 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
         }
     }
     const auto& location = loss.location;
-    if (loss.searched || TileIsOutOfBounds(location.grid) || location.sectorX != gWorldSectorX ||
+    if (loss.Searched() || TileIsOutOfBounds(location.grid) || location.sectorX != gWorldSectorX ||
         location.sectorY != gWorldSectorY || location.sectorZ != gbWorldSectorZ ||
         TileIsOutOfBounds(soldier->sGridNo) || soldier->pathing.bLevel < 0 || soldier->pathing.bLevel > 1)
         return;
@@ -2811,6 +2920,25 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
             location.threat, location.grid, arrived ? "arrived" : "sightline");
     }
 
+    if (!loss.area)
+    {
+        // Taro: independently recorded losses can share a map when they
+        // describe the same contact, origin, level, sector and loss turn.
+        for (const auto& other : pursuitLosses)
+        {
+            const auto& lead = other.location;
+            if (other.area && lead.grid == location.grid && lead.threat == location.threat &&
+                other.level == loss.level && lead.turn == location.turn && lead.sectorX == location.sectorX &&
+                lead.sectorY == location.sectorY && lead.sectorZ == location.sectorZ)
+            {
+                loss.area = other.area;
+                break;
+            }
+        }
+        if (!loss.area)
+            loss.area = std::make_shared<PursuitArea>();
+    }
+
     const int age = static_cast<int>(min(pursuitMaxTurns, enemyMovementTurn - location.turn));
     // Taro: use the interval only to limit diagnostic work. It never expires pursuit.
     const int bucket = realTime ? static_cast<int>(loss.elapsedRealTime / 2000) : age;
@@ -2820,7 +2948,7 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
             loss.lastDirection == soldier->ubDirection;
         const unsigned dueTurns = min(pursuitMaxTurns,
             1u + static_cast<unsigned>(age) + loss.elapsedRealTime / 4000);
-        if ((loss.loggedBucket == bucket && unchangedView && loss.expandedTurns >= dueTurns) ||
+        if ((loss.loggedBucket == bucket && unchangedView && loss.area->expandedTurns >= dueTurns) ||
             (now - loss.estimatedAt < (realTime ? 2000u : 500u)))
             return;
     }
@@ -2830,9 +2958,9 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
     loss.lastDirection = soldier->ubDirection;
     if (TracePursuitEstimate(soldier, loss, age))
     {
-        TraceAIDecision(soldier, "PURSUIT_PHASE", "status=searched contact=%d next=patrol",
-            location.threat);
-        loss.searched = true;
+        TraceAIDecision(soldier, "PURSUIT_PHASE", "status=searched contact=%d coverageTarget=%u next=patrol",
+            location.threat, pursuitCoverageTarget);
+        loss.area->searched = true;
     }
 }
 
@@ -2849,7 +2977,7 @@ void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level)
     const bool sameSector = location.sectorX == gWorldSectorX && location.sectorY == gWorldSectorY &&
         location.sectorZ == gbWorldSectorZ;
     if (sameSector && !TileIsOutOfBounds(location.grid) &&
-        (!loss.searched || (location.grid == grid && loss.level == level)))
+        (!loss.Searched() || (location.grid == grid && loss.level == level)))
         return;
 
     const bool arrived = soldier->sGridNo == grid && soldier->pathing.bLevel == level;
@@ -2875,7 +3003,7 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
 
     const auto& loss = pursuitLosses[soldier->ubID.i];
     const auto& lead = loss.location;
-    if (!loss.searching || loss.searched || loss.realTime == gfTurnBasedAI ||
+    if (!loss.searching || loss.Searched() || loss.realTime == gfTurnBasedAI ||
         lead.sectorX != gWorldSectorX || lead.sectorY != gWorldSectorY || lead.sectorZ != gbWorldSectorZ ||
         TileIsOutOfBounds(loss.proposedStop) || HasVisiblePursuitContact(soldier))
         return AI_ACTION_NONE;
@@ -3633,11 +3761,16 @@ void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* 
 void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     INT32 targetGrid, INT8 targetLevel, INT8 previous)
 {
-    if (observer->ubID.i < TOTAL_SOLDIERS)
+    // Taro: reacquisition supersedes the shared estimate for this contact.
+    if (observer->bTeam == ENEMY_TEAM)
     {
-        auto& loss = pursuitLosses[observer->ubID.i];
-        if (loss.location.threat == static_cast<INT32>(target.i))
-            loss = {};
+        for (auto& loss : pursuitLosses)
+        {
+            const auto& lead = loss.location;
+            if (lead.threat == static_cast<INT32>(target.i) && lead.sectorX == gWorldSectorX &&
+                lead.sectorY == gWorldSectorY && lead.sectorZ == gbWorldSectorZ)
+                loss = {};
+        }
     }
     if (std::FILE* file = OpenAITraceForSoldier(observer->ubID.i))
     {
