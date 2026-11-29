@@ -258,6 +258,15 @@ namespace
     BuddyTeam buddyTeams[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
     RecentCoverExit pursuitDiagnostics[TOTAL_SOLDIERS];
+    // Taro: keep a recent loss through the turn-based to real-time transition.
+    struct PursuitLoss
+    {
+        RecentCoverExit location;
+        INT8 level = -1;
+        UINT32 lostAt = 0;
+        int loggedBucket = -1;
+    };
+    PursuitLoss pursuitLosses[TOTAL_SOLDIERS];
     // Taro: keep the preceding tile of an interrupted advance for the next combat decision.
     RecentCoverExit interruptedAdvanceSteps[TOTAL_SOLDIERS];
     // Taro: remember where to face after falling back from an interrupted advance.
@@ -2471,18 +2480,23 @@ static std::vector<std::pair<int, INT32>> EstimatePursuitReach(INT32 origin, INT
 
 // Taro: distinguish current observation from evidence that a route was watched earlier.
 // Geometric LOS only lowers a tile's priority here, since camouflaged targets can go unseen.
-static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 level, int age, unsigned contactId)
+static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 level, int age, unsigned contactId,
+    int elapsedMs = -1)
 {
-    if (!AITraceDecisionId(soldier->ubID.i))
+    const bool realTime = elapsedMs >= 0;
+    if (!realTime && !AITraceDecisionId(soldier->ubID.i))
         return;
     auto& diagnostic = pursuitDiagnostics[soldier->ubID.i];
-    if (diagnostic.grid == lastSeen && diagnostic.threat == static_cast<INT32>(contactId) &&
+    if (!realTime && diagnostic.grid == lastSeen && diagnostic.threat == static_cast<INT32>(contactId) &&
         diagnostic.turn == enemyMovementTurn && IsRecentCoverRecord(diagnostic))
         return;
     diagnostic = {lastSeen, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ,
         static_cast<INT32>(contactId)};
 
-    const int movementBudget = 16 + age * 12;
+    // Taro: real time uses a provisional three tiles per second plus a short
+    // initial allowance. Look stops use a nominal AP horizon, not current RT AP.
+    const int movementBudget = realTime ? min(64, 8 + elapsedMs * 6 / 1000) : 16 + age * 12;
+    const int lookBudget = realTime ? 48 : soldier->bActionPoints;
     const auto reachable = EstimatePursuitReach(lastSeen, level, movementBudget, 768);
     std::vector<INT32> unseen;
     for (const auto& entry : reachable)
@@ -2493,7 +2507,7 @@ static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 leve
     }
 
     const auto observationStops = EstimatePursuitReach(soldier->sGridNo,
-        soldier->pathing.bLevel, soldier->bActionPoints, 160, soldier);
+        soldier->pathing.bLevel, lookBudget, realTime ? 48 : 160, soldier);
     const int sightRange = MaxNormalDistanceVisible();
     INT32 bestStop = NOWHERE;
     INT32 firstRevealed = NOWHERE;
@@ -2526,13 +2540,53 @@ static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 leve
     }
 
     TraceAIDecision(soldier, "PURSUIT_ESTIMATE",
-        "contact=%u lastSeen=%d level=%d age=%d movementBudget=%d reachable=%u currentLOS=%u unseen=%u capped=%d",
-        contactId, lastSeen, level, age, movementBudget, static_cast<unsigned>(reachable.size()),
+        "mode=%s contact=%u lastSeen=%d level=%d age=%d elapsedMs=%d movementBudget=%d reachable=%u currentLOS=%u unseen=%u capped=%d",
+        realTime ? "realtime" : "turnbased", contactId, lastSeen, level, age, elapsedMs, movementBudget,
+        static_cast<unsigned>(reachable.size()),
         static_cast<unsigned>(reachable.size() - unseen.size()), static_cast<unsigned>(unseen.size()),
         static_cast<int>(reachable.size() == 768));
     TraceAIDecision(soldier, "PURSUIT_LOOK",
-        "contact=%u stop=%d estimatedMoveAP=%d newlyVisible=%d sampleTile=%d stopsChecked=%u",
-        contactId, bestStop, bestAP, bestGain, firstRevealed, static_cast<unsigned>(observationStops.size()));
+        "contact=%u stop=%d estimatedMoveAP=%d lookBudget=%d newlyVisible=%d sampleTile=%d stopsChecked=%u",
+        contactId, bestStop, bestAP, lookBudget, bestGain, firstRevealed, static_cast<unsigned>(observationStops.size()));
+}
+
+void AIRecordPursuitLoss(SOLDIERTYPE* soldier, SoldierID target, INT32 lastSeen, INT8 level)
+{
+    if (soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
+        soldier->ubID.i >= TOTAL_SOLDIERS || target.i >= TOTAL_SOLDIERS ||
+        TileIsOutOfBounds(lastSeen) || level < 0 || level > 1)
+        return;
+
+    pursuitLosses[soldier->ubID.i] = {{lastSeen, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ,
+        static_cast<INT32>(target.i)}, level, GetJA2Clock()};
+    TraceAIDecision(soldier, "PURSUIT_LOST", "contact=%u lastSeen=%d level=%d",
+        static_cast<unsigned>(target.i), lastSeen, level);
+}
+
+static void TraceRealTimePursuit(SOLDIERTYPE* soldier)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS || soldier->bTeam != ENEMY_TEAM ||
+        (AITraceSoldier() != TraceAllSoldiers && AITraceSoldier() != static_cast<int>(soldier->ubID.i)))
+        return;
+    auto& loss = pursuitLosses[soldier->ubID.i];
+    const auto& location = loss.location;
+    if (TileIsOutOfBounds(location.grid) || location.sectorX != gWorldSectorX ||
+        location.sectorY != gWorldSectorY || location.sectorZ != gbWorldSectorZ ||
+        TileIsOutOfBounds(soldier->sGridNo) || soldier->pathing.bLevel < 0 || soldier->pathing.bLevel > 1)
+        return;
+
+    const UINT32 elapsed = GetJA2Clock() - loss.lostAt;
+    if (elapsed > 12000)
+    {
+        loss = {};
+        return;
+    }
+    const int bucket = elapsed / 4000;
+    if (bucket == loss.loggedBucket)
+        return;
+    loss.loggedBucket = bucket;
+    TracePursuitEstimate(soldier, location.grid, loss.level, -1,
+        static_cast<unsigned>(location.threat), static_cast<int>(elapsed));
 }
 
 // Taro: try one local contact check before red alert gives up and patrols.
@@ -3271,6 +3325,12 @@ void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* 
 void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     INT32 targetGrid, INT8 targetLevel, INT8 previous)
 {
+    if (observer->ubID.i < TOTAL_SOLDIERS)
+    {
+        auto& loss = pursuitLosses[observer->ubID.i];
+        if (loss.location.threat == static_cast<INT32>(target.i))
+            loss = {};
+    }
     if (std::FILE* file = OpenAITraceForSoldier(observer->ubID.i))
     {
         std::fprintf(file, "JA2 AI SIGHT id=%u grid=%d level=%d ap=%d action=%d data=%d target=%u targetGrid=%d targetLevel=%d previous=%d newSituation=%d",
@@ -3298,6 +3358,8 @@ void TraceAILoadedSave(int slot)
         attempt = {};
     for (auto& diagnostic : pursuitDiagnostics)
         diagnostic = {};
+    for (auto& loss : pursuitLosses)
+        loss = {};
     for (auto& detour : recentCautiousDetours)
         detour = {};
     for (auto& plan : plannedFiringMoves)
@@ -3859,7 +3921,10 @@ void HandleSoldierAI( SOLDIERTYPE *pSoldier ) // FIXME - this function is named 
         if(gfTurnBasedAI)
             TurnBasedHandleNPCAI(pSoldier);
         else
+        {
+            TraceRealTimePursuit(pSoldier);
             RTHandleAI( pSoldier );
+        }
 	}
 	else
 	{

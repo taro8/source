@@ -236,6 +236,7 @@ inline int AIPathExposureCost(int streak, int visibleContacts)
 	return cost < maxTileExposureCost ? cost : maxTileExposureCost;
 }
 
+void AIRecordPursuitLoss(SOLDIERTYPE* soldier, SoldierID target, INT32 lastSeen, INT8 level);
 void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     INT32 targetGrid, INT8 targetLevel, INT8 previous);
 

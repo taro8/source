@@ -1806,6 +1806,12 @@ void HandleManNoLongerSeen( SOLDIERTYPE * pSoldier, SOLDIERTYPE * pOpponent, INT
 
 	*pPersOL = SEEN_THIS_TURN;
 
+	// Taro: seed pursuit from the preserved sighting, independent of AI mode.
+	if (pSoldier->ubID.i < TOTAL_SOLDIERS && pOpponent->ubID.i < TOTAL_SOLDIERS &&
+		pSoldier->bSide != pOpponent->bSide && !CONSIDERED_NEUTRAL(pSoldier, pOpponent))
+		AIRecordPursuitLoss(pSoldier, pOpponent->ubID,
+			gsLastKnownOppLoc[pSoldier->ubID][pOpponent->ubID], gbLastKnownOppLevel[pSoldier->ubID][pOpponent->ubID]);
+
 	if ( (pSoldier->ubCivilianGroup == KINGPIN_CIV_GROUP) && (pOpponent->bTeam == gbPlayerNum ) )
 	{
 		//DBrot: More Rooms
