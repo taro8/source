@@ -2557,6 +2557,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     std::vector<INT32> alliedPositions;
     std::vector<SOLDIERTYPE*> watchers{soldier};
     unsigned partners = 0;
+    constexpr int pursuitGuardRange = 24;
     const auto oldCoverage = loss.inspected.size();
     for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
     {
@@ -2565,6 +2566,11 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
             !ally->bActive || !ally->bInSector || ally->stats.bLife < OKLIFE ||
             ally->bTeam != soldier->bTeam || ally->bSide != soldier->bSide)
             continue;
+        // Taro: an ally guarding an exit contributes vision even when
+        // another soldier owns the pursuit and the guard never joins it.
+        if (!ally->bBlindedCounter && !ally->bCollapsed && !TileIsOutOfBounds(ally->sGridNo) &&
+            PythSpacesAway(ally->sGridNo, lastSeen) <= pursuitGuardRange)
+            watchers.push_back(ally);
         const auto& other = pursuitLosses[ally->ubID.i];
         const auto& lead = other.location;
         if (!other.searching || lead.grid != lastSeen || other.level != level ||
@@ -2574,8 +2580,6 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
             continue;
         loss.inspected.insert(other.inspected.begin(), other.inspected.end());
         ++partners;
-        if (!ally->bBlindedCounter && !ally->bCollapsed && !TileIsOutOfBounds(ally->sGridNo))
-            watchers.push_back(ally);
         if (!other.searched && !TileIsOutOfBounds(other.proposedStop))
             alliedStops.push_back(other.proposedStop);
         if (ally->pathing.bLevel == soldier->pathing.bLevel && !TileIsOutOfBounds(ally->sGridNo))
@@ -2590,6 +2594,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         nullptr, &loss.possible, nullptr, nullptr, nullptr, soldier);
     std::unordered_map<INT32, bool> currentWatch;
     std::unordered_map<INT32, bool> crossings;
+    std::unordered_map<unsigned, unsigned> watchedBy;
     for (const auto& entry : preview)
     {
         const INT32 grid = entry.second;
@@ -2602,8 +2607,14 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
             currentWatch[grid] = true;
             if (loss.watched.count(grid))
                 crossings[grid] = true;
-            break;
+            ++watchedBy[watcher->ubID.i];
         }
+    }
+    for (auto* watcher : watchers)
+    {
+        if (watcher != soldier)
+            TraceAIDecision(soldier, "PURSUIT_GUARD", "contact=%d guard=%u grid=%d watchedTiles=%u",
+                contactId, static_cast<unsigned>(watcher->ubID.i), watcher->sGridNo, watchedBy[watcher->ubID.i]);
     }
     loss.watched = std::move(currentWatch);
     if (nextTurn > loss.expandedTurns)
