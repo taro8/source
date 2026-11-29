@@ -2624,7 +2624,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 const INT32 grid = row * WORLD_COLS + col;
                 if (PythSpacesAway(watcher->sGridNo, grid) > watchRadius ||
                     !SoldierToVirtualSoldierLineOfSightTest(watcher, grid, level,
-                        ANIM_PRONE, TRUE, watcher->ubDirection))
+                        ANIM_PRONE, TRUE, CALC_FROM_WANTED_DIR))
                     continue;
                 currentWatch[grid] = true;
                 // Taro: never use a late observation to cut a historical band.
@@ -2663,8 +2663,9 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         // A prone target is the more conservative geometric coverage test.
         // Taro: count the nearby guards' actual sight checks as well as the searcher's.
         if (!loss.inspected.count(entry.second) &&
-            (loss.watched.count(entry.second) || SoldierToVirtualSoldierLineOfSightTest(soldier, entry.second, level,
-                ANIM_PRONE, TRUE, soldier->ubDirection)))
+            ((entry.second == soldier->sGridNo && level == soldier->pathing.bLevel) ||
+                loss.watched.count(entry.second) || SoldierToVirtualSoldierLineOfSightTest(soldier, entry.second, level,
+                ANIM_PRONE, TRUE, CALC_FROM_WANTED_DIR)))
             loss.inspected[entry.second] = true;
         if (!loss.inspected.count(entry.second))
         {
@@ -2740,19 +2741,45 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         if (stop.second == lastSeen && stop.second != soldier->sGridNo &&
             soldier->pathing.bLevel == level)
             continue;
-        int gain = 0;
-        INT32 revealed = NOWHERE;
+        // Taro: rank a single facing at a time. Close unchecked ground
+        // outweighs a broad view of more distant tiles.
+        int facingValue[NUM_WORLD_DIRECTIONS] = {};
+        int facingGain[NUM_WORLD_DIRECTIONS] = {};
+        INT32 facingTarget[NUM_WORLD_DIRECTIONS];
+        std::fill_n(facingTarget, NUM_WORLD_DIRECTIONS, NOWHERE);
         for (size_t index = 0; index < unseen.size(); index += sampleStride)
         {
             const INT32 grid = unseen[index];
-            if (LocationToLocationLineOfSightTest(stop.second, soldier->pathing.bLevel,
+            const int distance = PythSpacesAway(stop.second, grid);
+            if (distance > pursuitRunTilesPerTurn)
+                continue;
+            if (stop.second == grid && soldier->pathing.bLevel == level)
+            {
+                for (int direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
+                {
+                    facingValue[direction] += 16;
+                    ++facingGain[direction];
+                }
+            }
+            else if (LocationToLocationLineOfSightTest(stop.second, soldier->pathing.bLevel,
                 grid, level, TRUE, sightRange, CROUCHED_LOS_POS, PRONE_LOS_POS))
             {
-                if (revealed == NOWHERE)
-                    revealed = grid;
-                ++gain;
+                const UINT8 direction = AIDirection(stop.second, grid);
+                if (direction >= NUM_WORLD_DIRECTIONS)
+                    continue;
+                if (facingTarget[direction] == NOWHERE)
+                    facingTarget[direction] = grid;
+                facingValue[direction] += distance <= 4 ? 12 : distance <= 8 ? 6 : 2;
+                ++facingGain[direction];
             }
         }
+
+        int chosenFacing = 0;
+        for (int direction = 1; direction < NUM_WORLD_DIRECTIONS; ++direction)
+            if (facingValue[direction] > facingValue[chosenFacing])
+                chosenFacing = direction;
+        const int gain = facingGain[chosenFacing];
+        const INT32 revealed = facingTarget[chosenFacing];
         if (gain == 0)
             continue;
         // Taro: favor a different sightline while retaining visual support
@@ -2766,7 +2793,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 LocationToLocationLineOfSightTest(allyGrid, soldier->pathing.bLevel, stop.second,
                     soldier->pathing.bLevel, TRUE, sightRange, STANDING_LOS_POS, CROUCHED_LOS_POS);
         });
-        const int score = gain * 4 - stop.first - overlap + (support ? 8 : 0);
+        const int score = facingValue[chosenFacing] - stop.first - overlap + (support ? 8 : 0);
         if (score > bestScore)
         {
             bestScore = score;
@@ -2892,7 +2919,7 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
     {
         const bool arrived = soldier->sGridNo == location.grid && soldier->pathing.bLevel == loss.level;
         if (!arrived && !SoldierToVirtualSoldierLineOfSightTest(soldier, location.grid, loss.level,
-            ANIM_CROUCH, TRUE, soldier->ubDirection))
+            ANIM_CROUCH, TRUE, CALC_FROM_WANTED_DIR))
             return;
         loss.searching = true;
         TraceAIDecision(soldier, "PURSUIT_PHASE", "status=started contact=%d expected=%d check=%s",
@@ -2961,7 +2988,7 @@ void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level)
 
     const bool arrived = soldier->sGridNo == grid && soldier->pathing.bLevel == level;
     if ((!arrived && !SoldierToVirtualSoldierLineOfSightTest(soldier, grid, level,
-        ANIM_CROUCH, TRUE, soldier->ubDirection)) || HasVisiblePursuitContact(soldier))
+        ANIM_CROUCH, TRUE, CALC_FROM_WANTED_DIR)) || HasVisiblePursuitContact(soldier))
         return;
 
     loss = {{grid, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ, -1}, level, GetJA2Clock()};
