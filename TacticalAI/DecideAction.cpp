@@ -4419,6 +4419,13 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 					AINameMessage(pSoldier,"couldn't SEEK...",1000);
 #endif
 					TraceAIDecision(pSoldier, "RED_OPTION", "option=seek status=rejected score=%d rule=seek_checks_failed", bSeekPts);
+					// Taro: recover if a rejected same-level Seek keeps us in place.
+					if (!fClimb)
+					{
+						const INT8 recovery = AITryUnstallSeek(pSoldier, sClosestDisturbance, disturbanceLevel);
+						if (recovery != AI_ACTION_NONE)
+							return recovery;
+					}
 					bSeekPts = -99;
 					DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"decideactionred: couldn't seek");
 				}

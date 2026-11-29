@@ -235,6 +235,26 @@ namespace
     unsigned traceTeamTurn = 0;
     unsigned enemyMovementTurn = 0;
 
+    // Taro: remember where a red-alert soldier first failed to act on a lead.
+    struct StalledSeek
+    {
+        INT32 grid = NOWHERE;
+        INT8 level = -1;
+        INT16 sectorX = 0;
+        INT16 sectorY = 0;
+        INT8 sectorZ = -1;
+        bool turnBased = false;
+        unsigned turn = 0;
+        UINT32 time = 0;
+    };
+    StalledSeek stalledSeeks[TOTAL_SOLDIERS];
+
+    bool SameStalledSeekPosition(const StalledSeek& stall, const SOLDIERTYPE* soldier)
+    {
+        return stall.grid == soldier->sGridNo && stall.level == soldier->pathing.bLevel &&
+            stall.sectorX == gWorldSectorX && stall.sectorY == gWorldSectorY && stall.sectorZ == gbWorldSectorZ;
+    }
+
     // Taro: stop a red-alert seek from immediately undoing an exposed cover retreat.
     struct RecentCoverExit
     {
@@ -3145,6 +3165,51 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
     return AI_ACTION_GET_CLOSER;
 }
 
+// Taro: after repeated rejection, let the normal pathfinder make one
+// same-level move toward the disturbance without the optional Seek rules.
+INT8 AITryUnstallSeek(SOLDIERTYPE* soldier, INT32 goal, INT8 level)
+{
+    if (is_networked || soldier->ubID.i >= TOTAL_SOLDIERS || soldier->bTeam != ENEMY_TEAM ||
+        !IS_MERC_BODY_TYPE(soldier) || soldier->IsZombie() || soldier->bCollapsed ||
+        soldier->aiData.bUnderFire || soldier->MercInWater() || soldier->ubQuoteActionID ||
+        soldier->aiData.bOrders == STATIONARY || soldier->aiData.bNextAction != AI_ACTION_NONE ||
+        !TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) ||
+        TileIsOutOfBounds(goal) || level != soldier->pathing.bLevel || HasVisiblePursuitContact(soldier))
+        return AI_ACTION_NONE;
+
+    auto& stall = stalledSeeks[soldier->ubID.i];
+    const UINT32 now = GetJA2Clock();
+    const auto restart = [&]()
+    {
+        stall = {soldier->sGridNo, soldier->pathing.bLevel, static_cast<INT16>(gWorldSectorX),
+            static_cast<INT16>(gWorldSectorY), static_cast<INT8>(gbWorldSectorZ),
+            gfTurnBasedAI != FALSE, enemyMovementTurn, now};
+    };
+    if (!SameStalledSeekPosition(stall, soldier) || stall.turnBased != (gfTurnBasedAI != FALSE))
+    {
+        restart();
+        return AI_ACTION_NONE;
+    }
+
+    constexpr unsigned stalledTurns = 2;
+    constexpr UINT32 stalledMs = 30000;
+    if (gfTurnBasedAI ? enemyMovementTurn - stall.turn < stalledTurns : now - stall.time < stalledMs)
+        return AI_ACTION_NONE;
+
+    const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, goal, GetAPsCrouch(soldier, TRUE),
+        AI_ACTION_GET_CLOSER, 0);
+    restart();
+    if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo || Water(stop, level) || InGas(soldier, stop))
+    {
+        TraceAIDecision(soldier, "SEEK_STALL", "status=blocked goal=%d stop=%d", goal, stop);
+        return AI_ACTION_NONE;
+    }
+    soldier->aiData.usActionData = stop;
+    TraceAIDecision(soldier, "SEEK_STALL", "status=move mode=%s goal=%d stop=%d",
+        gfTurnBasedAI ? "turnbased" : "realtime", goal, stop);
+    return AI_ACTION_GET_CLOSER;
+}
+
 // Taro: try one local contact check before red alert gives up and patrols.
 INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
 {
@@ -3892,6 +3957,8 @@ static void ResetTacticalAIState()
     routeVisibility.owner = nullptr;
     exposurePathSoldier = nullptr;
     enemyMovementTurn = 0;
+    for (auto& stall : stalledSeeks)
+        stall = {};
     advanceSectorX = 0;
     advanceSectorY = 0;
     advanceSectorZ = -1;
@@ -4687,6 +4754,10 @@ void HandleSoldierAI( SOLDIERTYPE *pSoldier ) // FIXME - this function is named 
 
 		gubAICounter++;
 
+        if (pSoldier->ubID.i < TOTAL_SOLDIERS && stalledSeeks[pSoldier->ubID.i].grid != NOWHERE &&
+            (pSoldier->aiData.bAlertStatus != STATUS_RED ||
+                !SameStalledSeekPosition(stalledSeeks[pSoldier->ubID.i], pSoldier)))
+            stalledSeeks[pSoldier->ubID.i] = {};
         TracePursuitUpdate(pSoldier, !gfTurnBasedAI);
         if(gfTurnBasedAI)
             TurnBasedHandleNPCAI(pSoldier);
