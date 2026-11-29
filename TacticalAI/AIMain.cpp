@@ -280,6 +280,7 @@ namespace
         INT32 lastObserverGrid = NOWHERE;
         UINT8 lastDirection = 0;
         INT32 proposedStop = NOWHERE;
+        INT32 lookAt = NOWHERE;
         unsigned expandedTurns = 0;
         std::vector<std::pair<int, INT32>> possible;
         std::unordered_map<INT32, bool> watched;
@@ -2634,8 +2635,10 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     {
         // Taro: retain observations of tiles the soldier has actually looked at.
         // A prone target is the more conservative geometric coverage test.
-        if (SoldierToVirtualSoldierLineOfSightTest(soldier, entry.second, level,
-            ANIM_PRONE, TRUE, soldier->ubDirection))
+        // Taro: count the nearby guards' actual sight checks as well as the searcher's.
+        if (!loss.inspected.count(entry.second) &&
+            (loss.watched.count(entry.second) || SoldierToVirtualSoldierLineOfSightTest(soldier, entry.second, level,
+                ANIM_PRONE, TRUE, soldier->ubDirection)))
             loss.inspected[entry.second] = true;
         if (!loss.inspected.count(entry.second))
             unseen.push_back(entry.second);
@@ -2692,6 +2695,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         }
     }
     loss.proposedStop = bestStop;
+    loss.lookAt = firstRevealed;
     TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u stop=%d supported=%d",
         contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()), bestStop, static_cast<int>(bestSupport));
 
@@ -2737,8 +2741,9 @@ static bool HasVisiblePursuitContact(SOLDIERTYPE* soldier)
 
 static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
 {
-    if (soldier->ubID.i >= TOTAL_SOLDIERS || soldier->bTeam != ENEMY_TEAM ||
-        (AITraceSoldier() != TraceAllSoldiers && AITraceSoldier() != static_cast<int>(soldier->ubID.i)))
+    if (is_networked || soldier->ubID.i >= TOTAL_SOLDIERS || soldier->bTeam != ENEMY_TEAM ||
+        !IS_MERC_BODY_TYPE(soldier) || soldier->IsZombie() || soldier->bCollapsed ||
+        soldier->bBlindedCounter || soldier->aiData.bAlertStatus < STATUS_RED)
         return;
     auto& loss = pursuitLosses[soldier->ubID.i];
     // Taro: a nearby ally can share an active lead with a soldier who
@@ -2834,9 +2839,9 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
 // Taro: a checked disturbance can start a search without identifying a contact.
 void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level)
 {
-    if (soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
-        !IS_MERC_BODY_TYPE(soldier) || TileIsOutOfBounds(grid) || level < 0 || level > 1 ||
-        (AITraceSoldier() != TraceAllSoldiers && AITraceSoldier() != static_cast<int>(soldier->ubID.i)))
+    if (is_networked || soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
+        !IS_MERC_BODY_TYPE(soldier) || soldier->IsZombie() || soldier->bCollapsed ||
+        soldier->bBlindedCounter || TileIsOutOfBounds(grid) || level < 0 || level > 1)
         return;
 
     auto& loss = pursuitLosses[soldier->ubID.i];
@@ -2855,6 +2860,57 @@ void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level)
     loss = {{grid, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ, -1}, level, GetJA2Clock()};
     loss.realTime = !gfTurnBasedAI;
     TracePursuitUpdate(soldier, !gfTurnBasedAI);
+}
+
+// Taro: pursue the search lead before selecting a generic red-alert patrol.
+INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
+{
+    if (is_networked || soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
+        !IS_MERC_BODY_TYPE(soldier) || soldier->IsZombie() || soldier->bCollapsed ||
+        soldier->bBlindedCounter || soldier->aiData.bUnderFire || soldier->MercInWater() ||
+        soldier->aiData.bOrders == STATIONARY || soldier->ubQuoteActionID ||
+        !TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) ||
+        soldier->aiData.bNextAction != AI_ACTION_NONE)
+        return AI_ACTION_NONE;
+
+    const auto& loss = pursuitLosses[soldier->ubID.i];
+    const auto& lead = loss.location;
+    if (!loss.searching || loss.searched || loss.realTime == gfTurnBasedAI ||
+        lead.sectorX != gWorldSectorX || lead.sectorY != gWorldSectorY || lead.sectorZ != gbWorldSectorZ ||
+        TileIsOutOfBounds(loss.proposedStop) || HasVisiblePursuitContact(soldier))
+        return AI_ACTION_NONE;
+
+    if (soldier->sGridNo == loss.proposedStop)
+    {
+        if (TileIsOutOfBounds(loss.lookAt) || loss.lookAt == soldier->sGridNo)
+            return AI_ACTION_NONE;
+        const UINT8 direction = GetDirectionFromGridNo(loss.lookAt, soldier);
+        const UINT8 stance = gAnimControl[soldier->usAnimState].ubEndHeight;
+        if (direction == soldier->ubDirection || !soldier->InternalIsValidStance(direction, stance) ||
+            (gfTurnBasedAI && GetAPsToLook(soldier) > soldier->bActionPoints))
+            return AI_ACTION_NONE;
+
+        soldier->aiData.usActionData = direction;
+        TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=look target=%d direction=%d",
+            loss.lookAt, direction);
+        return AI_ACTION_CHANGE_FACING;
+    }
+
+    if (!canMove)
+        return AI_ACTION_NONE;
+
+    // Use the normal movement entry point so path validation and new sightings
+    // can interrupt the search exactly as they do other AI movement.
+    const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, loss.proposedStop, 0,
+        AI_ACTION_GET_CLOSER, 0);
+    if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo)
+    {
+        TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=blocked stop=%d", loss.proposedStop);
+        return AI_ACTION_NONE;
+    }
+    soldier->aiData.usActionData = stop;
+    TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=move stop=%d goal=%d", stop, loss.proposedStop);
+    return AI_ACTION_GET_CLOSER;
 }
 
 // Taro: try one local contact check before red alert gives up and patrols.

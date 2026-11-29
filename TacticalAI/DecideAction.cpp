@@ -3845,6 +3845,9 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 		sClosestDisturbance = ClosestReachableDisturbance(pSoldier, &fClimb, &disturbanceLevel);
 		// Taro: check whether an empty disturbance can seed a pursuit.
 		AIObservePursuitDisturbance(pSoldier, sClosestDisturbance, disturbanceLevel);
+		const INT8 pursuitAction = AIChoosePursuitAction(pSoldier, ubCanMove);
+		if (pursuitAction != AI_ACTION_NONE)
+			return pursuitAction;
 		if (!fClimb)
 			SetAIRouteThreat(pSoldier, sClosestDisturbance, disturbanceLevel);
 
