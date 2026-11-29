@@ -357,10 +357,27 @@ UINT16 DetermineMovementMode( SOLDIERTYPE * pSoldier, INT8 bAction )
 		!pSoldier->aiData.bUnderFire && !pSoldier->MercInWater() && !pSoldier->bReverse)
 	{
 		const UINT8 stance = gAnimControl[pSoldier->usAnimState].ubEndHeight;
+		const auto flags = gAnimControl[pSoldier->usAnimState].uiFlags;
+		const bool ready = gGameExternalOptions.fAllowWalkingWithWeaponRaised &&
+			(flags & (ANIM_FIREREADY | ANIM_FIRE)) && pSoldier->inv[HANDPOS].exists() &&
+			Item[pSoldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
+			!ItemIsRocketLauncher(pSoldier->inv[HANDPOS].usItem);
 		if (stance == ANIM_STAND)
-			return WALKING;
+		{
+			if (!ready)
+				return WALKING;
+			if (pSoldier->IsValidSecondHandShot())
+				return WALKING_DUAL_RDY;
+			return (flags & ANIM_ALT_WEAPON_HOLDING) ? WALKING_ALTERNATIVE_RDY : WALKING_WEAPON_RDY;
+		}
 		if (stance == ANIM_CROUCH)
-			return SWATTING;
+		{
+			if (!ready)
+				return SWATTING;
+			if (pSoldier->IsValidSecondHandShot())
+				return CROUCHEDMOVE_DUAL_READY;
+			return ItemIsTwoHanded(pSoldier->inv[HANDPOS].usItem) ? CROUCHEDMOVE_RIFLE_READY : CROUCHEDMOVE_PISTOL_READY;
+		}
 	}
 
 	if (AIUsesStandingCombatMovement(pSoldier, bAction))
@@ -692,6 +709,10 @@ void NewDest(SOLDIERTYPE *pSoldier, INT32 usGridNo)
 	// Last parameter says whether to re-start the soldier's animation
 	// This should be done if buddy was paused for fNoApstofinishMove...
 	pSoldier->EVENT_InternalGetNewSoldierPath( usGridNo, pSoldier->usUIMovementMode , FALSE, pSoldier->flags.fNoAPToFinishMove );
+	if (pSoldier->aiData.bAction == AI_ACTION_GET_CLOSER && AIHasActivePursuit(pSoldier))
+		TraceAIDecision(pSoldier, "PURSUIT_MOVE_MODE", "stop=%d mode=%u animation=%u ready=%d",
+			usGridNo, static_cast<unsigned>(pSoldier->usUIMovementMode),
+			static_cast<unsigned>(pSoldier->usAnimState), static_cast<int>(WeaponReady(pSoldier)));
 }
 
 

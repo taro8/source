@@ -292,6 +292,7 @@ namespace
         UINT8 lastDirection = 0;
         INT32 proposedStop = NOWHERE;
         INT32 lookAt = NOWHERE;
+        INT32 activeApproach = NOWHERE;
         std::vector<INT32> approachTargets;
         std::shared_ptr<PursuitArea> area;
         unsigned watchRecordedAtTurn = pursuitMaxTurns;
@@ -2551,6 +2552,32 @@ static std::vector<std::pair<int, INT32>> EstimatePursuitReach(INT32 origin, INT
 
 // Taro: distinguish current observation from evidence that a route was watched earlier.
 // Geometric LOS only lowers a tile's priority here, since camouflaged targets can go unseen.
+// Taro: a live movement order reserves its destination and its search goal.
+static bool PursuitStopClaimed(const SOLDIERTYPE* soldier, const PursuitLoss& loss, INT32 grid,
+    bool skipInspected = false)
+{
+    if (!loss.area || TileIsOutOfBounds(grid))
+        return false;
+
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        const auto* ally = MercSlots[slot];
+        if (!ally || ally == soldier || ally->ubID.i >= TOTAL_SOLDIERS ||
+            !ally->bActive || !ally->bInSector || ally->stats.bLife < OKLIFE || ally->bCollapsed ||
+            ally->bTeam != soldier->bTeam || ally->pathing.bLevel != soldier->pathing.bLevel)
+            continue;
+        const auto& other = pursuitLosses[ally->ubID.i];
+        if (other.area != loss.area || !other.searching || other.Searched())
+            continue;
+        if (skipInspected && other.inspected.count(grid))
+            return true;
+        if (ally->aiData.bAction == AI_ACTION_GET_CLOSER &&
+            (ally->aiData.usActionData == grid || other.activeApproach == grid))
+            return true;
+    }
+    return false;
+}
+
 static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int age)
 {
     const auto& location = loss.location;
@@ -2684,8 +2711,8 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     const size_t sampleStride = max(static_cast<size_t>(1), (unseen.size() + 255) / 256);
     for (const auto& stop : observationStops)
     {
-        if (stop.second == lastSeen && stop.second != soldier->sGridNo &&
-            soldier->pathing.bLevel == level)
+        if ((stop.second == lastSeen && stop.second != soldier->sGridNo &&
+            soldier->pathing.bLevel == level) || PursuitStopClaimed(soldier, loss, stop.second))
             continue;
         // Taro: rank a single facing at a time. Close unchecked ground
         // outweighs a broad view of more distant tiles.
@@ -2765,7 +2792,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     loss.approachTargets.clear();
     // Taro: when local views cannot reveal unchecked ground, keep a few
     // unchecked destinations for the normal pathfinder to approach.
-    if (TileIsOutOfBounds(bestStop) && soldier->pathing.bLevel == level)
+    if (soldier->pathing.bLevel == level)
     {
         std::vector<std::pair<int, INT32>> approaches;
         for (const INT32 grid : unseen)
@@ -2991,7 +3018,7 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
         soldier->aiData.bNextAction != AI_ACTION_NONE)
         return AI_ACTION_NONE;
 
-    const auto& loss = pursuitLosses[soldier->ubID.i];
+    auto& loss = pursuitLosses[soldier->ubID.i];
     const auto& lead = loss.location;
     if (loss.Searched() || loss.realTime == gfTurnBasedAI || TileIsOutOfBounds(lead.grid) ||
         lead.sectorX != gWorldSectorX || lead.sectorY != gWorldSectorY || lead.sectorZ != gbWorldSectorZ ||
@@ -3062,17 +3089,21 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
         }
     }
 
-    if (TileIsOutOfBounds(loss.proposedStop))
+    if (TileIsOutOfBounds(loss.proposedStop) || PursuitStopClaimed(soldier, loss, loss.proposedStop))
     {
         if (!canMove || soldier->pathing.bLevel != loss.level)
             return AI_ACTION_NONE;
 
         for (const INT32 target : loss.approachTargets)
         {
+            if (loss.inspected.count(target) || PursuitStopClaimed(soldier, loss, target, true))
+                continue;
             const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, target, 0, AI_ACTION_GET_CLOSER, 0);
-            if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo || stop == lead.grid)
+            if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo || stop == lead.grid ||
+                PursuitStopClaimed(soldier, loss, stop))
                 continue;
 
+            loss.activeApproach = target;
             soldier->aiData.usActionData = stop;
             TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=approach_unchecked stop=%d goal=%d", stop, target);
             return AI_ACTION_GET_CLOSER;
@@ -3103,11 +3134,12 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
     // can interrupt the search exactly as they do other AI movement.
     const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, loss.proposedStop, 0,
         AI_ACTION_GET_CLOSER, 0);
-    if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo)
+    if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo || PursuitStopClaimed(soldier, loss, stop))
     {
         TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=blocked stop=%d", loss.proposedStop);
         return AI_ACTION_NONE;
     }
+    loss.activeApproach = loss.proposedStop;
     soldier->aiData.usActionData = stop;
     TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=move stop=%d goal=%d", stop, loss.proposedStop);
     return AI_ACTION_GET_CLOSER;
