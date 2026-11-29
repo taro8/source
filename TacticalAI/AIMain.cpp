@@ -2481,6 +2481,7 @@ static std::vector<std::pair<int, INT32>> EstimatePursuitReach(INT32 origin, INT
     std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> open;
     std::unordered_map<INT32, int> costs;
     std::vector<Entry> reachable;
+    const UINT16 moveMode = observer ? DetermineMovementMode(observer, AI_ACTION_GET_CLOSER) : RUNNING;
     if (prior && !prior->empty())
     {
         for (const auto& entry : *prior)
@@ -2535,8 +2536,8 @@ static std::vector<std::pair<int, INT32>> EstimatePursuitReach(INT32 origin, INT
                 continue;
             }
 
-            const int step = observer ? ActionPointCost(observer, next, direction, RUNNING,
-                grid == origin ? observer->usAnimState : RUNNING) : (direction % 2 == 0 ? 2 : 3);
+            const int step = observer ? ActionPointCost(observer, next, direction, moveMode,
+                grid == origin ? observer->usAnimState : moveMode) : (direction % 2 == 0 ? 2 : 3);
             const int cost = entry.first + step;
             const auto old = costs.find(next);
             if (step <= 0 || cost > budget || (old != costs.end() && old->second <= cost))
@@ -2678,6 +2679,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     int bestGain = 0;
     int bestScore = 0;
     bool bestSupport = false;
+    bool bestCover = false;
     // Taro: sample large areas for stop ranking. Coverage still checks the full area.
     const size_t sampleStride = max(static_cast<size_t>(1), (unseen.size() + 255) / 256);
     for (const auto& stop : observationStops)
@@ -2743,7 +2745,10 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 LocationToLocationLineOfSightTest(allyGrid, soldier->pathing.bLevel, stop.second,
                     soldier->pathing.bLevel, TRUE, sightRange, STANDING_LOS_POS, CROUCHED_LOS_POS);
         });
-        const int score = facingValue[chosenFacing] - stop.first - overlap + (support ? 8 : 0);
+        // Taro: favor a covered stop with teammate support when the view is comparable.
+        const bool cover = AnyCoverAtSpot(soldier, stop.second);
+        const int score = facingValue[chosenFacing] - stop.first - overlap +
+            (support ? 8 : 0) + (cover ? 12 : 0);
         if (score > bestScore)
         {
             bestScore = score;
@@ -2752,6 +2757,7 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
             bestAP = stop.first;
             bestGain = gain;
             bestSupport = support;
+            bestCover = cover;
         }
     }
     loss.proposedStop = bestStop;
@@ -2773,9 +2779,9 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         for (size_t index = 0; index < count; ++index)
             loss.approachTargets.push_back(approaches[index].second);
     }
-    TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u unseen=%u stop=%d supported=%d",
+    TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u unseen=%u stop=%d supported=%d cover=%d",
         contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()), unseenCount,
-        bestStop, static_cast<int>(bestSupport));
+        bestStop, static_cast<int>(bestSupport), static_cast<int>(bestCover));
 
     TraceAIDecision(soldier, "PURSUIT_ESTIMATE",
         "mode=%s contact=%d lastSeen=%d level=%d age=%d elapsedMs=%u movementBudget=%d reachable=%u inspected=%u unseen=%u capped=%d",
@@ -2962,6 +2968,18 @@ void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level)
     TracePursuitUpdate(soldier, !gfTurnBasedAI);
 }
 
+extern UINT16 PickSoldierReadyAnimation(SOLDIERTYPE* soldier, BOOLEAN endReady, BOOLEAN hipStance);
+
+bool AIHasActivePursuit(const SOLDIERTYPE* soldier)
+{
+    if (soldier->ubID.i >= TOTAL_SOLDIERS || soldier->bTeam != ENEMY_TEAM)
+        return false;
+    const auto& loss = pursuitLosses[soldier->ubID.i];
+    const auto& lead = loss.location;
+    return loss.searching && !loss.Searched() && lead.sectorX == gWorldSectorX &&
+        lead.sectorY == gWorldSectorY && lead.sectorZ == gbWorldSectorZ;
+}
+
 // Taro: pursue the search lead before selecting a generic red-alert patrol.
 INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
 {
@@ -3000,6 +3018,50 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
             lead.grid, direction);
         return AI_ACTION_CHANGE_FACING;
     }
+    // Taro: ready the weapon before moving into unchecked ground, when possible.
+    const bool hasMove = canMove && soldier->sGridNo != loss.proposedStop &&
+        (!TileIsOutOfBounds(loss.proposedStop) || !loss.approachTargets.empty());
+    if (hasMove && gGameExternalOptions.fAllowWalkingWithWeaponRaised &&
+        !WeaponReady(soldier) && soldier->aiData.bLastAction != AI_ACTION_RAISE_GUN &&
+        soldier->inv[HANDPOS].exists() && Item[soldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
+        !ItemIsRocketLauncher(soldier->inv[HANDPOS].usItem) && AIGunAmmo(soldier))
+    {
+        const UINT16 animation = PickSoldierReadyAnimation(soldier, FALSE, FALSE);
+        if (animation != INVALID_ANIMATION && (!gfTurnBasedAI ||
+            GetAPsToReadyWeapon(soldier, animation) + APBPConstants[AP_MINIMUM] <= soldier->bActionPoints))
+        {
+            soldier->aiData.usActionData = NOWHERE;
+            TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=ready_weapon");
+            return AI_ACTION_RAISE_GUN;
+        }
+    }
+
+    // Taro: in real time, a searcher already in cover can watch a nearby
+    // teammate's active leg. Release the hold as soon as that leg ends.
+    if (hasMove && !gfTurnBasedAI && loss.area && WeaponReady(soldier) &&
+        AIGunAmmo(soldier) && AnyCoverAtSpot(soldier, soldier->sGridNo))
+    {
+        for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+        {
+            const auto* ally = MercSlots[slot];
+            if (!ally || ally == soldier || ally->ubID.i >= TOTAL_SOLDIERS ||
+                ally->pathing.bLevel != soldier->pathing.bLevel ||
+                ally->aiData.bAction != AI_ACTION_GET_CLOSER || !ally->aiData.bActionInProgress ||
+                pursuitLosses[ally->ubID.i].area != loss.area)
+                continue;
+            const INT32 stop = ally->aiData.usActionData;
+            if (TileIsOutOfBounds(stop) || PythSpacesAway(soldier->sGridNo, stop) > 12 ||
+                !SoldierToVirtualSoldierLineOfSightTest(soldier, stop, soldier->pathing.bLevel,
+                    ANIM_STAND, TRUE, CALC_FROM_WANTED_DIR))
+                continue;
+
+            soldier->aiData.usActionData = 500;
+            TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=cover_buddy buddy=%u stop=%d",
+                static_cast<unsigned>(ally->ubID.i), stop);
+            return AI_ACTION_WAIT;
+        }
+    }
+
     if (TileIsOutOfBounds(loss.proposedStop))
     {
         if (!canMove || soldier->pathing.bLevel != loss.level)
@@ -3254,8 +3316,6 @@ static INT32 PredictCoverApproachTile(const SOLDIERTYPE* soldier, INT32 threat, 
     }
     return threat;
 }
-
-extern UINT16 PickSoldierReadyAnimation(SOLDIERTYPE* soldier, BOOLEAN endReady, BOOLEAN hipStance);
 
 // Taro: preserve the ready walk when resuming the approach from this cover.
 bool AIHasPreparedContactApproach(const SOLDIERTYPE* soldier)

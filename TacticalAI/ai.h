@@ -238,6 +238,7 @@ inline int AIPathExposureCost(int streak, int visibleContacts)
 	return cost < maxTileExposureCost ? cost : maxTileExposureCost;
 }
 
+bool AIHasActivePursuit(const SOLDIERTYPE* soldier);
 INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove);
 void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level);
 void AIRecordPursuitLoss(SOLDIERTYPE* soldier, SoldierID target, INT32 lastSeen, INT8 level);
