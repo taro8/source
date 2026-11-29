@@ -326,6 +326,36 @@ namespace
         bool Searched() const { return area && area->searched; }
     };
     PursuitLoss pursuitLosses[TOTAL_SOLDIERS];
+
+    // Taro: sweep shares inspected tiles and reserves search goals across the sector.
+    struct SweepSearcher
+    {
+        INT32 observedGrid = NOWHERE;
+        INT8 level = -1;
+        UINT8 direction = 0;
+        UINT8 stance = 0;
+        INT32 goal = NOWHERE;
+        unsigned lastWatchTurn = static_cast<unsigned>(-1);
+        std::unordered_map<INT32, UINT32> blocked;
+    };
+
+    struct SectorSweep
+    {
+        int sectorX = 0;
+        int sectorY = 0;
+        int sectorZ = -1;
+        std::vector<UINT8> inspected[2];
+        std::vector<INT32> tiles[2];
+        unsigned remaining[2] = {};
+        SweepSearcher searchers[TOTAL_SOLDIERS];
+    };
+    SectorSweep sectorSweep;
+
+    bool SweepInCurrentSector()
+    {
+        return sectorSweep.sectorX == gWorldSectorX && sectorSweep.sectorY == gWorldSectorY &&
+            sectorSweep.sectorZ == gbWorldSectorZ;
+    }
     // Taro: keep the preceding tile of an interrupted advance for the next combat decision.
     RecentCoverExit interruptedAdvanceSteps[TOTAL_SOLDIERS];
     // Taro: remember where to face after falling back from an interrupted advance.
@@ -2987,7 +3017,7 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
     loss.lastDirection = soldier->ubDirection;
     if (TracePursuitEstimate(soldier, loss, age))
     {
-        TraceAIDecision(soldier, "PURSUIT_PHASE", "status=searched contact=%d coverageTarget=%u next=patrol",
+        TraceAIDecision(soldier, "PURSUIT_PHASE", "status=searched contact=%d coverageTarget=%u next=sweep_check",
             location.threat, pursuitCoverageTarget);
         loss.area->searched = true;
     }
@@ -3245,6 +3275,322 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
     soldier->aiData.usActionData = stop;
     TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=move stop=%d goal=%d", stop, loss.proposedStop);
     return AI_ACTION_GET_CLOSER;
+}
+
+// Taro: retain the sweep in either timing mode until sight is regained or
+// an unresolved pursuit takes priority.
+bool AIHasActiveSweep(const SOLDIERTYPE* soldier)
+{
+    return soldier->bTeam == ENEMY_TEAM && soldier->ubID.i < TOTAL_SOLDIERS &&
+        SweepInCurrentSector() && !sectorSweep.inspected[0].empty() &&
+        !TileIsOutOfBounds(sectorSweep.searchers[soldier->ubID.i].goal);
+}
+
+INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
+{
+    const INT8 level = soldier->pathing.bLevel;
+    if (is_networked || soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
+        !IS_MERC_BODY_TYPE(soldier) || soldier->IsZombie() || soldier->bCollapsed ||
+        soldier->bBlindedCounter || soldier->aiData.bUnderFire || soldier->MercInWater() ||
+        soldier->ubQuoteActionID || !TileIsOutOfBounds(soldier->sAbsoluteFinalDestination) ||
+        soldier->aiData.bNextAction != AI_ACTION_NONE || level < 0 || level > 1 ||
+        TileIsOutOfBounds(soldier->sGridNo))
+        return AI_ACTION_NONE;
+
+    if (HasVisiblePursuitContact(soldier))
+        return AI_ACTION_NONE;
+
+    bool completedPursuit = false;
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        auto* ally = MercSlots[slot];
+        if (!ally || !ally->bActive || !ally->bInSector || ally->bTeam != soldier->bTeam ||
+            ally->bSide != soldier->bSide || ally->stats.bLife < OKLIFE || ally->ubID.i >= TOTAL_SOLDIERS)
+            continue;
+        if (HasVisiblePursuitContact(ally))
+            return AI_ACTION_NONE;
+        const auto& loss = pursuitLosses[ally->ubID.i];
+        const auto& lead = loss.location;
+        if (TileIsOutOfBounds(lead.grid) || lead.sectorX != gWorldSectorX ||
+            lead.sectorY != gWorldSectorY || lead.sectorZ != gbWorldSectorZ)
+            continue;
+        if (!loss.Searched())
+            return AI_ACTION_NONE;
+        completedPursuit = true;
+    }
+
+    if (!SweepInCurrentSector() || sectorSweep.inspected[0].empty())
+    {
+        if (!completedPursuit)
+            return AI_ACTION_NONE;
+        sectorSweep = {};
+        sectorSweep.sectorX = gWorldSectorX;
+        sectorSweep.sectorY = gWorldSectorY;
+        sectorSweep.sectorZ = gbWorldSectorZ;
+        for (INT8 z = 0; z <= 1; ++z)
+        {
+            auto& inspected = sectorSweep.inspected[z];
+            inspected.assign(WORLD_MAX, 1);
+            for (INT32 grid = 0; grid < WORLD_MAX; ++grid)
+            {
+                for (UINT8 direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
+                {
+                    if (NewGridNo(grid, DirectionInc(direction)) == grid)
+                        continue;
+                    const auto edge = gubWorldMovementCosts[grid][direction][z];
+                    if ((edge < TRAVELCOST_DIRTROAD || edge > TRAVELCOST_DEBRIS) &&
+                        !IS_TRAVELCOST_DOOR(edge))
+                        continue;
+                    inspected[grid] = 0;
+                    sectorSweep.tiles[z].push_back(grid);
+                    break;
+                }
+            }
+            sectorSweep.remaining[z] = static_cast<unsigned>(sectorSweep.tiles[z].size());
+        }
+        TraceAIDecision(soldier, "SWEEP_PHASE", "status=started ground=%u roof=%u",
+            sectorSweep.remaining[0], sectorSweep.remaining[1]);
+    }
+
+    auto& searcher = sectorSweep.searchers[soldier->ubID.i];
+    auto& inspected = sectorSweep.inspected[level];
+    const INT32 origin = soldier->sGridNo;
+    const UINT8 stance = gAnimControl[soldier->usAnimState].ubEndHeight;
+    if (searcher.level != level)
+        searcher = {};
+    if (searcher.observedGrid != origin || searcher.direction != soldier->ubDirection ||
+        searcher.stance != stance)
+    {
+        searcher.observedGrid = origin;
+        searcher.level = level;
+        searcher.direction = soldier->ubDirection;
+        searcher.stance = stance;
+        const int range = MaxNormalDistanceVisible();
+        const int x = origin % WORLD_COLS;
+        const int y = origin / WORLD_COLS;
+        unsigned gained = 0;
+        for (int row = max(0, y - range); row <= min(WORLD_MAX / WORLD_COLS - 1, y + range); ++row)
+        {
+            for (int col = max(0, x - range); col <= min(WORLD_COLS - 1, x + range); ++col)
+            {
+                const INT32 grid = row * WORLD_COLS + col;
+                if (!inspected[grid] && (grid == origin ||
+                    SoldierToVirtualSoldierLineOfSightTest(soldier, grid, level,
+                        ANIM_CROUCH, TRUE, CALC_FROM_WANTED_DIR)))
+                {
+                    inspected[grid] = 1;
+                    ++gained;
+                }
+            }
+        }
+        sectorSweep.remaining[level] -= gained;
+        if (gained)
+            TraceAIDecision(soldier, "SWEEP_COVERAGE", "level=%d gained=%u remaining=%u",
+                level, gained, sectorSweep.remaining[level]);
+    }
+
+    if (!TileIsOutOfBounds(searcher.goal) && inspected[searcher.goal])
+        searcher.goal = NOWHERE;
+    if (!sectorSweep.remaining[level])
+        return AI_ACTION_NONE;
+    if (!canMove || soldier->aiData.bOrders == STATIONARY)
+        return AI_ACTION_NONE;
+
+    // Taro: use configured sight distance for cohesion, independent of walls.
+    const int supportRange = MaxNormalDistanceVisible();
+    std::vector<SOLDIERTYPE*> teammates;
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        auto* ally = MercSlots[slot];
+        if (ally && ally != soldier && ally->bActive && ally->bInSector &&
+            ally->bTeam == soldier->bTeam && ally->bSide == soldier->bSide &&
+            ally->stats.bLife >= OKLIFE && !ally->bCollapsed && ally->pathing.bLevel == level &&
+            ally->ubID.i < TOTAL_SOLDIERS && !TileIsOutOfBounds(ally->sGridNo))
+            teammates.push_back(ally);
+    }
+    const auto supportDistance = [&](INT32 grid)
+    {
+        int distance = WORLD_MAX;
+        for (const auto* ally : teammates)
+            distance = min(distance, static_cast<int>(PythSpacesAway(grid, ally->sGridNo)));
+        return distance;
+    };
+
+    // Taro: allow ready walking when the engine and AP budget support it.
+    if (gGameExternalOptions.fAllowWalkingWithWeaponRaised && !WeaponReady(soldier) &&
+        soldier->aiData.bLastAction != AI_ACTION_RAISE_GUN && soldier->inv[HANDPOS].exists() &&
+        Item[soldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
+        !ItemIsRocketLauncher(soldier->inv[HANDPOS].usItem) && AIGunAmmo(soldier))
+    {
+        const UINT16 animation = PickSoldierReadyAnimation(soldier, FALSE, FALSE);
+        if (animation != INVALID_ANIMATION && (!gfTurnBasedAI ||
+            GetAPsToReadyWeapon(soldier, animation) + APBPConstants[AP_MINIMUM] <= soldier->bActionPoints))
+        {
+            soldier->aiData.usActionData = NOWHERE;
+            TraceAIDecision(soldier, "SWEEP_ACTION", "choice=ready_weapon");
+            return AI_ACTION_RAISE_GUN;
+        }
+    }
+
+    // Taro: a covered searcher watches a nearby teammate's movement lane.
+    // Turn-based watch roles alternate for each lower/higher ID pairing.
+    if (WeaponReady(soldier) && AIGunAmmo(soldier) && AnyCoverAtSpot(soldier, origin))
+    {
+        for (auto* ally : teammates)
+        {
+            const auto& other = sectorSweep.searchers[ally->ubID.i];
+            if (other.level != level || TileIsOutOfBounds(other.goal) || inspected[other.goal] ||
+                PythSpacesAway(origin, ally->sGridNo) > supportRange)
+                continue;
+            const bool moving = ally->aiData.bAction == AI_ACTION_GET_CLOSER && ally->aiData.bActionInProgress;
+            const bool watchTurn = (soldier->ubID.i < ally->ubID.i) == (enemyMovementTurn % 2 == 0);
+            if (gfTurnBasedAI ? (!watchTurn || searcher.lastWatchTurn == enemyMovementTurn) : !moving)
+                continue;
+            const INT32 watched = moving ? ally->aiData.usActionData : other.goal;
+            if (TileIsOutOfBounds(watched) || watched == origin ||
+                !SoldierToVirtualSoldierLineOfSightTest(soldier, watched, level,
+                    ANIM_CROUCH, TRUE, CALC_FROM_ALL_DIRS))
+                continue;
+            const UINT8 direction = GetDirectionFromGridNo(watched, soldier);
+            if (direction != soldier->ubDirection)
+            {
+                if ((!gfTurnBasedAI || GetAPsToLook(soldier) <= soldier->bActionPoints) &&
+                    soldier->InternalIsValidStance(direction, stance))
+                {
+                    soldier->aiData.usActionData = direction;
+                    TraceAIDecision(soldier, "SWEEP_ACTION", "choice=face_buddy_lane buddy=%u lane=%d",
+                        static_cast<unsigned>(ally->ubID.i), watched);
+                    return AI_ACTION_CHANGE_FACING;
+                }
+                continue;
+            }
+            searcher.lastWatchTurn = enemyMovementTurn;
+            soldier->aiData.usActionData = gfTurnBasedAI ? NOWHERE : 500;
+            TraceAIDecision(soldier, "SWEEP_ACTION", "choice=watch_buddy buddy=%u lane=%d",
+                static_cast<unsigned>(ally->ubID.i), watched);
+            return gfTurnBasedAI ? AI_ACTION_END_TURN : AI_ACTION_WAIT;
+        }
+    }
+
+    const UINT32 now = GetJA2Clock();
+    const auto tryGoal = [&](INT32 goal) -> INT8
+    {
+        const UINT8 direction = GetDirectionFromGridNo(goal, soldier);
+        if (direction != soldier->ubDirection && (!gfTurnBasedAI || GetAPsToLook(soldier) <= soldier->bActionPoints) &&
+            soldier->InternalIsValidStance(direction, stance) &&
+            SoldierToVirtualSoldierLineOfSightTest(soldier, goal, level, ANIM_CROUCH, TRUE, CALC_FROM_ALL_DIRS))
+        {
+            searcher.goal = goal;
+            soldier->aiData.usActionData = direction;
+            TraceAIDecision(soldier, "SWEEP_ACTION", "choice=look goal=%d direction=%d", goal, direction);
+            return AI_ACTION_CHANGE_FACING;
+        }
+
+        // Mark the goal during path planning so the normal search movement
+        // mode is used when estimating and dispatching this leg.
+        searcher.goal = goal;
+        const INT32 reachable = InternalGoAsFarAsPossibleTowards(soldier, goal, 0, AI_ACTION_GET_CLOSER, 0);
+        if (!TileIsOutOfBounds(reachable) && reachable != origin)
+        {
+            // Taro: inspect the affordable route prefix for a covered stop.
+            // Prefer enough progress to avoid stopping at every isolated tile.
+            INT32 stop = reachable;
+            INT32 tile = origin;
+            int bestScore = (std::numeric_limits<int>::min)();
+            for (unsigned step = soldier->pathing.usPathIndex; step < soldier->pathing.usPathDataSize &&
+                step < MAX_PATH_LIST_SIZE; ++step)
+            {
+                const auto direction = soldier->pathing.usPathingData[step];
+                if (direction >= NUM_WORLD_DIRECTIONS)
+                    break;
+                const INT32 next = NewGridNo(tile, DirectionInc(static_cast<UINT8>(direction)));
+                if (next == tile || TileIsOutOfBounds(next))
+                    break;
+                tile = next;
+                const int progress = static_cast<int>(step - soldier->pathing.usPathIndex + 1);
+                if ((tile == reachable || progress >= 2) && NewOKDestination(soldier, tile, TRUE, level))
+                {
+                    const int separation = teammates.empty() ? 0 : max(0, supportDistance(tile) - supportRange);
+                    const int score = progress * 2 + (AnyCoverAtSpot(soldier, tile) ? 12 : 0) -
+                        separation * 4;
+                    if (score >= bestScore)
+                    {
+                        stop = tile;
+                        bestScore = score;
+                    }
+                }
+                if (tile == reachable)
+                    break;
+            }
+            if (stop != reachable)
+                soldier->pathing.bPathStored = FALSE;
+            soldier->aiData.usActionData = stop;
+            TraceAIDecision(soldier, "SWEEP_ACTION", "choice=move goal=%d stop=%d level=%d covered=%d buddyDistance=%d",
+                goal, stop, level, static_cast<int>(AnyCoverAtSpot(soldier, stop)),
+                teammates.empty() ? -1 : supportDistance(stop));
+            return AI_ACTION_GET_CLOSER;
+        }
+        searcher.goal = NOWHERE;
+        searcher.blocked[goal] = now;
+        return AI_ACTION_NONE;
+    };
+
+    if (!TileIsOutOfBounds(searcher.goal))
+    {
+        const INT8 action = tryGoal(searcher.goal);
+        if (action != AI_ACTION_NONE)
+            return action;
+    }
+
+    // Taro: keep closest unchecked goals, penalizing areas already assigned
+    // to teammates. Try a bounded number of paths on each decision.
+    constexpr unsigned candidatesPerDecision = 8;
+    using SweepCandidate = std::pair<int, INT32>;
+    std::priority_queue<SweepCandidate> candidates;
+    std::vector<INT32> claims;
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        const auto* ally = MercSlots[slot];
+        if (!ally || ally == soldier || !ally->bActive || !ally->bInSector ||
+            ally->bTeam != soldier->bTeam || ally->bSide != soldier->bSide ||
+            ally->stats.bLife < OKLIFE || ally->ubID.i >= TOTAL_SOLDIERS)
+            continue;
+        const auto& other = sectorSweep.searchers[ally->ubID.i];
+        if (other.level == level && !TileIsOutOfBounds(other.goal) && !inspected[other.goal])
+            claims.push_back(other.goal);
+    }
+    for (const INT32 grid : sectorSweep.tiles[level])
+    {
+        if (inspected[grid] || std::find(claims.begin(), claims.end(), grid) != claims.end())
+            continue;
+        const auto blocked = searcher.blocked.find(grid);
+        if (blocked != searcher.blocked.end() && now - blocked->second < 15000u)
+            continue;
+        int score = PythSpacesAway(origin, grid) * 4;
+        if (!teammates.empty())
+            score += max(0, supportDistance(grid) - supportRange) * 4;
+        for (const INT32 claim : claims)
+            score += max(0, 8 - PythSpacesAway(grid, claim)) * 4;
+        candidates.emplace(score, grid);
+        if (candidates.size() > candidatesPerDecision)
+            candidates.pop();
+    }
+    std::vector<SweepCandidate> ranked;
+    while (!candidates.empty())
+    {
+        ranked.push_back(candidates.top());
+        candidates.pop();
+    }
+    for (auto it = ranked.rbegin(); it != ranked.rend(); ++it)
+    {
+        const INT8 action = tryGoal(it->second);
+        if (action != AI_ACTION_NONE)
+            return action;
+    }
+
+    TraceAIDecision(soldier, "SWEEP_ACTION", "choice=no_reachable_candidate level=%d remaining=%u",
+        level, sectorSweep.remaining[level]);
+    return AI_ACTION_NONE;
 }
 
 // Taro: after repeated rejection, let the normal pathfinder make one
@@ -4013,6 +4359,11 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     // Taro: reacquisition supersedes the shared estimate for this contact.
     if (observer->bTeam == ENEMY_TEAM)
     {
+        if (SweepInCurrentSector() && !sectorSweep.inspected[0].empty())
+        {
+            TraceAIDecision(observer, "SWEEP_PHASE", "status=contact_found contact=%u", static_cast<unsigned>(target.i));
+            sectorSweep = {};
+        }
         for (auto& loss : pursuitLosses)
         {
             const auto& lead = loss.location;
@@ -4260,6 +4611,7 @@ bool SaveTacticalAIState(HWFILE file)
 
 void LoadTacticalAIState(const CHAR8* data, UINT32 bytes)
 {
+    sectorSweep = {};
     ResetTacticalAIState();
     if (bytes < sizeof(UINT32))
         return;

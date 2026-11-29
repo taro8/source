@@ -239,6 +239,8 @@ inline int AIPathExposureCost(int streak, int visibleContacts)
 }
 
 bool AIHasActivePursuit(const SOLDIERTYPE* soldier);
+bool AIHasActiveSweep(const SOLDIERTYPE* soldier);
+INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove);
 INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove);
 INT8 AITryUnstallSeek(SOLDIERTYPE* soldier, INT32 goal, INT8 level);
 void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level);

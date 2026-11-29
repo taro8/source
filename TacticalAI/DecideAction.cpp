@@ -3843,6 +3843,11 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 		// Taro: capture the selected disturbance for visibility checks on the dispatched route.
 		INT8 disturbanceLevel = -1;
 		sClosestDisturbance = ClosestReachableDisturbance(pSoldier, &fClimb, &disturbanceLevel);
+		// Taro: a completed pursuit hands off to sector sweep before old
+		// disturbances can start another copy of the same search.
+		const INT8 sweepAction = AIChooseSweepAction(pSoldier, ubCanMove);
+		if (sweepAction != AI_ACTION_NONE)
+			return sweepAction;
 		// Taro: check whether an empty disturbance can seed a pursuit.
 		AIObservePursuitDisturbance(pSoldier, sClosestDisturbance, disturbanceLevel);
 		const INT8 pursuitAction = AIChoosePursuitAction(pSoldier, ubCanMove);

@@ -353,7 +353,7 @@ bool AIUsesStandingCombatMovement(SOLDIERTYPE* soldier, INT8 action)
 UINT16 DetermineMovementMode( SOLDIERTYPE * pSoldier, INT8 bAction )
 {
 	// Taro: search legs use a deliberate pace in either combat mode.
-	if (bAction == AI_ACTION_GET_CLOSER && AIHasActivePursuit(pSoldier) &&
+	if (bAction == AI_ACTION_GET_CLOSER && (AIHasActivePursuit(pSoldier) || AIHasActiveSweep(pSoldier)) &&
 		!pSoldier->aiData.bUnderFire && !pSoldier->MercInWater() && !pSoldier->bReverse)
 	{
 		const UINT8 stance = gAnimControl[pSoldier->usAnimState].ubEndHeight;
