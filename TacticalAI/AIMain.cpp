@@ -257,14 +257,30 @@ namespace
     };
     BuddyTeam buddyTeams[TOTAL_SOLDIERS];
     RecentCoverExit recentReacquire[TOTAL_SOLDIERS];
-    RecentCoverExit pursuitDiagnostics[TOTAL_SOLDIERS];
+    // Taro: bound the estimate to six full running turns (96 AP / 8 AP per tile).
+    constexpr int pursuitRunTilesPerTurn = 12;
+    constexpr unsigned pursuitMaxTurns = 6;
+    constexpr int pursuitMaxDistance = pursuitRunTilesPerTurn * pursuitMaxTurns;
+    constexpr int pursuitMaxMovementCost = pursuitMaxDistance * 2;
+    constexpr unsigned pursuitMaxElapsedMs = pursuitMaxDistance * 1000 / 3;
+    constexpr unsigned pursuitMaxTiles = (2 * pursuitMaxDistance + 1) * (2 * pursuitMaxDistance + 1);
+
     // Taro: keep a recent loss through the turn-based to real-time transition.
     struct PursuitLoss
     {
         RecentCoverExit location;
         INT8 level = -1;
-        UINT32 lostAt = 0;
+        UINT32 sampledAt = 0;
+        unsigned elapsedRealTime = 0;
         int loggedBucket = -1;
+        UINT32 estimatedAt = 0;
+        bool realTime = false;
+        bool searching = false;
+        bool searched = false;
+        INT32 lastObserverGrid = NOWHERE;
+        UINT8 lastDirection = 0;
+        INT32 proposedStop = NOWHERE;
+        std::unordered_map<INT32, bool> inspected;
     };
     PursuitLoss pursuitLosses[TOTAL_SOLDIERS];
     // Taro: keep the preceding tile of an interrupted advance for the next combat decision.
@@ -2480,29 +2496,55 @@ static std::vector<std::pair<int, INT32>> EstimatePursuitReach(INT32 origin, INT
 
 // Taro: distinguish current observation from evidence that a route was watched earlier.
 // Geometric LOS only lowers a tile's priority here, since camouflaged targets can go unseen.
-static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 level, int age, unsigned contactId,
-    int elapsedMs = -1)
+static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int age)
 {
-    const bool realTime = elapsedMs >= 0;
-    if (!realTime && !AITraceDecisionId(soldier->ubID.i))
-        return;
-    auto& diagnostic = pursuitDiagnostics[soldier->ubID.i];
-    if (!realTime && diagnostic.grid == lastSeen && diagnostic.threat == static_cast<INT32>(contactId) &&
-        diagnostic.turn == enemyMovementTurn && IsRecentCoverRecord(diagnostic))
-        return;
-    diagnostic = {lastSeen, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ,
-        static_cast<INT32>(contactId)};
-
-    // Taro: real time uses a provisional three tiles per second plus a short
-    // initial allowance. Look stops use a nominal AP horizon, not current RT AP.
-    const int movementBudget = realTime ? min(64, 8 + elapsedMs * 6 / 1000) : 16 + age * 12;
+    const auto& location = loss.location;
+    const INT32 lastSeen = location.grid;
+    const INT8 level = loss.level;
+    const INT32 contactId = location.threat;
+    const bool realTime = loss.realTime;
+    const int movementBudget = min(pursuitMaxMovementCost,
+        16 + age * pursuitRunTilesPerTurn * 2 + static_cast<int>(loss.elapsedRealTime * 6 / 1000));
     const int lookBudget = realTime ? 48 : soldier->bActionPoints;
-    const auto reachable = EstimatePursuitReach(lastSeen, level, movementBudget, 768);
+    const auto reachable = EstimatePursuitReach(lastSeen, level, movementBudget, pursuitMaxTiles);
+    // Taro: share only the same search lead among nearby or distant teammates
+    // in this sector. Keep proposed stops separate from observations.
+    std::vector<INT32> alliedStops;
+    std::vector<INT32> alliedPositions;
+    unsigned partners = 0;
+    const auto oldCoverage = loss.inspected.size();
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        const auto* ally = MercSlots[slot];
+        if (!ally || ally == soldier || ally->ubID.i >= TOTAL_SOLDIERS ||
+            !ally->bActive || !ally->bInSector || ally->stats.bLife < OKLIFE ||
+            ally->bTeam != soldier->bTeam || ally->bSide != soldier->bSide)
+            continue;
+        const auto& other = pursuitLosses[ally->ubID.i];
+        const auto& lead = other.location;
+        if (!other.searching || lead.grid != lastSeen || other.level != level ||
+            lead.sectorX != location.sectorX || lead.sectorY != location.sectorY ||
+            lead.sectorZ != location.sectorZ ||
+            (lead.threat >= 0 && contactId >= 0 && lead.threat != contactId))
+            continue;
+        loss.inspected.insert(other.inspected.begin(), other.inspected.end());
+        ++partners;
+        if (!other.searched && !TileIsOutOfBounds(other.proposedStop))
+            alliedStops.push_back(other.proposedStop);
+        if (ally->pathing.bLevel == soldier->pathing.bLevel && !TileIsOutOfBounds(ally->sGridNo))
+            alliedPositions.push_back(ally->sGridNo);
+    }
+    const unsigned sharedTiles = static_cast<unsigned>(loss.inspected.size() - oldCoverage);
+
     std::vector<INT32> unseen;
     for (const auto& entry : reachable)
     {
-        if (!SoldierToVirtualSoldierLineOfSightTest(soldier, entry.second, level,
-            ANIM_CROUCH, TRUE, soldier->ubDirection))
+        // Taro: retain observations of tiles the soldier has actually looked at.
+        // A prone target is the more conservative geometric coverage test.
+        if (SoldierToVirtualSoldierLineOfSightTest(soldier, entry.second, level,
+            ANIM_PRONE, TRUE, soldier->ubDirection))
+            loss.inspected[entry.second] = true;
+        if (!loss.inspected.count(entry.second))
             unseen.push_back(entry.second);
     }
 
@@ -2514,21 +2556,38 @@ static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 leve
     int bestAP = 0;
     int bestGain = 0;
     int bestScore = 0;
+    bool bestSupport = false;
+    // Taro: sample large areas for stop ranking. Coverage still checks the full area.
+    const size_t sampleStride = max(static_cast<size_t>(1), (unseen.size() + 255) / 256);
     for (const auto& stop : observationStops)
     {
         int gain = 0;
         INT32 revealed = NOWHERE;
-        for (const INT32 grid : unseen)
+        for (size_t index = 0; index < unseen.size(); index += sampleStride)
         {
+            const INT32 grid = unseen[index];
             if (LocationToLocationLineOfSightTest(stop.second, soldier->pathing.bLevel,
-                grid, level, TRUE, sightRange, CROUCHED_LOS_POS, CROUCHED_LOS_POS))
+                grid, level, TRUE, sightRange, CROUCHED_LOS_POS, PRONE_LOS_POS))
             {
                 if (revealed == NOWHERE)
                     revealed = grid;
                 ++gain;
             }
         }
-        const int score = gain * 4 - stop.first;
+        if (gain == 0)
+            continue;
+        // Taro: favor a different sightline while retaining visual support
+        // from a teammate when the observation gain is otherwise comparable.
+        int overlap = 0;
+        for (const INT32 claim : alliedStops)
+            overlap = max(overlap, (max(0, 4 - PythSpacesAway(stop.second, claim))) * 8);
+        const bool support = std::any_of(alliedPositions.begin(), alliedPositions.end(), [&](INT32 allyGrid)
+        {
+            return PythSpacesAway(stop.second, allyGrid) <= 12 &&
+                LocationToLocationLineOfSightTest(allyGrid, soldier->pathing.bLevel, stop.second,
+                    soldier->pathing.bLevel, TRUE, sightRange, STANDING_LOS_POS, CROUCHED_LOS_POS);
+        });
+        const int score = gain * 4 - stop.first - overlap + (support ? 8 : 0);
         if (score > bestScore)
         {
             bestScore = score;
@@ -2536,18 +2595,24 @@ static void TracePursuitEstimate(SOLDIERTYPE* soldier, INT32 lastSeen, INT8 leve
             firstRevealed = revealed;
             bestAP = stop.first;
             bestGain = gain;
+            bestSupport = support;
         }
     }
+    loss.proposedStop = bestStop;
+    TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u stop=%d supported=%d",
+        contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()), bestStop, static_cast<int>(bestSupport));
 
     TraceAIDecision(soldier, "PURSUIT_ESTIMATE",
-        "mode=%s contact=%u lastSeen=%d level=%d age=%d elapsedMs=%d movementBudget=%d reachable=%u currentLOS=%u unseen=%u capped=%d",
-        realTime ? "realtime" : "turnbased", contactId, lastSeen, level, age, elapsedMs, movementBudget,
+        "mode=%s contact=%d lastSeen=%d level=%d age=%d elapsedMs=%u movementBudget=%d reachable=%u inspected=%u unseen=%u capped=%d",
+        realTime ? "realtime" : "turnbased", contactId, lastSeen, level, age, loss.elapsedRealTime, movementBudget,
         static_cast<unsigned>(reachable.size()),
         static_cast<unsigned>(reachable.size() - unseen.size()), static_cast<unsigned>(unseen.size()),
-        static_cast<int>(reachable.size() == 768));
+        static_cast<int>(movementBudget == pursuitMaxMovementCost));
     TraceAIDecision(soldier, "PURSUIT_LOOK",
-        "contact=%u stop=%d estimatedMoveAP=%d lookBudget=%d newlyVisible=%d sampleTile=%d stopsChecked=%u",
-        contactId, bestStop, bestAP, lookBudget, bestGain, firstRevealed, static_cast<unsigned>(observationStops.size()));
+        "contact=%d stop=%d estimatedMoveAP=%d lookBudget=%d newlyVisible=%d sampleTile=%d stopsChecked=%u sampleStride=%u",
+        contactId, bestStop, bestAP, lookBudget, bestGain, firstRevealed,
+        static_cast<unsigned>(observationStops.size()), static_cast<unsigned>(sampleStride));
+    return unseen.empty();
 }
 
 void AIRecordPursuitLoss(SOLDIERTYPE* soldier, SoldierID target, INT32 lastSeen, INT8 level)
@@ -2559,34 +2624,139 @@ void AIRecordPursuitLoss(SOLDIERTYPE* soldier, SoldierID target, INT32 lastSeen,
 
     pursuitLosses[soldier->ubID.i] = {{lastSeen, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ,
         static_cast<INT32>(target.i)}, level, GetJA2Clock()};
+    pursuitLosses[soldier->ubID.i].realTime =
+        !(gTacticalStatus.uiFlags & TURNBASED) || !(gTacticalStatus.uiFlags & INCOMBAT);
     TraceAIDecision(soldier, "PURSUIT_LOST", "contact=%u lastSeen=%d level=%d",
         static_cast<unsigned>(target.i), lastSeen, level);
 }
 
-static void TraceRealTimePursuit(SOLDIERTYPE* soldier)
+static bool HasVisiblePursuitContact(SOLDIERTYPE* soldier)
+{
+    for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+    {
+        const auto* opponent = MercSlots[slot];
+        if (opponent && opponent->bSide != soldier->bSide && !CONSIDERED_NEUTRAL(soldier, opponent) &&
+            Knowledge(soldier, opponent->ubID) == SEEN_CURRENTLY)
+            return true;
+    }
+    return false;
+}
+
+static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
 {
     if (soldier->ubID.i >= TOTAL_SOLDIERS || soldier->bTeam != ENEMY_TEAM ||
         (AITraceSoldier() != TraceAllSoldiers && AITraceSoldier() != static_cast<int>(soldier->ubID.i)))
         return;
     auto& loss = pursuitLosses[soldier->ubID.i];
+    // Taro: a nearby ally can share an active lead with a soldier who
+    // did not personally see the contact disappear.
+    if (TileIsOutOfBounds(loss.location.grid) && !TileIsOutOfBounds(soldier->sGridNo))
+    {
+        for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+        {
+            const auto* ally = MercSlots[slot];
+            if (!ally || ally == soldier || ally->ubID.i >= TOTAL_SOLDIERS ||
+                !ally->bActive || !ally->bInSector || ally->stats.bLife < OKLIFE ||
+                ally->bTeam != soldier->bTeam || ally->bSide != soldier->bSide ||
+                TileIsOutOfBounds(ally->sGridNo) || PythSpacesAway(soldier->sGridNo, ally->sGridNo) > 12)
+                continue;
+            const auto& shared = pursuitLosses[ally->ubID.i];
+            if (!shared.searching || shared.searched || shared.location.sectorX != gWorldSectorX ||
+                shared.location.sectorY != gWorldSectorY || shared.location.sectorZ != gbWorldSectorZ)
+                continue;
+            if (HasVisiblePursuitContact(soldier))
+                break;
+            loss.location = shared.location;
+            loss.level = shared.level;
+            loss.elapsedRealTime = shared.elapsedRealTime;
+            loss.sampledAt = GetJA2Clock();
+            loss.realTime = realTime;
+            loss.searching = true;
+            TraceAIDecision(soldier, "PURSUIT_PHASE", "status=joined contact=%d expected=%d ally=%u",
+                loss.location.threat, loss.location.grid, static_cast<unsigned>(ally->ubID.i));
+            break;
+        }
+    }
     const auto& location = loss.location;
-    if (TileIsOutOfBounds(location.grid) || location.sectorX != gWorldSectorX ||
+    if (loss.searched || TileIsOutOfBounds(location.grid) || location.sectorX != gWorldSectorX ||
         location.sectorY != gWorldSectorY || location.sectorZ != gbWorldSectorZ ||
         TileIsOutOfBounds(soldier->sGridNo) || soldier->pathing.bLevel < 0 || soldier->pathing.bLevel > 1)
         return;
 
-    const UINT32 elapsed = GetJA2Clock() - loss.lostAt;
-    if (elapsed > 12000)
+    // Taro: wall-clock time in turn-based combat does not expand the search area.
+    const UINT32 now = GetJA2Clock();
+    if (loss.realTime && realTime)
+        loss.elapsedRealTime += min(pursuitMaxElapsedMs - loss.elapsedRealTime, static_cast<unsigned>(now - loss.sampledAt));
+    loss.sampledAt = now;
+    if (loss.realTime != realTime)
     {
-        loss = {};
-        return;
+        loss.realTime = realTime;
+        loss.loggedBucket = -1;
+        TraceAIDecision(soldier, "PURSUIT_PHASE", "status=handoff mode=%s contact=%d",
+            realTime ? "realtime" : "turnbased", location.threat);
     }
-    const int bucket = elapsed / 4000;
-    if (bucket == loss.loggedBucket)
+
+    if (HasVisiblePursuitContact(soldier))
         return;
+
+    if (!loss.searching)
+    {
+        const bool arrived = soldier->sGridNo == location.grid && soldier->pathing.bLevel == loss.level;
+        if (!arrived && !SoldierToVirtualSoldierLineOfSightTest(soldier, location.grid, loss.level,
+            ANIM_CROUCH, TRUE, soldier->ubDirection))
+            return;
+        loss.searching = true;
+        TraceAIDecision(soldier, "PURSUIT_PHASE", "status=started contact=%d expected=%d check=%s",
+            location.threat, location.grid, arrived ? "arrived" : "sightline");
+    }
+
+    const int age = static_cast<int>(min(pursuitMaxTurns, enemyMovementTurn - location.turn));
+    // Taro: use the interval only to limit diagnostic work. It never expires pursuit.
+    const int bucket = realTime ? static_cast<int>(loss.elapsedRealTime / 2000) : age;
+    if (loss.loggedBucket >= 0)
+    {
+        const bool unchangedView = loss.lastObserverGrid == soldier->sGridNo &&
+            loss.lastDirection == soldier->ubDirection;
+        if ((loss.loggedBucket == bucket && unchangedView) ||
+            (realTime && now - loss.estimatedAt < 2000))
+            return;
+    }
     loss.loggedBucket = bucket;
-    TracePursuitEstimate(soldier, location.grid, loss.level, -1,
-        static_cast<unsigned>(location.threat), static_cast<int>(elapsed));
+    loss.estimatedAt = now;
+    loss.lastObserverGrid = soldier->sGridNo;
+    loss.lastDirection = soldier->ubDirection;
+    if (TracePursuitEstimate(soldier, loss, age))
+    {
+        TraceAIDecision(soldier, "PURSUIT_PHASE", "status=searched contact=%d next=patrol",
+            location.threat);
+        loss.searched = true;
+    }
+}
+
+// Taro: a checked disturbance can start a search without identifying a contact.
+void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level)
+{
+    if (soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
+        !IS_MERC_BODY_TYPE(soldier) || TileIsOutOfBounds(grid) || level < 0 || level > 1 ||
+        (AITraceSoldier() != TraceAllSoldiers && AITraceSoldier() != static_cast<int>(soldier->ubID.i)))
+        return;
+
+    auto& loss = pursuitLosses[soldier->ubID.i];
+    const auto& location = loss.location;
+    const bool sameSector = location.sectorX == gWorldSectorX && location.sectorY == gWorldSectorY &&
+        location.sectorZ == gbWorldSectorZ;
+    if (sameSector && !TileIsOutOfBounds(location.grid) &&
+        (!loss.searched || (location.grid == grid && loss.level == level)))
+        return;
+
+    const bool arrived = soldier->sGridNo == grid && soldier->pathing.bLevel == level;
+    if ((!arrived && !SoldierToVirtualSoldierLineOfSightTest(soldier, grid, level,
+        ANIM_CROUCH, TRUE, soldier->ubDirection)) || HasVisiblePursuitContact(soldier))
+        return;
+
+    loss = {{grid, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ, -1}, level, GetJA2Clock()};
+    loss.realTime = !gfTurnBasedAI;
+    TracePursuitUpdate(soldier, !gfTurnBasedAI);
 }
 
 // Taro: try one local contact check before red alert gives up and patrols.
@@ -2611,11 +2781,6 @@ INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
     INT32 threat = NOWHERE;
     INT8 threatLevel = -1;
     int nearest = gunRange + shiftRadius + 1;
-    int pursuitDistance = (std::numeric_limits<int>::max)();
-    INT32 pursuitGrid = NOWHERE;
-    INT8 pursuitLevel = -1;
-    INT8 pursuitKnowledge = NOT_HEARD_OR_SEEN;
-    unsigned pursuitContact = 0;
     for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
     {
         const SOLDIERTYPE* opponent = MercSlots[slot];
@@ -2631,14 +2796,6 @@ INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
             (!TileIsOutOfBounds(preferredThreat) && PythSpacesAway(grid, preferredThreat) > 2))
             continue;
         const int distance = PythSpacesAway(start, grid);
-        if (distance < pursuitDistance && Knowledge(soldier, opponent->ubID) != SEEN_CURRENTLY)
-        {
-            pursuitDistance = distance;
-            pursuitGrid = grid;
-            pursuitLevel = level;
-            pursuitKnowledge = knowledge;
-            pursuitContact = opponent->ubID.i;
-        }
         if (distance < nearest)
         {
             nearest = distance;
@@ -2646,9 +2803,6 @@ INT8 AITryReacquireRecentContact(SOLDIERTYPE* soldier, INT32 preferredThreat)
             threatLevel = level;
         }
     }
-    if (!TileIsOutOfBounds(pursuitGrid))
-        TracePursuitEstimate(soldier, pursuitGrid, pursuitLevel,
-            pursuitKnowledge == SEEN_THIS_TURN ? 0 : pursuitKnowledge == SEEN_LAST_TURN ? 1 : 2, pursuitContact);
     if (TileIsOutOfBounds(threat))
         return AI_ACTION_NONE;
 
@@ -3356,8 +3510,6 @@ void TraceAILoadedSave(int slot)
         pair = {};
     for (auto& attempt : recentReacquire)
         attempt = {};
-    for (auto& diagnostic : pursuitDiagnostics)
-        diagnostic = {};
     for (auto& loss : pursuitLosses)
         loss = {};
     for (auto& detour : recentCautiousDetours)
@@ -3918,13 +4070,11 @@ void HandleSoldierAI( SOLDIERTYPE *pSoldier ) // FIXME - this function is named 
 
 		gubAICounter++;
 
+        TracePursuitUpdate(pSoldier, !gfTurnBasedAI);
         if(gfTurnBasedAI)
             TurnBasedHandleNPCAI(pSoldier);
         else
-        {
-            TraceRealTimePursuit(pSoldier);
             RTHandleAI( pSoldier );
-        }
 	}
 	else
 	{

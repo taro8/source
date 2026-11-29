@@ -3843,6 +3843,8 @@ INT8 DecideActionRed(SOLDIERTYPE *pSoldier)
 		// Taro: capture the selected disturbance for visibility checks on the dispatched route.
 		INT8 disturbanceLevel = -1;
 		sClosestDisturbance = ClosestReachableDisturbance(pSoldier, &fClimb, &disturbanceLevel);
+		// Taro: check whether an empty disturbance can seed a pursuit.
+		AIObservePursuitDisturbance(pSoldier, sClosestDisturbance, disturbanceLevel);
 		if (!fClimb)
 			SetAIRouteThreat(pSoldier, sClosestDisturbance, disturbanceLevel);
 
