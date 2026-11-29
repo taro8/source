@@ -12,3 +12,7 @@
 
 # AddressSanitizer reports (see SANITIZERS.md)
 /gamedir/asan.report.*
+
+
+/gamedir/
+/gamedir-languages/
