@@ -2735,43 +2735,18 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     bool bestSupport = false;
     // Taro: sample large areas for stop ranking. Coverage still checks the full area.
     const size_t sampleStride = max(static_cast<size_t>(1), (unseen.size() + 255) / 256);
-    // Taro: give nearby rooms their own sample so open ground does not
-    // dominate observation scoring by sheer tile count.
-    std::vector<std::pair<INT32, bool>> samples;
-    unsigned roomSamples = 0;
-    for (size_t index = 0; index < unseen.size(); ++index)
-    {
-        const INT32 grid = unseen[index];
-        const bool nearbyRoom = level == 0 && PythSpacesAway(lastSeen, grid) <= pursuitRunTilesPerTurn &&
-            InARoom(grid, nullptr);
-        if (nearbyRoom && roomSamples < 64)
-        {
-            samples.emplace_back(grid, true);
-            ++roomSamples;
-        }
-        else if (index % sampleStride == 0)
-            samples.emplace_back(grid, nearbyRoom);
-    }
     for (const auto& stop : observationStops)
     {
         int gain = 0;
-        int roomGain = 0;
         INT32 revealed = NOWHERE;
-        INT32 revealedRoom = NOWHERE;
-        for (const auto& sample : samples)
+        for (size_t index = 0; index < unseen.size(); index += sampleStride)
         {
-            const INT32 grid = sample.first;
+            const INT32 grid = unseen[index];
             if (LocationToLocationLineOfSightTest(stop.second, soldier->pathing.bLevel,
                 grid, level, TRUE, sightRange, CROUCHED_LOS_POS, PRONE_LOS_POS))
             {
                 if (revealed == NOWHERE)
                     revealed = grid;
-                if (sample.second)
-                {
-                    if (revealedRoom == NOWHERE)
-                        revealedRoom = grid;
-                    ++roomGain;
-                }
                 ++gain;
             }
         }
@@ -2788,12 +2763,12 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
                 LocationToLocationLineOfSightTest(allyGrid, soldier->pathing.bLevel, stop.second,
                     soldier->pathing.bLevel, TRUE, sightRange, STANDING_LOS_POS, CROUCHED_LOS_POS);
         });
-        const int score = gain * 4 + roomGain * 8 - stop.first - overlap + (support ? 8 : 0);
+        const int score = gain * 4 - stop.first - overlap + (support ? 8 : 0);
         if (score > bestScore)
         {
             bestScore = score;
             bestStop = stop.second;
-            firstRevealed = revealedRoom != NOWHERE ? revealedRoom : revealed;
+            firstRevealed = revealed;
             bestAP = stop.first;
             bestGain = gain;
             bestSupport = support;
@@ -2813,9 +2788,9 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
         static_cast<unsigned>(reachable.size() - unseenCount), unseenCount,
         static_cast<int>(movementBudget == pursuitMaxMovementCost));
     TraceAIDecision(soldier, "PURSUIT_LOOK",
-        "contact=%d stop=%d estimatedMoveAP=%d lookBudget=%d newlyVisible=%d sampleTile=%d stopsChecked=%u sampleStride=%u roomSamples=%u",
+        "contact=%d stop=%d estimatedMoveAP=%d lookBudget=%d newlyVisible=%d sampleTile=%d stopsChecked=%u sampleStride=%u",
         contactId, bestStop, bestAP, lookBudget, bestGain, firstRevealed,
-        static_cast<unsigned>(observationStops.size()), static_cast<unsigned>(sampleStride), roomSamples);
+        static_cast<unsigned>(observationStops.size()), static_cast<unsigned>(sampleStride));
     // Taro: hand off once almost all of the due area has been checked.
     const auto inspectedCount = reachable.size() - unseenCount;
     return !reachable.empty() && area.expandedTurns >= dueTurns &&
