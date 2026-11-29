@@ -308,11 +308,15 @@ namespace
         UINT32 estimatedAt = 0;
         bool realTime = false;
         bool searching = false;
+        bool approached = false;
         INT32 lastObserverGrid = NOWHERE;
         UINT8 lastDirection = 0;
         INT32 proposedStop = NOWHERE;
         INT32 lookAt = NOWHERE;
         INT32 activeApproach = NOWHERE;
+        INT32 retryGrid = NOWHERE;
+        UINT32 retryAt = 0;
+        unsigned retries = 0;
         std::vector<INT32> approachTargets;
         std::shared_ptr<PursuitArea> area;
         unsigned watchRecordedAtTurn = pursuitMaxTurns;
@@ -3065,9 +3069,46 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
             lead.grid, direction);
         return AI_ACTION_CHANGE_FACING;
     }
+    // Taro: one idle decision should not turn an active real-time search
+    // into patrol. Refresh the search before letting this soldier leave.
+    const auto waitForSearch = [&]() -> INT8
+    {
+        if (gfTurnBasedAI)
+            return AI_ACTION_NONE;
+
+        const UINT32 now = GetJA2Clock();
+        if (loss.retryGrid != soldier->sGridNo)
+        {
+            loss.retryGrid = soldier->sGridNo;
+            loss.retries = 0;
+        }
+        if (loss.retries == 0 || now - loss.retryAt >= 2000)
+        {
+            if (loss.retries >= 3)
+                return AI_ACTION_NONE;
+            ++loss.retries;
+            loss.retryAt = now;
+            loss.loggedBucket = -1;
+        }
+
+        soldier->aiData.usActionData = 500;
+        TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=wait_for_search retry=%u",
+            loss.retries);
+        return AI_ACTION_WAIT;
+    };
+
+    // Taro: establish a search position near the lead before spreading out.
+    // A sightline confirms the empty tile, and does not require standing on it.
+    constexpr int nearLeadDistance = 6;
+    const int distanceToLead = PythSpacesAway(soldier->sGridNo, lead.grid);
+    const bool sameLevel = soldier->pathing.bLevel == loss.level;
+    if (sameLevel && distanceToLead <= nearLeadDistance)
+        loss.approached = true;
+    const bool closingIn = sameLevel && !loss.approached;
+    const bool hasMove = canMove && (closingIn || (soldier->sGridNo != loss.proposedStop &&
+        (!TileIsOutOfBounds(loss.proposedStop) || !loss.approachTargets.empty())));
+
     // Taro: ready the weapon before moving into unchecked ground, when possible.
-    const bool hasMove = canMove && soldier->sGridNo != loss.proposedStop &&
-        (!TileIsOutOfBounds(loss.proposedStop) || !loss.approachTargets.empty());
     if (hasMove && gGameExternalOptions.fAllowWalkingWithWeaponRaised &&
         !WeaponReady(soldier) && soldier->aiData.bLastAction != AI_ACTION_RAISE_GUN &&
         soldier->inv[HANDPOS].exists() && Item[soldier->inv[HANDPOS].usItem].usItemClass == IC_GUN &&
@@ -3109,10 +3150,49 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
         }
     }
 
+    if (closingIn && canMove)
+    {
+        const int budget = gfTurnBasedAI ? soldier->bActionPoints : 48;
+        const auto candidates = EstimatePursuitReach(soldier->sGridNo, loss.level, budget, 160, soldier);
+        INT32 approach = NOWHERE;
+        int best = (std::numeric_limits<int>::max)();
+        for (const auto& candidate : candidates)
+        {
+            const INT32 grid = candidate.second;
+            const int distance = PythSpacesAway(grid, lead.grid);
+            if (grid == lead.grid || grid == soldier->sGridNo || distance >= distanceToLead ||
+                PursuitStopClaimed(soldier, loss, grid) || Water(grid, loss.level) || InGas(soldier, grid))
+                continue;
+            const int score = 12 * max(0, distance - nearLeadDistance) + candidate.first -
+                (AnyCoverAtSpot(soldier, grid) ? 8 : 0);
+            if (score < best)
+            {
+                approach = grid;
+                best = score;
+            }
+        }
+        if (!TileIsOutOfBounds(approach))
+        {
+            const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, approach, 0, AI_ACTION_GET_CLOSER, 0);
+            if (!TileIsOutOfBounds(stop) && stop != soldier->sGridNo && stop != lead.grid &&
+                PythSpacesAway(stop, lead.grid) < distanceToLead && !PursuitStopClaimed(soldier, loss, stop))
+            {
+                loss.activeApproach = approach;
+                loss.retries = 0;
+                soldier->aiData.usActionData = stop;
+                TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=close_in lastSeen=%d stop=%d distance=%d",
+                    lead.grid, stop, PythSpacesAway(stop, lead.grid));
+                return AI_ACTION_GET_CLOSER;
+            }
+        }
+    }
+
     if (TileIsOutOfBounds(loss.proposedStop) || PursuitStopClaimed(soldier, loss, loss.proposedStop))
     {
-        if (!canMove || soldier->pathing.bLevel != loss.level)
+        if (soldier->pathing.bLevel != loss.level)
             return AI_ACTION_NONE;
+        if (!canMove)
+            return waitForSearch();
 
         for (const INT32 target : loss.approachTargets)
         {
@@ -3124,22 +3204,23 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
                 continue;
 
             loss.activeApproach = target;
+            loss.retries = 0;
             soldier->aiData.usActionData = stop;
             TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=approach_unchecked stop=%d goal=%d", stop, target);
             return AI_ACTION_GET_CLOSER;
         }
-        return AI_ACTION_NONE;
+        return waitForSearch();
     }
 
     if (soldier->sGridNo == loss.proposedStop)
     {
         if (TileIsOutOfBounds(loss.lookAt) || loss.lookAt == soldier->sGridNo)
-            return AI_ACTION_NONE;
+            return waitForSearch();
         const UINT8 direction = GetDirectionFromGridNo(loss.lookAt, soldier);
         const UINT8 stance = gAnimControl[soldier->usAnimState].ubEndHeight;
         if (direction == soldier->ubDirection || !soldier->InternalIsValidStance(direction, stance) ||
             (gfTurnBasedAI && GetAPsToLook(soldier) > soldier->bActionPoints))
-            return AI_ACTION_NONE;
+            return waitForSearch();
 
         soldier->aiData.usActionData = direction;
         TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=look target=%d direction=%d",
@@ -3148,7 +3229,7 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
     }
 
     if (!canMove)
-        return AI_ACTION_NONE;
+        return waitForSearch();
 
     // Use the normal movement entry point so path validation and new sightings
     // can interrupt the search exactly as they do other AI movement.
@@ -3157,9 +3238,10 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
     if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo || PursuitStopClaimed(soldier, loss, stop))
     {
         TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=blocked stop=%d", loss.proposedStop);
-        return AI_ACTION_NONE;
+        return waitForSearch();
     }
     loss.activeApproach = loss.proposedStop;
+    loss.retries = 0;
     soldier->aiData.usActionData = stop;
     TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=move stop=%d goal=%d", stop, loss.proposedStop);
     return AI_ACTION_GET_CLOSER;
@@ -4004,7 +4086,7 @@ namespace
     // Taro: this optional, versioned trailer follows the vanilla save payload.
     // Read errors in the trailer can fall back to fresh AI state.
     constexpr UINT32 tacticalAIMagic = 0x53494154; // TAIS
-    constexpr UINT32 tacticalAISchema = 1;
+    constexpr UINT32 tacticalAISchema = 2;
 
     UINT32 TacticalAIChecksum(const CHAR8* data, size_t size)
     {
@@ -4090,7 +4172,7 @@ namespace
         UINT32 magic = tacticalAIMagic;
         UINT32 schema = tacticalAISchema;
         archive.Fields(magic, schema);
-        if (!archive.ok || magic != tacticalAIMagic || schema != tacticalAISchema)
+        if (!archive.ok || magic != tacticalAIMagic || schema == 0 || schema > tacticalAISchema)
             return false;
 
         archive.Fields(enemyMovementTurn, advanceSectorX, advanceSectorY, advanceSectorZ,
@@ -4146,6 +4228,8 @@ namespace
         {
             archive.Fields(loss.location, loss.level, loss.elapsedRealTime, loss.realTime,
                 loss.searching, loss.proposedStop, loss.lookAt, loss.watchRecordedAtTurn);
+            if (schema >= 2)
+                archive.Field(loss.approached);
             archive.List(loss.approachTargets, 6);
             archive.TileSet(loss.watched);
             archive.TileSet(loss.inspected);
