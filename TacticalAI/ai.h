@@ -195,6 +195,8 @@ INT16 DistanceToClosestFriend( SOLDIERTYPE * pSoldier );
 
 void EndAIDeadlock(void);
 void EndAIGuysTurn( SOLDIERTYPE *pSoldier );
+bool SaveTacticalAIState(HWFILE file);
+void LoadTacticalAIState(const CHAR8* data, UINT32 bytes);
 void TraceAILoadedSave(int slot);
 void TraceAIDecision(const SOLDIERTYPE* soldier, const char* stage, const char* format, ...);
 // Taro: use the soldier's believed disturbance when ranking seek and flank paths.

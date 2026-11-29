@@ -6037,6 +6037,13 @@ BOOLEAN SaveGame( int ubSaveGameID, STR16 pGameDesc )
 		ScreenMsg( FONT_MCOLOR_WHITE, MSG_ERROR, L"ERROR writing rebel command data" );
 		goto FAILED_TO_SAVE;
 	}
+
+	// Taro: append mod state after the standard save payload.
+	if (!SaveTacticalAIState(hFile))
+	{
+		ScreenMsg(FONT_MCOLOR_WHITE, MSG_ERROR, L"ERROR writing tactical AI state");
+		goto FAILED_TO_SAVE;
+	}
 #if LOADSAVEGAME_LOGTIME
 	TimingLog("File read done", 10);
 #endif
@@ -7797,6 +7804,13 @@ BOOLEAN LoadSavedGame( int ubSavedGameID )
 	#ifdef JA2BETAVERSION
 		LoadGameFilePosition(GetBufferPosition(fileBuffer, gpLoadBufferStart), "Rebel Command data");
 	#endif
+
+	// Taro: the optional trailer cannot make the base save unloadable.
+	const auto tacticalAIDataOffset = fileBuffer - gpLoadBufferStart;
+	if (tacticalAIDataOffset >= 0 && tacticalAIDataOffset <= giLoadBufferSize)
+		LoadTacticalAIState(fileBuffer, static_cast<UINT32>(giLoadBufferSize - tacticalAIDataOffset));
+	else
+		LoadTacticalAIState(nullptr, 0);
 
 #if LOADSAVEGAME_LOGTIME
 	TimingLog("File read done", 10);

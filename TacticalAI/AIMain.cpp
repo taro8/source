@@ -219,6 +219,8 @@ UINT32 guiAIStartCounter = 0, guiAILastCounter = 0;
 #include <limits>
 #include <queue>
 #include <memory>
+#include <type_traits>
+#include "FileMan.h"
 #include <functional>
 #include <utility>
 #include <tuple>
@@ -290,6 +292,7 @@ namespace
         UINT8 lastDirection = 0;
         INT32 proposedStop = NOWHERE;
         INT32 lookAt = NOWHERE;
+        std::vector<INT32> approachTargets;
         std::shared_ptr<PursuitArea> area;
         unsigned watchRecordedAtTurn = pursuitMaxTurns;
         std::unordered_map<INT32, bool> watched;
@@ -2774,10 +2777,16 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
             }
         }
 
-        int chosenFacing = 0;
-        for (int direction = 1; direction < NUM_WORLD_DIRECTIONS; ++direction)
-            if (facingValue[direction] > facingValue[chosenFacing])
+        int chosenFacing = -1;
+        for (int direction = 0; direction < NUM_WORLD_DIRECTIONS; ++direction)
+        {
+            if (stop.second == soldier->sGridNo && direction == soldier->ubDirection)
+                continue;
+            if (chosenFacing < 0 || facingValue[direction] > facingValue[chosenFacing])
                 chosenFacing = direction;
+        }
+        if (chosenFacing < 0)
+            continue;
         const int gain = facingGain[chosenFacing];
         const INT32 revealed = facingTarget[chosenFacing];
         if (gain == 0)
@@ -2806,6 +2815,23 @@ static bool TracePursuitEstimate(SOLDIERTYPE* soldier, PursuitLoss& loss, int ag
     }
     loss.proposedStop = bestStop;
     loss.lookAt = firstRevealed;
+    loss.approachTargets.clear();
+    // Taro: when local views cannot reveal the assigned band, keep a few
+    // unchecked destinations for the normal pathfinder to approach.
+    if (TileIsOutOfBounds(bestStop) && soldier->pathing.bLevel == level)
+    {
+        std::vector<std::pair<int, INT32>> approaches;
+        for (const INT32 grid : unseen)
+        {
+            if (grid != lastSeen && grid != soldier->sGridNo)
+                approaches.emplace_back(PythSpacesAway(soldier->sGridNo, grid), grid);
+        }
+        constexpr size_t maxApproaches = 6;
+        const size_t count = min(maxApproaches, approaches.size());
+        std::partial_sort(approaches.begin(), approaches.begin() + count, approaches.end());
+        for (size_t index = 0; index < count; ++index)
+            loss.approachTargets.push_back(approaches[index].second);
+    }
     TraceAIDecision(soldier, "PURSUIT_TEAM", "contact=%d partners=%u sharedTiles=%u otherStops=%u band=%u bandUnseen=%u stop=%d supported=%d",
         contactId, partners, sharedTiles, static_cast<unsigned>(alliedStops.size()),
         assignedBand < pursuitMaxTurns ? assignedBand + 1 : 0, static_cast<unsigned>(unseen.size()),
@@ -3035,7 +3061,22 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
         return AI_ACTION_CHANGE_FACING;
     }
     if (TileIsOutOfBounds(loss.proposedStop))
+    {
+        if (!canMove || soldier->pathing.bLevel != loss.level)
+            return AI_ACTION_NONE;
+
+        for (const INT32 target : loss.approachTargets)
+        {
+            const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, target, 0, AI_ACTION_GET_CLOSER, 0);
+            if (TileIsOutOfBounds(stop) || stop == soldier->sGridNo || stop == lead.grid)
+                continue;
+
+            soldier->aiData.usActionData = stop;
+            TraceAIDecision(soldier, "PURSUIT_ACTION", "choice=approach_unchecked stop=%d goal=%d", stop, target);
+            return AI_ACTION_GET_CLOSER;
+        }
         return AI_ACTION_NONE;
+    }
 
     if (soldier->sGridNo == loss.proposedStop)
     {
@@ -3813,11 +3854,22 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     }
 }
 
-void TraceAILoadedSave(int slot)
+static void ResetTacticalAIState()
 {
-    // Taro: remembered route goals belong to the current loaded battle.
+    // Taro: saves without an AI trailer start with fresh mod state.
     routeVisibility.owner = nullptr;
+    exposurePathSoldier = nullptr;
+    enemyMovementTurn = 0;
+    advanceSectorX = 0;
+    advanceSectorY = 0;
+    advanceSectorZ = -1;
     advanceAssignments.clear();
+    for (auto& value : safeMovementStops)
+        value = {};
+    for (auto& value : interruptedAdvanceSteps)
+        value = {};
+    for (auto& value : contactPreparations)
+        value = {};
     for (auto& exit : recentCoverExits)
         exit = {};
     for (auto& shot : recentGunfire)
@@ -3846,6 +3898,223 @@ void TraceAILoadedSave(int slot)
         stage = {};
     for (auto& threat : routeTraceThreats)
         threat = {};
+}
+
+namespace
+{
+    // Taro: this optional, versioned trailer follows the vanilla save payload.
+    // Read errors in the trailer can fall back to fresh AI state.
+    constexpr UINT32 tacticalAIMagic = 0x53494154; // TAIS
+    constexpr UINT32 tacticalAISchema = 1;
+
+    UINT32 TacticalAIChecksum(const CHAR8* data, size_t size)
+    {
+        UINT32 hash = 2166136261u;
+        for (size_t i = 0; i < size; ++i)
+            hash = (hash ^ static_cast<unsigned char>(data[i])) * 16777619u;
+        return hash;
+    }
+
+    struct TacticalAIArchive
+    {
+        bool reading = false;
+        bool ok = true;
+        const CHAR8* data = nullptr;
+        size_t remaining = 0;
+        std::vector<CHAR8> output;
+
+        template<typename T>
+        void Field(T& value)
+        {
+            static_assert(std::is_trivially_copyable_v<T>);
+            if (!ok)
+                return;
+            if (reading)
+            {
+                if (sizeof(value) > remaining)
+                {
+                    ok = false;
+                    return;
+                }
+                std::memcpy(&value, data, sizeof(value));
+                data += sizeof(value);
+                remaining -= sizeof(value);
+            }
+            else
+            {
+                const auto* first = reinterpret_cast<const CHAR8*>(&value);
+                output.insert(output.end(), first, first + sizeof(value));
+            }
+        }
+
+        template<typename... T>
+        void Fields(T&... values)
+        {
+            (Field(values), ...);
+        }
+
+        UINT32 Count(size_t size, UINT32 limit)
+        {
+            UINT32 count = static_cast<UINT32>(size);
+            Field(count);
+            if (count > limit)
+                ok = false;
+            return ok ? count : 0;
+        }
+
+        template<typename T>
+        void List(std::vector<T>& values, UINT32 limit)
+        {
+            const UINT32 count = Count(values.size(), limit);
+            if (reading && ok)
+                values.resize(count);
+            if (ok)
+                for (auto& value : values)
+                    Field(value);
+        }
+
+        void TileSet(std::unordered_map<INT32, bool>& tiles)
+        {
+            std::vector<INT32> keys;
+            if (!reading)
+                for (const auto& tile : tiles)
+                    keys.push_back(tile.first);
+            List(keys, pursuitMaxTiles);
+            if (reading && ok)
+                for (const INT32 grid : keys)
+                    tiles.emplace(grid, true);
+        }
+    };
+
+    bool TransferTacticalAIState(TacticalAIArchive& archive)
+    {
+        UINT32 magic = tacticalAIMagic;
+        UINT32 schema = tacticalAISchema;
+        archive.Fields(magic, schema);
+        if (!archive.ok || magic != tacticalAIMagic || schema != tacticalAISchema)
+            return false;
+
+        archive.Fields(enemyMovementTurn, advanceSectorX, advanceSectorY, advanceSectorZ,
+            safeMovementStops, routeTraceThreats, recentCoverExits, recentGunfire, buddyTeams,
+            recentReacquire, interruptedAdvanceSteps, contactPreparations, recentCautiousDetours,
+            flankObjectives, plannedFiringMoves, failedFiringMoves, lastCoverMoves,
+            incomingPressure, contactPeeks, contactPeekStages);
+        if (!archive.ok)
+            return false;
+
+        const UINT32 assignmentCount = archive.Count(advanceAssignments.size(), WORLD_MAX);
+        if (archive.reading && archive.ok)
+            advanceAssignments.resize(assignmentCount);
+        for (auto& assignment : advanceAssignments)
+        {
+            archive.Fields(assignment.grid, assignment.level, assignment.contact, assignment.failedOwner);
+            archive.List(assignment.owners, TOTAL_SOLDIERS);
+            if (!archive.ok)
+                return false;
+        }
+
+        std::vector<std::shared_ptr<PursuitArea>> areas;
+        if (!archive.reading)
+            for (const auto& loss : pursuitLosses)
+                if (loss.area && std::find(areas.begin(), areas.end(), loss.area) == areas.end())
+                    areas.push_back(loss.area);
+        const UINT32 areaCount = archive.Count(areas.size(), TOTAL_SOLDIERS);
+        if (!archive.ok)
+            return false;
+        if (archive.reading)
+        {
+            areas.resize(areaCount);
+            for (auto& area : areas)
+                area = std::make_shared<PursuitArea>();
+        }
+        for (const auto& area : areas)
+        {
+            archive.Fields(area->expandedTurns, area->searched);
+            const UINT32 tileCount = archive.Count(area->possible.size(), pursuitMaxTiles);
+            if (!archive.ok || area->expandedTurns > pursuitMaxTurns)
+                return false;
+            if (archive.reading)
+                area->possible.resize(tileCount);
+            for (auto& tile : area->possible)
+            {
+                archive.Fields(tile.first, tile.second);
+                if (!archive.ok || tile.first < 0 || tile.first > pursuitMaxMovementCost ||
+                    TileIsOutOfBounds(tile.second))
+                    return false;
+            }
+        }
+        for (auto& loss : pursuitLosses)
+        {
+            archive.Fields(loss.location, loss.level, loss.elapsedRealTime, loss.realTime,
+                loss.searching, loss.proposedStop, loss.lookAt, loss.watchRecordedAtTurn);
+            archive.List(loss.approachTargets, 6);
+            archive.TileSet(loss.watched);
+            archive.TileSet(loss.inspected);
+            UINT32 index = areaCount;
+            if (!archive.reading && loss.area)
+                index = static_cast<UINT32>(std::find(areas.begin(), areas.end(), loss.area) - areas.begin());
+            archive.Field(index);
+            if (!archive.ok || index > areaCount || loss.elapsedRealTime > pursuitMaxElapsedMs)
+                return false;
+            if (archive.reading && index < areaCount)
+                loss.area = areas[index];
+        }
+        return archive.ok;
+    }
+}
+
+bool SaveTacticalAIState(HWFILE file)
+{
+    TacticalAIArchive archive;
+    if (!TransferTacticalAIState(archive))
+        return false;
+    UINT32 checksum = TacticalAIChecksum(archive.output.data(), archive.output.size());
+    archive.Field(checksum);
+    const UINT32 size = static_cast<UINT32>(archive.output.size());
+    UINT32 written = 0;
+    return FileWrite(file, archive.output.data(), size, &written) && written == size;
+}
+
+void LoadTacticalAIState(const CHAR8* data, UINT32 bytes)
+{
+    ResetTacticalAIState();
+    if (bytes < sizeof(UINT32))
+        return;
+    UINT32 magic = 0;
+    std::memcpy(&magic, data, sizeof(magic));
+    if (magic != tacticalAIMagic)
+        return;
+
+    // Taro: validate the optional payload before restoring any runtime state.
+    if (bytes < 3 * sizeof(UINT32))
+        return;
+    const size_t payloadSize = bytes - sizeof(UINT32);
+    UINT32 checksum = 0;
+    std::memcpy(&checksum, data + payloadSize, sizeof(checksum));
+    if (checksum != TacticalAIChecksum(data, payloadSize))
+    {
+        DebugMsg(TOPIC_JA2, DBG_LEVEL_3, "Taro: tactical AI trailer checksum mismatch, using fresh AI state");
+        return;
+    }
+
+    TacticalAIArchive archive;
+    archive.reading = true;
+    archive.data = data;
+    archive.remaining = payloadSize;
+    if (!TransferTacticalAIState(archive) || archive.remaining != 0)
+    {
+        ResetTacticalAIState();
+        DebugMsg(TOPIC_JA2, DBG_LEVEL_3, "Taro: tactical AI trailer unreadable, using fresh AI state");
+    }
+}
+
+void TraceAILoadedSave(int slot)
+{
+    // Taro: restart elapsed-time sampling after loading the battle.
+    routeVisibility.owner = nullptr;
+    const UINT32 now = GetJA2Clock();
+    for (auto& loss : pursuitLosses)
+        loss.sampledAt = now;
 
     if (AITraceSoldier() == -1)
         return;
