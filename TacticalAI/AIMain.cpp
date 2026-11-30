@@ -298,6 +298,15 @@ namespace
     };
 
     // Taro: keep a recent loss through the turn-based to real-time transition.
+    // Taro: dying or departed units cannot sustain an identified pursuit.
+    bool IsActivePursuitTarget(INT32 id)
+    {
+        if (id < 0)
+            return true;
+        const auto* target = id < TOTAL_SOLDIERS ? MercPtrs[id] : nullptr;
+        return target && target->bActive && target->bInSector && target->stats.bLife >= OKLIFE;
+    }
+
     struct PursuitLoss
     {
         RecentCoverExit location;
@@ -335,6 +344,8 @@ namespace
         UINT8 direction = 0;
         UINT8 stance = 0;
         INT32 goal = NOWHERE;
+        INT32 lastMoveOrigin = NOWHERE;
+        INT32 lastMoveStop = NOWHERE;
         INT32 investigation = NOWHERE;
         INT32 blockedInvestigation = NOWHERE;
         UINT32 blockedInvestigationAt = 0;
@@ -354,6 +365,16 @@ namespace
         SweepSearcher searchers[TOTAL_SOLDIERS];
     };
     SectorSweep sectorSweep;
+
+    // Taro: retain provenance for the engine's anonymous noise slots.
+    struct SweepNoiseReport
+    {
+        INT32 grid = NOWHERE;
+        INT8 level = -1;
+        BOOLEAN excluded = FALSE;
+    };
+    SweepNoiseReport privateSweepNoise[TOTAL_SOLDIERS];
+    SweepNoiseReport publicSweepNoise[MAXTEAMS];
 
     bool SweepInCurrentSector()
     {
@@ -2888,7 +2909,7 @@ void AIRecordPursuitLoss(SOLDIERTYPE* soldier, SoldierID target, INT32 lastSeen,
 {
     if (soldier->bTeam != ENEMY_TEAM || !IS_MERC_BODY_TYPE(soldier) ||
         soldier->ubID.i >= TOTAL_SOLDIERS || target.i >= TOTAL_SOLDIERS ||
-        TileIsOutOfBounds(lastSeen) || level < 0 || level > 1)
+        !IsActivePursuitTarget(static_cast<INT32>(target.i)) || TileIsOutOfBounds(lastSeen) || level < 0 || level > 1)
         return;
 
     pursuitLosses[soldier->ubID.i] = {{lastSeen, enemyMovementTurn, gWorldSectorX, gWorldSectorY, gbWorldSectorZ,
@@ -2904,7 +2925,8 @@ static bool HasVisiblePursuitContact(SOLDIERTYPE* soldier)
     for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
     {
         const auto* opponent = MercSlots[slot];
-        if (opponent && opponent->bSide != soldier->bSide && !CONSIDERED_NEUTRAL(soldier, opponent) &&
+        if (opponent && IsActivePursuitTarget(static_cast<INT32>(opponent->ubID.i)) &&
+            opponent->bSide != soldier->bSide && !CONSIDERED_NEUTRAL(soldier, opponent) &&
             Knowledge(soldier, opponent->ubID) == SEEN_CURRENTLY)
             return true;
     }
@@ -2951,7 +2973,7 @@ static void TracePursuitUpdate(SOLDIERTYPE* soldier, bool realTime)
         }
     }
     const auto& location = loss.location;
-    if (loss.Searched() || TileIsOutOfBounds(location.grid) || location.sectorX != gWorldSectorX ||
+    if (loss.Searched() || !IsActivePursuitTarget(location.threat) || TileIsOutOfBounds(location.grid) || location.sectorX != gWorldSectorX ||
         location.sectorY != gWorldSectorY || location.sectorZ != gbWorldSectorZ ||
         TileIsOutOfBounds(soldier->sGridNo) || soldier->pathing.bLevel < 0 || soldier->pathing.bLevel > 1)
         return;
@@ -3039,7 +3061,7 @@ void AIObservePursuitDisturbance(SOLDIERTYPE* soldier, INT32 grid, INT8 level)
     const auto& location = loss.location;
     const bool sameSector = location.sectorX == gWorldSectorX && location.sectorY == gWorldSectorY &&
         location.sectorZ == gbWorldSectorZ;
-    if (sameSector && !TileIsOutOfBounds(location.grid) &&
+    if (sameSector && !TileIsOutOfBounds(location.grid) && IsActivePursuitTarget(location.threat) &&
         (!loss.Searched() || (location.grid == grid && loss.level == level)))
         return;
 
@@ -3061,7 +3083,7 @@ bool AIHasActivePursuit(const SOLDIERTYPE* soldier)
         return false;
     const auto& loss = pursuitLosses[soldier->ubID.i];
     const auto& lead = loss.location;
-    return loss.searching && !loss.Searched() && lead.sectorX == gWorldSectorX &&
+    return loss.searching && !loss.Searched() && IsActivePursuitTarget(lead.threat) && lead.sectorX == gWorldSectorX &&
         lead.sectorY == gWorldSectorY && lead.sectorZ == gbWorldSectorZ;
 }
 
@@ -3078,7 +3100,7 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
 
     auto& loss = pursuitLosses[soldier->ubID.i];
     const auto& lead = loss.location;
-    if (loss.Searched() || loss.realTime == gfTurnBasedAI || TileIsOutOfBounds(lead.grid) ||
+    if (loss.Searched() || !IsActivePursuitTarget(lead.threat) || loss.realTime == gfTurnBasedAI || TileIsOutOfBounds(lead.grid) ||
         lead.sectorX != gWorldSectorX || lead.sectorY != gWorldSectorY || lead.sectorZ != gbWorldSectorZ ||
         HasVisiblePursuitContact(soldier))
         return AI_ACTION_NONE;
@@ -3283,6 +3305,29 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
 
 // Taro: retain the sweep in either timing mode until sight is regained or
 // an unresolved pursuit takes priority.
+void AIRecordSweepNoiseSource(const SOLDIERTYPE* soldier, INT32 grid, INT8 level, bool excluded)
+{
+    if (soldier->ubID.i < TOTAL_SOLDIERS)
+        privateSweepNoise[soldier->ubID.i] = {grid, level, static_cast<BOOLEAN>(excluded)};
+}
+
+void AIShareSweepNoiseSource(const SOLDIERTYPE* soldier, INT8 team)
+{
+    auto& report = publicSweepNoise[team];
+    report = {};
+    if (soldier && soldier->ubID.i < TOTAL_SOLDIERS)
+        report = privateSweepNoise[soldier->ubID.i];
+}
+
+bool AIIgnoreSweepNoise(const SOLDIERTYPE* soldier, INT32 grid, INT8 level, bool shared)
+{
+    if (soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
+        !SweepInCurrentSector() || sectorSweep.inspected[0].empty())
+        return false;
+    const auto& report = shared ? publicSweepNoise[soldier->bTeam] : privateSweepNoise[soldier->ubID.i];
+    return report.excluded && report.grid == grid && report.level == level;
+}
+
 bool AIHasActiveSweep(const SOLDIERTYPE* soldier)
 {
     if (soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
@@ -3320,9 +3365,10 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         if (TileIsOutOfBounds(lead.grid) || lead.sectorX != gWorldSectorX ||
             lead.sectorY != gWorldSectorY || lead.sectorZ != gbWorldSectorZ)
             continue;
-        if (!loss.Searched())
+        if (loss.Searched())
+            completedPursuit = true;
+        else if (IsActivePursuitTarget(lead.threat))
             return AI_ACTION_NONE;
-        completedPursuit = true;
     }
 
     if (!SweepInCurrentSector() || sectorSweep.inspected[0].empty())
@@ -3403,9 +3449,11 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
     // Taro: investigate current noise reports without replacing the sweep goal.
     const UINT32 now = GetJA2Clock();
     auto& investigated = sectorSweep.investigated[level];
-    const INT32 privateNoise = soldier->aiData.ubNoiseVolume && soldier->bNoiseLevel == level
+    const INT32 privateNoise = soldier->aiData.ubNoiseVolume && soldier->bNoiseLevel == level &&
+        !AIIgnoreSweepNoise(soldier, soldier->aiData.sNoiseGridno, level, false)
         ? soldier->aiData.sNoiseGridno : NOWHERE;
-    const INT32 publicNoise = gubPublicNoiseVolume[soldier->bTeam] && gbPublicNoiseLevel[soldier->bTeam] == level
+    const INT32 publicNoise = gubPublicNoiseVolume[soldier->bTeam] && gbPublicNoiseLevel[soldier->bTeam] == level &&
+        !AIIgnoreSweepNoise(soldier, gsPublicNoiseGridNo[soldier->bTeam], level, true)
         ? gsPublicNoiseGridNo[soldier->bTeam] : NOWHERE;
     if (TileIsOutOfBounds(searcher.investigation))
     {
@@ -3452,7 +3500,8 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
                     now - other.blockedInvestigationAt < 20000u)
                     continue;
                 if (noise != publicNoise && !(ally->aiData.ubNoiseVolume &&
-                    ally->bNoiseLevel == level && ally->aiData.sNoiseGridno == noise))
+                    ally->bNoiseLevel == level && ally->aiData.sNoiseGridno == noise &&
+                    !AIIgnoreSweepNoise(ally, noise, level, false)))
                     continue;
 
                 const int otherDistance = PythSpacesAway(ally->sGridNo, noise);
@@ -3599,6 +3648,9 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         }
     }
 
+    // Taro: allow movement through the previous tile without selecting it
+    // as another sweep stop. Looking back remains a valid observation.
+    const INT32 previousStop = searcher.lastMoveStop == origin ? searcher.lastMoveOrigin : NOWHERE;
     const auto tryGoal = [&](INT32 goal) -> INT8
     {
         const UINT8 direction = GetDirectionFromGridNo(goal, soldier);
@@ -3620,7 +3672,7 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         {
             // Taro: inspect the affordable route prefix for a covered stop.
             // Prefer enough progress to avoid stopping at every isolated tile.
-            INT32 stop = reachable;
+            INT32 stop = reachable == previousStop ? NOWHERE : reachable;
             INT32 tile = origin;
             int bestScore = (std::numeric_limits<int>::min)();
             for (unsigned step = soldier->pathing.usPathIndex; step < soldier->pathing.usPathDataSize &&
@@ -3634,7 +3686,8 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
                     break;
                 tile = next;
                 const int progress = static_cast<int>(step - soldier->pathing.usPathIndex + 1);
-                if ((tile == reachable || progress >= 2) && NewOKDestination(soldier, tile, TRUE, level))
+                if (tile != previousStop && (tile == reachable || progress >= 2) &&
+                    NewOKDestination(soldier, tile, TRUE, level))
                 {
                     const int separation = teammates.empty() ? 0 : max(0, supportDistance(tile) - supportRange);
                     const int score = progress * 2 + (AnyCoverAtSpot(soldier, tile) ? 12 : 0) -
@@ -3648,8 +3701,19 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
                 if (tile == reachable)
                     break;
             }
+            if (TileIsOutOfBounds(stop))
+            {
+                soldier->pathing.bPathStored = FALSE;
+                searcher.goal = NOWHERE;
+                searcher.blocked[goal] = now;
+                TraceAIDecision(soldier, "SWEEP_ACTION", "choice=avoid_reverse goal=%d previous=%d",
+                    goal, previousStop);
+                return AI_ACTION_NONE;
+            }
             if (stop != reachable)
                 soldier->pathing.bPathStored = FALSE;
+            searcher.lastMoveOrigin = origin;
+            searcher.lastMoveStop = stop;
             soldier->aiData.usActionData = stop;
             TraceAIDecision(soldier, "SWEEP_ACTION", "choice=move goal=%d stop=%d level=%d covered=%d buddyDistance=%d",
                 goal, stop, level, static_cast<int>(AnyCoverAtSpot(soldier, stop)),
@@ -4485,8 +4549,13 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     // Taro: reacquisition supersedes the shared estimate for this contact.
     if (observer->bTeam == ENEMY_TEAM)
     {
-        if (previous != SEEN_CURRENTLY && !TileIsOutOfBounds(targetGrid) &&
-            SweepInCurrentSector() && !sectorSweep.inspected[0].empty())
+        // Taro: the sight trace also reports bystanders. Only a live hostile
+        // changes the area's sweep coverage.
+        const SOLDIERTYPE* contact = target != NOBODY && target.i < TOTAL_SOLDIERS ? MercPtrs[target.i] : nullptr;
+        if (contact && contact->bActive && contact->bInSector && contact->stats.bLife >= OKLIFE &&
+            contact->bSide != observer->bSide && !CONSIDERED_NEUTRAL(observer, contact) &&
+            !CONSIDERED_NEUTRAL(contact, observer) && previous != SEEN_CURRENTLY &&
+            !TileIsOutOfBounds(targetGrid) && SweepInCurrentSector() && !sectorSweep.inspected[0].empty())
         {
             // Taro: this contact can have moved locally while sweep is paused.
             // Reopen only the surrounding search area, including both levels.
@@ -4758,6 +4827,10 @@ bool SaveTacticalAIState(HWFILE file)
 void LoadTacticalAIState(const CHAR8* data, UINT32 bytes)
 {
     sectorSweep = {};
+    for (auto& report : privateSweepNoise)
+        report = {};
+    for (auto& report : publicSweepNoise)
+        report = {};
     ResetTacticalAIState();
     if (bytes < sizeof(UINT32))
         return;

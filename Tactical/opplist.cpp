@@ -69,7 +69,7 @@ void OurNoise( SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel, UINT8 ubTerrT
 void TheirNoise( SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel, UINT8 ubTerrType, UINT8 ubVolume, UINT8 ubNoiseType, STR16 zNoiseMessage = NULL );
 void ProcessNoise( SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel, UINT8 ubTerrType, UINT8 ubBaseVolume, UINT8 ubNoiseType, STR16 zNoiseMessage = NULL );
 UINT8 CalcEffVolume(SOLDIERTYPE *pSoldier, INT32 sGridNo, INT8 bLevel, UINT8 ubNoiseType, UINT8 ubBaseVolume, UINT8 ubTerrType1, UINT8 ubTerrType2);
-void HearNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel, UINT8 ubVolume, UINT8 ubNoiseType, UINT8 *ubSeen);
+void HearNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel, UINT8 ubVolume, UINT8 ubNoiseType, UINT8 *ubSeen, bool excludeFromSweep);
 void TellPlayerAboutNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel, UINT8 ubVolume, UINT8 ubNoiseType, UINT8 ubNoiseDir,  STR16 zNoiseMessage = NULL );
 void OurTeamSeesSomeone( SOLDIERTYPE * pSoldier, INT8 bNumReRevealed, INT8 bNumNewEnemies );
 
@@ -3896,6 +3896,7 @@ void RadioSightings(SOLDIERTYPE *pSoldier, UINT16 ubAbout, UINT8 ubTeamToRadioTo
 		gsPublicNoiseGridNo[ubTeamToRadioTo] 	= pSoldier->aiData.sNoiseGridno;
 		gbPublicNoiseLevel[ubTeamToRadioTo] 	= pSoldier->bNoiseLevel;
 		gubPublicNoiseVolume[ubTeamToRadioTo] 	= pSoldier->aiData.ubNoiseVolume;
+		AIShareSweepNoiseSource(pSoldier, ubTeamToRadioTo);
 	}
 
 
@@ -6089,7 +6090,16 @@ void ProcessNoise( SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel, UINT8 ubT
 			if (ubEffVolume > 0)
 			{
 				// ALL RIGHT!	Passed all the tests, this listener hears this noise!!!
-				HearNoise(pSoldier,ubSource,sGridNo,bLevel,ubEffVolume,ubNoiseType, (UINT8 *)&bSeen);
+				// Taro: a dying source does not create private or shared enemy AI noise reports.
+				if (pSoldier->bTeam == ENEMY_TEAM && ubNoiseMaker != NOBODY &&
+					ubNoiseMaker->stats.bLife < OKLIFE)
+					continue;
+
+				// Taro: classify the original source before hearing anonymizes it.
+				const bool excludeFromSweep = ubNoiseMaker != NOBODY &&
+					(ubNoiseMaker->bTeam == CIV_TEAM || CONSIDERED_NEUTRAL(pSoldier, ubNoiseMaker) ||
+						CONSIDERED_NEUTRAL(ubNoiseMaker, pSoldier));
+				HearNoise(pSoldier,ubSource,sGridNo,bLevel,ubEffVolume,ubNoiseType, (UINT8 *)&bSeen, excludeFromSweep);
 				bHeard = TRUE;
 				ubNoiseDir = GetDirectionFromCenterCellXYGridNo(pSoldier->sGridNo, sGridNo);
 
@@ -6367,7 +6377,7 @@ UINT8 CalcEffVolume(SOLDIERTYPE *pSoldier, INT32 sGridNo, INT8 bLevel, UINT8 ubN
 
 
 void HearNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT8 bLevel,
- UINT8 ubVolume, UINT8 ubNoiseType, UINT8 *ubSeen)
+ UINT8 ubVolume, UINT8 ubNoiseType, UINT8 *ubSeen, bool excludeFromSweep)
 {
 	INT16		sNoiseX, sNoiseY;
 	INT8		bHadToTurn = FALSE, bSourceSeen = FALSE;
@@ -6504,6 +6514,7 @@ void HearNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT
 				// yes it is, so remember this noise INSTEAD (old noise is forgotten)
 				pSoldier->aiData.sNoiseGridno = sGridNo;
 				pSoldier->bNoiseLevel = bLevel;
+				AIRecordSweepNoiseSource(pSoldier, sGridNo, bLevel, excludeFromSweep);
 
 				// no matter how loud noise was, don't remember it for more than 12 turns!
 				pSoldier->aiData.ubNoiseVolume = min(ubVolumeScaled, MAX_MISC_NOISE_DURATION);
@@ -6553,6 +6564,7 @@ void HearNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT
 				// yes it is, so remember this noise INSTEAD (old noise is forgotten)
 				pSoldier->aiData.sNoiseGridno = sGridNo;
 				pSoldier->bNoiseLevel = bLevel;
+				AIRecordSweepNoiseSource(pSoldier, sGridNo, bLevel, excludeFromSweep);
 
 				// no matter how loud noise was, don't remember it for more than 12 turns!
 				pSoldier->aiData.ubNoiseVolume = min(ubVolumeScaled, MAX_MISC_NOISE_DURATION);
@@ -6661,6 +6673,7 @@ void HearNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT
 				// yes it is, so remember this noise INSTEAD (old noise is forgotten)
 				pSoldier->aiData.sNoiseGridno = sGridNo;
 				pSoldier->bNoiseLevel = bLevel;
+				AIRecordSweepNoiseSource(pSoldier, sGridNo, bLevel, excludeFromSweep);
 
 				// no matter how loud noise was, don't remember it for more than 12 turns!
 				pSoldier->aiData.ubNoiseVolume = min(ubVolumeScaled, MAX_MISC_NOISE_DURATION);
@@ -6678,6 +6691,7 @@ void HearNoise(SOLDIERTYPE *pSoldier, SoldierID ubNoiseMaker, INT32 sGridNo, INT
 				// yes it is, so remember this noise INSTEAD (old noise is forgotten)
 				pSoldier->aiData.sNoiseGridno = sGridNo;
 				pSoldier->bNoiseLevel = bLevel;
+				AIRecordSweepNoiseSource(pSoldier, sGridNo, bLevel, excludeFromSweep);
 
 				// no matter how loud noise was, don't remember it for more than 12 turns!
 				pSoldier->aiData.ubNoiseVolume = min(ubVolumeScaled, MAX_MISC_NOISE_DURATION);

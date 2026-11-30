@@ -33,6 +33,7 @@ void CallAvailableTeamEnemiesTo( INT32 sGridNo, INT8 bTeam )
 			// make this team (publicly) aware of the "noise"
 			gsPublicNoiseGridNo[bTeam] = sGridNo;
 			gubPublicNoiseVolume[bTeam] = MAX_MISC_NOISE_DURATION;
+			AIShareSweepNoiseSource(nullptr, bTeam);
 
 			// new situation for everyone;
 			SoldierID iLoop2 = gTacticalStatus.Team[ bTeam ].bFirstID;

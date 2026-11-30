@@ -1222,8 +1222,8 @@ INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel
 	{
 		pOpponent = MercSlots[ uiLoop ];
 
-		// if this merc is inactive, at base, on assignment, or dead
-		if (!pOpponent)
+		// Taro: dying opponents do not provide a disturbance for enemy AI.
+		if (!pOpponent || (pSoldier->bTeam == ENEMY_TEAM && pOpponent->stats.bLife < OKLIFE))
 		{
 			continue;			// next merc
 		}
@@ -1337,7 +1337,8 @@ INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel
 	}
 	
 	// if any "misc. noise" was also heard recently	
-	if (!TileIsOutOfBounds(pSoldier->aiData.sNoiseGridno) && pSoldier->aiData.sNoiseGridno != sClosestDisturbance)
+	if (!TileIsOutOfBounds(pSoldier->aiData.sNoiseGridno) && pSoldier->aiData.sNoiseGridno != sClosestDisturbance &&
+		!AIIgnoreSweepNoise(pSoldier, pSoldier->aiData.sNoiseGridno, pSoldier->bNoiseLevel, false))
 	{
 		// test this gridno, too
 		sGridNo = pSoldier->aiData.sNoiseGridno;
@@ -1385,7 +1386,8 @@ INT32 ClosestReachableDisturbance(SOLDIERTYPE *pSoldier, BOOLEAN * pfChangeLevel
 
 
 	// if any PUBLIC "misc. noise" was also heard recently	
-	if (!TileIsOutOfBounds(*pusNoiseGridNo) && *pusNoiseGridNo != sClosestDisturbance )
+	if (!TileIsOutOfBounds(*pusNoiseGridNo) && *pusNoiseGridNo != sClosestDisturbance &&
+		!AIIgnoreSweepNoise(pSoldier, *pusNoiseGridNo, *pbNoiseLevel, true))
 	{
 		// test this gridno, too
 		sGridNo = *pusNoiseGridNo;
