@@ -335,6 +335,9 @@ namespace
         UINT8 direction = 0;
         UINT8 stance = 0;
         INT32 goal = NOWHERE;
+        INT32 investigation = NOWHERE;
+        INT32 blockedInvestigation = NOWHERE;
+        UINT32 blockedInvestigationAt = 0;
         unsigned lastWatchTurn = static_cast<unsigned>(-1);
         std::unordered_map<INT32, UINT32> blocked;
     };
@@ -347,6 +350,7 @@ namespace
         std::vector<UINT8> inspected[2];
         std::vector<INT32> tiles[2];
         unsigned remaining[2] = {};
+        std::unordered_map<INT32, UINT32> investigated[2];
         SweepSearcher searchers[TOTAL_SOLDIERS];
     };
     SectorSweep sectorSweep;
@@ -3281,9 +3285,11 @@ INT8 AIChoosePursuitAction(SOLDIERTYPE* soldier, bool canMove)
 // an unresolved pursuit takes priority.
 bool AIHasActiveSweep(const SOLDIERTYPE* soldier)
 {
-    return soldier->bTeam == ENEMY_TEAM && soldier->ubID.i < TOTAL_SOLDIERS &&
-        SweepInCurrentSector() && !sectorSweep.inspected[0].empty() &&
-        !TileIsOutOfBounds(sectorSweep.searchers[soldier->ubID.i].goal);
+    if (soldier->bTeam != ENEMY_TEAM || soldier->ubID.i >= TOTAL_SOLDIERS ||
+        !SweepInCurrentSector() || sectorSweep.inspected[0].empty())
+        return false;
+    const auto& searcher = sectorSweep.searchers[soldier->ubID.i];
+    return !TileIsOutOfBounds(searcher.goal) || !TileIsOutOfBounds(searcher.investigation);
 }
 
 INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
@@ -3391,9 +3397,99 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
 
     if (!TileIsOutOfBounds(searcher.goal) && inspected[searcher.goal])
         searcher.goal = NOWHERE;
-    if (!sectorSweep.remaining[level])
-        return AI_ACTION_NONE;
     if (!canMove || soldier->aiData.bOrders == STATIONARY)
+        return AI_ACTION_NONE;
+
+    // Taro: investigate current noise reports without replacing the sweep goal.
+    const UINT32 now = GetJA2Clock();
+    auto& investigated = sectorSweep.investigated[level];
+    const INT32 privateNoise = soldier->aiData.ubNoiseVolume && soldier->bNoiseLevel == level
+        ? soldier->aiData.sNoiseGridno : NOWHERE;
+    const INT32 publicNoise = gubPublicNoiseVolume[soldier->bTeam] && gbPublicNoiseLevel[soldier->bTeam] == level
+        ? gsPublicNoiseGridNo[soldier->bTeam] : NOWHERE;
+    if (TileIsOutOfBounds(searcher.investigation))
+    {
+        // Taro: prefer the nearer report if this soldier can respond to both.
+        INT32 reports[] = {privateNoise, publicNoise};
+        if (!TileIsOutOfBounds(publicNoise) && (TileIsOutOfBounds(privateNoise) ||
+            PythSpacesAway(origin, publicNoise) < PythSpacesAway(origin, privateNoise)))
+            std::swap(reports[0], reports[1]);
+        for (const INT32 noise : reports)
+        {
+            if (TileIsOutOfBounds(noise) ||
+                (searcher.blockedInvestigation == noise && now - searcher.blockedInvestigationAt < 20000u))
+                continue;
+            const auto checked = investigated.find(noise);
+            if (checked != investigated.end() && now - checked->second < 20000u)
+                continue;
+            // Taro: each grid/level is a separate assignment. Compare only
+            // available soldiers who received this report.
+            bool assignedElsewhere = false;
+            const int distance = PythSpacesAway(origin, noise);
+            for (UINT32 slot = 0; slot < guiNumMercSlots; ++slot)
+            {
+                auto* ally = MercSlots[slot];
+                if (!ally || ally == soldier || !ally->bActive || !ally->bInSector ||
+                    ally->bTeam != soldier->bTeam || ally->bSide != soldier->bSide ||
+                    ally->stats.bLife < OKLIFE || ally->bCollapsed || ally->ubID.i >= TOTAL_SOLDIERS ||
+                    ally->pathing.bLevel != level || TileIsOutOfBounds(ally->sGridNo) ||
+                    !IS_MERC_BODY_TYPE(ally) || ally->IsZombie() || ally->bBlindedCounter ||
+                    ally->aiData.bUnderFire || ally->MercInWater() || ally->ubQuoteActionID ||
+                    ally->aiData.bOrders == STATIONARY || !TileIsOutOfBounds(ally->sAbsoluteFinalDestination))
+                    continue;
+
+                const auto& other = sectorSweep.searchers[ally->ubID.i];
+                if (other.level == level && !TileIsOutOfBounds(other.investigation))
+                {
+                    if (other.investigation == noise)
+                    {
+                        assignedElsewhere = true;
+                        break;
+                    }
+                    continue;
+                }
+                if (other.level == level && other.blockedInvestigation == noise &&
+                    now - other.blockedInvestigationAt < 20000u)
+                    continue;
+                if (noise != publicNoise && !(ally->aiData.ubNoiseVolume &&
+                    ally->bNoiseLevel == level && ally->aiData.sNoiseGridno == noise))
+                    continue;
+
+                const int otherDistance = PythSpacesAway(ally->sGridNo, noise);
+                if (otherDistance < distance || (otherDistance == distance && ally->ubID.i < soldier->ubID.i))
+                {
+                    assignedElsewhere = true;
+                    break;
+                }
+            }
+            if (!assignedElsewhere)
+            {
+                searcher.investigation = noise;
+                TraceAIDecision(soldier, "SWEEP_INVESTIGATE", "status=started grid=%d resumeGoal=%d distance=%d",
+                    noise, searcher.goal, distance);
+                break;
+            }
+        }
+    }
+
+    INT32 noise = searcher.investigation;
+    if (!TileIsOutOfBounds(noise) &&
+        (noise == origin || (PythSpacesAway(origin, noise) < 6 &&
+            SoldierToVirtualSoldierLineOfSightTest(soldier, noise, level,
+                ANIM_CROUCH, TRUE, CALC_FROM_WANTED_DIR))))
+    {
+        investigated[noise] = now;
+        if (privateNoise == noise)
+        {
+            soldier->aiData.sNoiseGridno = NOWHERE;
+            soldier->aiData.ubNoiseVolume = 0;
+        }
+        searcher.investigation = NOWHERE;
+        TraceAIDecision(soldier, "SWEEP_INVESTIGATE", "status=checked_empty grid=%d resumeGoal=%d",
+            noise, searcher.goal);
+        noise = NOWHERE;
+    }
+    if (!sectorSweep.remaining[level] && TileIsOutOfBounds(noise))
         return AI_ACTION_NONE;
 
     // Taro: use configured sight distance for cohesion, independent of walls.
@@ -3430,6 +3526,37 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
             TraceAIDecision(soldier, "SWEEP_ACTION", "choice=ready_weapon");
             return AI_ACTION_RAISE_GUN;
         }
+    }
+
+    if (!TileIsOutOfBounds(noise))
+    {
+        const UINT8 direction = GetDirectionFromGridNo(noise, soldier);
+        if (PythSpacesAway(origin, noise) < 6 && direction != soldier->ubDirection &&
+            (!gfTurnBasedAI || GetAPsToLook(soldier) <= soldier->bActionPoints) &&
+            soldier->InternalIsValidStance(direction, stance) &&
+            SoldierToVirtualSoldierLineOfSightTest(soldier, noise, level,
+                ANIM_CROUCH, TRUE, CALC_FROM_ALL_DIRS))
+        {
+            soldier->aiData.usActionData = direction;
+            return AI_ACTION_CHANGE_FACING;
+        }
+        const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, noise, 0, AI_ACTION_GET_CLOSER, 0);
+        if (!TileIsOutOfBounds(stop) && stop != origin)
+        {
+            soldier->aiData.usActionData = stop;
+            TraceAIDecision(soldier, "SWEEP_INVESTIGATE", "status=move grid=%d stop=%d", noise, stop);
+            return AI_ACTION_GET_CLOSER;
+        }
+        if (gfTurnBasedAI && soldier->bActionPoints < soldier->bInitialActionPoints)
+        {
+            soldier->aiData.usActionData = NOWHERE;
+            return AI_ACTION_END_TURN;
+        }
+        searcher.blockedInvestigation = noise;
+        searcher.blockedInvestigationAt = now;
+        searcher.investigation = NOWHERE;
+        TraceAIDecision(soldier, "SWEEP_INVESTIGATE", "status=unreachable grid=%d resumeGoal=%d",
+            noise, searcher.goal);
     }
 
     // Taro: a covered searcher watches a nearby teammate's movement lane.
@@ -3472,7 +3599,6 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         }
     }
 
-    const UINT32 now = GetJA2Clock();
     const auto tryGoal = [&](INT32 goal) -> INT8
     {
         const UINT8 direction = GetDirectionFromGridNo(goal, soldier);
@@ -4359,10 +4485,30 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
     // Taro: reacquisition supersedes the shared estimate for this contact.
     if (observer->bTeam == ENEMY_TEAM)
     {
-        if (SweepInCurrentSector() && !sectorSweep.inspected[0].empty())
+        if (previous != SEEN_CURRENTLY && !TileIsOutOfBounds(targetGrid) &&
+            SweepInCurrentSector() && !sectorSweep.inspected[0].empty())
         {
-            TraceAIDecision(observer, "SWEEP_PHASE", "status=contact_found contact=%u", static_cast<unsigned>(target.i));
-            sectorSweep = {};
+            // Taro: this contact can have moved locally while sweep is paused.
+            // Reopen only the surrounding search area, including both levels.
+            constexpr int resetRadius = 37;
+            unsigned reopened = 0;
+            for (INT8 level = 0; level <= 1; ++level)
+            {
+                auto& inspected = sectorSweep.inspected[level];
+                for (const INT32 grid : sectorSweep.tiles[level])
+                {
+                    if (inspected[grid] && PythSpacesAway(grid, targetGrid) <= resetRadius)
+                    {
+                        inspected[grid] = 0;
+                        ++sectorSweep.remaining[level];
+                        ++reopened;
+                    }
+                }
+            }
+            for (auto& searcher : sectorSweep.searchers)
+                searcher.observedGrid = NOWHERE;
+            TraceAIDecision(observer, "SWEEP_PHASE", "status=contact_found contact=%u grid=%d radius=%d reopened=%u",
+                static_cast<unsigned>(target.i), targetGrid, resetRadius, reopened);
         }
         for (auto& loss : pursuitLosses)
         {
