@@ -344,6 +344,10 @@ namespace
         UINT8 direction = 0;
         UINT8 stance = 0;
         INT32 goal = NOWHERE;
+        int buddy = -1;
+        int zone = -1;
+        unsigned failedZoneSearches = 0;
+        std::unordered_map<int, UINT32> deferredZones;
         INT32 lastMoveOrigin = NOWHERE;
         INT32 lastMoveStop = NOWHERE;
         INT32 investigation = NOWHERE;
@@ -3437,8 +3441,8 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         }
         sectorSweep.remaining[level] -= gained;
         if (gained)
-            TraceAIDecision(soldier, "SWEEP_COVERAGE", "level=%d gained=%u remaining=%u",
-                level, gained, sectorSweep.remaining[level]);
+            TraceAIDecision(soldier, "SWEEP_COVERAGE", "level=%d gained=%u remaining=%u zone=%d",
+                level, gained, sectorSweep.remaining[level], searcher.zone);
     }
 
     if (!TileIsOutOfBounds(searcher.goal) && inspected[searcher.goal])
@@ -3538,7 +3542,8 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
             noise, searcher.goal);
         noise = NOWHERE;
     }
-    if (!sectorSweep.remaining[level] && TileIsOutOfBounds(noise))
+    if (!sectorSweep.remaining[level] && TileIsOutOfBounds(noise) &&
+        (level == 0 || !sectorSweep.remaining[0]))
         return AI_ACTION_NONE;
 
     // Taro: use configured sight distance for cohesion, independent of walls.
@@ -3553,6 +3558,50 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
             ally->ubID.i < TOTAL_SOLDIERS && !TileIsOutOfBounds(ally->sGridNo))
             teammates.push_back(ally);
     }
+    // Taro: keep a ground buddy for this sweep. An unpaired soldier searches
+    // solo until an eligible unassigned teammate is nearby.
+    constexpr bool useSweepBuddyTeams = true;
+    const auto availableSearcher = [](SOLDIERTYPE* ally)
+    {
+        return ally->aiData.bOrders != STATIONARY && !ally->ubQuoteActionID &&
+            TileIsOutOfBounds(ally->sAbsoluteFinalDestination) &&
+            IS_MERC_BODY_TYPE(ally) && !ally->IsZombie() && !ally->MercInWater();
+    };
+    SOLDIERTYPE* buddy = nullptr;
+    if (useSweepBuddyTeams && level == 0)
+    {
+        int nearest = supportRange + 1;
+        for (auto* ally : teammates)
+        {
+            if (!availableSearcher(ally) || ally->bBlindedCounter)
+                continue;
+            const auto& other = sectorSweep.searchers[ally->ubID.i];
+            if (searcher.buddy == static_cast<int>(ally->ubID.i) &&
+                other.buddy == static_cast<int>(soldier->ubID.i))
+            {
+                buddy = ally;
+                break;
+            }
+            if (searcher.zone >= 0 || other.zone >= 0 || other.buddy >= 0)
+                continue;
+            const int distance = PythSpacesAway(origin, ally->sGridNo);
+            if (distance < nearest)
+            {
+                nearest = distance;
+                buddy = ally;
+            }
+        }
+        if (buddy && searcher.buddy != static_cast<int>(buddy->ubID.i))
+        {
+            searcher.buddy = static_cast<int>(buddy->ubID.i);
+            auto& other = sectorSweep.searchers[buddy->ubID.i];
+            other.level = level;
+            other.buddy = static_cast<int>(soldier->ubID.i);
+        }
+    }
+    if (!buddy)
+        searcher.buddy = -1;
+
     const auto supportDistance = [&](INT32 grid)
     {
         int distance = WORLD_MAX;
@@ -3615,7 +3664,8 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         for (auto* ally : teammates)
         {
             const auto& other = sectorSweep.searchers[ally->ubID.i];
-            if (other.level != level || TileIsOutOfBounds(other.goal) || inspected[other.goal] ||
+            if ((buddy && ally != buddy) || other.level != level ||
+                TileIsOutOfBounds(other.goal) || inspected[other.goal] ||
                 PythSpacesAway(origin, ally->sGridNo) > supportRange)
                 continue;
             const bool moving = ally->aiData.bAction == AI_ACTION_GET_CLOSER && ally->aiData.bActionInProgress;
@@ -3725,11 +3775,85 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         return AI_ACTION_NONE;
     };
 
+    // Taro: share vision across boundaries, but reserve each ground zone for
+    // one team. Zones are geometric so they also work on wilderness maps.
+    constexpr int zoneWidth = 24;
+    const int zoneColumns = (WORLD_COLS + zoneWidth - 1) / zoneWidth;
+    const auto zoneOf = [&](INT32 grid)
+    {
+        return (grid / WORLD_COLS / zoneWidth) * zoneColumns + (grid % WORLD_COLS) / zoneWidth;
+    };
+    if (level == 0)
+    {
+        auto* partner = buddy ? &sectorSweep.searchers[buddy->ubID.i] : nullptr;
+        if (partner && partner->zone >= 0 && searcher.zone != partner->zone)
+        {
+            searcher.zone = partner->zone;
+            searcher.goal = NOWHERE;
+        }
+
+        const bool zoneHasWork = searcher.zone >= 0 &&
+            std::any_of(sectorSweep.tiles[0].begin(), sectorSweep.tiles[0].end(), [&](INT32 grid)
+            {
+                return !inspected[grid] && zoneOf(grid) == searcher.zone;
+            });
+        if (!zoneHasWork)
+        {
+            if (searcher.zone >= 0)
+                TraceAIDecision(soldier, "SWEEP_ZONE", "status=complete zone=%d", searcher.zone);
+            searcher.zone = -1;
+            searcher.goal = NOWHERE;
+            if (partner)
+            {
+                partner->zone = -1;
+                partner->goal = NOWHERE;
+            }
+
+            std::vector<int> reserved;
+            for (auto* ally : teammates)
+            {
+                const auto& other = sectorSweep.searchers[ally->ubID.i];
+                if (ally != buddy && availableSearcher(ally) && other.zone >= 0)
+                    reserved.push_back(other.zone);
+            }
+
+            int bestDistance = WORLD_MAX;
+            for (const INT32 grid : sectorSweep.tiles[0])
+            {
+                if (inspected[grid])
+                    continue;
+                const int zone = zoneOf(grid);
+                if (std::find(reserved.begin(), reserved.end(), zone) != reserved.end())
+                    continue;
+                const auto deferred = searcher.deferredZones.find(zone);
+                if (deferred != searcher.deferredZones.end() && now - deferred->second < 15000u)
+                    continue;
+                const int distance = PythSpacesAway(origin, grid);
+                if (distance < bestDistance)
+                {
+                    bestDistance = distance;
+                    searcher.zone = zone;
+                }
+            }
+            searcher.failedZoneSearches = 0;
+            if (partner)
+            {
+                partner->zone = searcher.zone;
+                partner->failedZoneSearches = 0;
+            }
+            if (searcher.zone >= 0)
+                TraceAIDecision(soldier, "SWEEP_ZONE", "status=assigned zone=%d buddy=%d", searcher.zone, searcher.buddy);
+        }
+    }
+
     if (!TileIsOutOfBounds(searcher.goal))
     {
         const INT8 action = tryGoal(searcher.goal);
         if (action != AI_ACTION_NONE)
+        {
+            searcher.failedZoneSearches = 0;
             return action;
+        }
     }
 
     // Taro: keep closest unchecked goals, penalizing areas already assigned
@@ -3751,7 +3875,8 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
     }
     for (const INT32 grid : sectorSweep.tiles[level])
     {
-        if (inspected[grid] || std::find(claims.begin(), claims.end(), grid) != claims.end())
+        if (inspected[grid] || (level == 0 && zoneOf(grid) != searcher.zone) ||
+            std::find(claims.begin(), claims.end(), grid) != claims.end())
             continue;
         const auto blocked = searcher.blocked.find(grid);
         if (blocked != searcher.blocked.end() && now - blocked->second < 15000u)
@@ -3775,12 +3900,59 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
     {
         const INT8 action = tryGoal(it->second);
         if (action != AI_ACTION_NONE)
+        {
+            searcher.failedZoneSearches = 0;
             return action;
+        }
     }
 
-    TraceAIDecision(soldier, "SWEEP_ACTION", "choice=no_reachable_candidate level=%d remaining=%u",
-        level, sectorSweep.remaining[level]);
-    return AI_ACTION_NONE;
+    if (level == 1 && sectorSweep.remaining[0] &&
+        (!sectorSweep.remaining[1] || ++searcher.failedZoneSearches >= 2))
+    {
+        // Taro: a disconnected roof cannot reach other roof candidates.
+        const INT32 descent = FindClosestClimbPoint(soldier, FALSE);
+        if (!TileIsOutOfBounds(descent))
+        {
+            if (descent == origin && (!gfTurnBasedAI ||
+                GetAPsToClimbRoof(soldier, FALSE) <= soldier->bActionPoints))
+            {
+                TraceAIDecision(soldier, "SWEEP_ZONE", "status=climb_down grid=%d", descent);
+                soldier->aiData.usActionData = origin;
+                return AI_ACTION_CLIMB_ROOF;
+            }
+            if (descent != origin)
+            {
+                const INT32 stop = InternalGoAsFarAsPossibleTowards(soldier, descent, 0,
+                    AI_ACTION_MOVE_TO_CLIMB, 0);
+                if (!TileIsOutOfBounds(stop) && stop != origin)
+                {
+                    TraceAIDecision(soldier, "SWEEP_ZONE", "status=approach_descent grid=%d stop=%d", descent, stop);
+                    soldier->aiData.usActionData = stop;
+                    return AI_ACTION_MOVE_TO_CLIMB;
+                }
+            }
+        }
+    }
+    if (level == 0 && searcher.zone >= 0 &&
+        (!gfTurnBasedAI || soldier->bActionPoints >= soldier->bInitialActionPoints) &&
+        ++searcher.failedZoneSearches >= 3)
+    {
+        const int zone = searcher.zone;
+        searcher.deferredZones[zone] = now;
+        searcher.zone = -1;
+        if (buddy)
+        {
+            auto& partner = sectorSweep.searchers[buddy->ubID.i];
+            partner.deferredZones[zone] = now;
+            partner.zone = -1;
+            partner.goal = NOWHERE;
+        }
+        TraceAIDecision(soldier, "SWEEP_ZONE", "status=deferred zone=%d reason=no_reachable_candidate", zone);
+    }
+    TraceAIDecision(soldier, "SWEEP_ACTION", "choice=no_reachable_candidate level=%d remaining=%u zone=%d",
+        level, sectorSweep.remaining[level], searcher.zone);
+    soldier->aiData.usActionData = gfTurnBasedAI ? NOWHERE : 500;
+    return gfTurnBasedAI ? AI_ACTION_END_TURN : AI_ACTION_WAIT;
 }
 
 // Taro: after repeated rejection, let the normal pathfinder make one
