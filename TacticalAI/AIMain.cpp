@@ -3445,8 +3445,23 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
                 level, gained, sectorSweep.remaining[level], searcher.zone);
     }
 
-    if (!TileIsOutOfBounds(searcher.goal) && inspected[searcher.goal])
+    // Taro: filter roof destinations by the movement component underfoot.
+    // Vision may inspect another roof, while a movement goal stays on this roof.
+    std::vector<UINT8> connectedRoof;
+    if (level == 1)
+    {
+        connectedRoof.resize(WORLD_MAX);
+        for (const auto& entry : EstimatePursuitReach(origin, level, 3 * WORLD_MAX, WORLD_MAX))
+            connectedRoof[entry.second] = 1;
+    }
+    const auto reachableLevel = [&](INT32 grid)
+    {
+        return !TileIsOutOfBounds(grid) && (level == 0 || connectedRoof[grid]);
+    };
+    if (!reachableLevel(searcher.goal) || inspected[searcher.goal])
         searcher.goal = NOWHERE;
+    if (!reachableLevel(searcher.investigation))
+        searcher.investigation = NOWHERE;
     if (!canMove || soldier->aiData.bOrders == STATIONARY)
         return AI_ACTION_NONE;
 
@@ -3468,7 +3483,7 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
             std::swap(reports[0], reports[1]);
         for (const INT32 noise : reports)
         {
-            if (TileIsOutOfBounds(noise) ||
+            if (!reachableLevel(noise) ||
                 (searcher.blockedInvestigation == noise && now - searcher.blockedInvestigationAt < 20000u))
                 continue;
             const auto checked = investigated.find(noise);
@@ -3875,7 +3890,7 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
     }
     for (const INT32 grid : sectorSweep.tiles[level])
     {
-        if (inspected[grid] || (level == 0 && zoneOf(grid) != searcher.zone) ||
+        if (inspected[grid] || !reachableLevel(grid) || (level == 0 && zoneOf(grid) != searcher.zone) ||
             std::find(claims.begin(), claims.end(), grid) != claims.end())
             continue;
         const auto blocked = searcher.blocked.find(grid);
@@ -3906,8 +3921,13 @@ INT8 AIChooseSweepAction(SOLDIERTYPE* soldier, bool canMove)
         }
     }
 
+    const bool roofHasLocalWork = level == 1 &&
+        std::any_of(sectorSweep.tiles[1].begin(), sectorSweep.tiles[1].end(), [&](INT32 grid)
+        {
+            return connectedRoof[grid] && !inspected[grid];
+        });
     if (level == 1 && sectorSweep.remaining[0] &&
-        (!sectorSweep.remaining[1] || ++searcher.failedZoneSearches >= 2))
+        (!roofHasLocalWork || ++searcher.failedZoneSearches >= 2))
     {
         // Taro: a disconnected roof cannot reach other roof candidates.
         const INT32 descent = FindClosestClimbPoint(soldier, FALSE);
