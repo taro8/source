@@ -4793,6 +4793,11 @@ void TraceAISighting(const SOLDIERTYPE* observer, SoldierID target,
 
 static void ResetTacticalAIState()
 {
+    sectorSweep = {};
+    for (auto& report : privateSweepNoise)
+        report = {};
+    for (auto& report : publicSweepNoise)
+        report = {};
     // Taro: saves without an AI trailer start with fresh mod state.
     routeVisibility.owner = nullptr;
     exposurePathSoldier = nullptr;
@@ -4844,7 +4849,7 @@ namespace
     // Taro: this optional, versioned trailer follows the vanilla save payload.
     // Read errors in the trailer can fall back to fresh AI state.
     constexpr UINT32 tacticalAIMagic = 0x53494154; // TAIS
-    constexpr UINT32 tacticalAISchema = 2;
+    constexpr UINT32 tacticalAISchema = 3;
 
     UINT32 TacticalAIChecksum(const CHAR8* data, size_t size)
     {
@@ -4925,6 +4930,111 @@ namespace
         }
     };
 
+    // Taro: save cooldown ages so loading can rebase them onto the new game clock.
+    template<typename Key>
+    void TransferSweepCooldowns(TacticalAIArchive& archive, std::unordered_map<Key, UINT32>& cooldowns,
+        UINT32 now, UINT32 duration)
+    {
+        if (archive.reading)
+        {
+            const UINT32 count = archive.Count(0, WORLD_MAX);
+            for (UINT32 i = 0; i < count && archive.ok; ++i)
+            {
+                Key key{};
+                UINT32 age = 0;
+                archive.Fields(key, age);
+                if (!archive.ok || key < 0 || key >= WORLD_MAX || age >= duration ||
+                    !cooldowns.emplace(key, now - age).second)
+                    archive.ok = false;
+            }
+        }
+        else
+        {
+            UINT32 count = 0;
+            for (const auto& entry : cooldowns)
+                if (now - entry.second < duration)
+                    ++count;
+            archive.Count(count, WORLD_MAX);
+            for (const auto& entry : cooldowns)
+            {
+                UINT32 age = now - entry.second;
+                if (age < duration)
+                {
+                    Key key = entry.first;
+                    archive.Fields(key, age);
+                }
+            }
+        }
+    }
+
+    bool TransferSweepState(TacticalAIArchive& archive)
+    {
+        auto& sweep = sectorSweep;
+        const UINT32 now = GetJA2Clock();
+        archive.Fields(sweep.sectorX, sweep.sectorY, sweep.sectorZ);
+        for (INT8 level = 0; level <= 1; ++level)
+        {
+            auto& inspected = sweep.inspected[level];
+            auto& tiles = sweep.tiles[level];
+            archive.List(inspected, WORLD_MAX);
+            archive.List(tiles, WORLD_MAX);
+            if (!archive.ok || (inspected.empty() ? !tiles.empty() : inspected.size() != WORLD_MAX))
+                return false;
+            if (archive.reading)
+            {
+                // Coverage totals are derived from the validated tile lists.
+                std::vector<UINT8> seen(inspected.size());
+                unsigned remaining = 0;
+                for (const INT32 grid : tiles)
+                {
+                    if (grid < 0 || grid >= WORLD_MAX || seen[grid] || inspected[grid] > 1)
+                        return false;
+                    seen[grid] = 1;
+                    if (!inspected[grid])
+                        ++remaining;
+                }
+                for (size_t grid = 0; grid < inspected.size(); ++grid)
+                    if (!seen[grid] && inspected[grid] != 1)
+                        return false;
+                sweep.remaining[level] = remaining;
+            }
+            TransferSweepCooldowns(archive, sweep.investigated[level], now, 20000u);
+        }
+        if (sweep.inspected[0].empty() != sweep.inspected[1].empty())
+            return false;
+
+        const auto validGrid = [](INT32 grid) { return grid == NOWHERE || (grid >= 0 && grid < WORLD_MAX); };
+        for (auto& searcher : sweep.searchers)
+        {
+            archive.Fields(searcher.observedGrid, searcher.level, searcher.direction, searcher.stance,
+                searcher.goal, searcher.buddy, searcher.zone, searcher.failedZoneSearches,
+                searcher.lastMoveOrigin, searcher.lastMoveStop, searcher.investigation,
+                searcher.blockedInvestigation, searcher.lastWatchTurn);
+            UINT32 blockedAge = archive.reading ? 0u : (std::min<UINT32>)(now - searcher.blockedInvestigationAt, 20000u);
+            archive.Field(blockedAge);
+            if (!archive.ok || searcher.level < -1 || searcher.level > 1 ||
+                searcher.direction >= NUM_WORLD_DIRECTIONS ||
+                searcher.buddy < -1 || searcher.buddy >= TOTAL_SOLDIERS ||
+                searcher.zone < -1 || searcher.zone >= WORLD_MAX || blockedAge > 20000u ||
+                !validGrid(searcher.observedGrid) || !validGrid(searcher.goal) ||
+                !validGrid(searcher.lastMoveOrigin) || !validGrid(searcher.lastMoveStop) ||
+                !validGrid(searcher.investigation) || !validGrid(searcher.blockedInvestigation))
+                return false;
+            if (archive.reading)
+                searcher.blockedInvestigationAt = now - blockedAge;
+
+            TransferSweepCooldowns(archive, searcher.deferredZones, now, 15000u);
+            TransferSweepCooldowns(archive, searcher.blocked, now, 15000u);
+        }
+
+        // Include noise provenance even if Sweep had not started at save time.
+        for (auto& report : privateSweepNoise)
+            archive.Fields(report.grid, report.level, report.excluded);
+        for (auto& report : publicSweepNoise)
+            archive.Fields(report.grid, report.level, report.excluded);
+        return archive.ok;
+    }
+
     bool TransferTacticalAIState(TacticalAIArchive& archive)
     {
         UINT32 magic = tacticalAIMagic;
@@ -5000,7 +5110,7 @@ namespace
             if (archive.reading && index < areaCount)
                 loss.area = areas[index];
         }
-        return archive.ok;
+        return archive.ok && (schema < 3 || TransferSweepState(archive));
     }
 }
 
@@ -5018,11 +5128,6 @@ bool SaveTacticalAIState(HWFILE file)
 
 void LoadTacticalAIState(const CHAR8* data, UINT32 bytes)
 {
-    sectorSweep = {};
-    for (auto& report : privateSweepNoise)
-        report = {};
-    for (auto& report : publicSweepNoise)
-        report = {};
     ResetTacticalAIState();
     if (bytes < sizeof(UINT32))
         return;
