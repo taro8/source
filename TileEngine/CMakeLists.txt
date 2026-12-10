@@ -5,6 +5,7 @@ set(TileEngineSrc
 "${CMAKE_CURRENT_SOURCE_DIR}/Exit Grids.cpp"
 "${CMAKE_CURRENT_SOURCE_DIR}/Explosion Control.cpp"
 "${CMAKE_CURRENT_SOURCE_DIR}/Fog Of War.cpp"
+"${CMAKE_CURRENT_SOURCE_DIR}/GltfSoldier.cpp"
 "${CMAKE_CURRENT_SOURCE_DIR}/Interactive Tiles.cpp"
 "${CMAKE_CURRENT_SOURCE_DIR}/Isometric Utils.cpp"
 "${CMAKE_CURRENT_SOURCE_DIR}/LightEffects.cpp"

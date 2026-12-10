@@ -1,6 +1,7 @@
 ///////////////////////////
 // C file include here
 #include "Render Z.h"
+#include "GltfSoldier.h"
 ///////////////////////////
 
 	#include "renderworld.h"
@@ -2223,6 +2224,15 @@ static void RenderTiles(UINT32 uiFlags, INT32 iStartPointX_M, INT32 iStartPointY
 									}
 								}
 
+								SGPRect gltfBounds{};
+								const bool gltfDrawn = !fTileInvisible &&
+									(uiRowFlags == TILES_DYNAMIC_MERCS || uiRowFlags == TILES_DYNAMIC_HIGHMERCS) &&
+									!(uiLevelNodeFlags & (LEVELNODE_DISPLAY_AP | LEVELNODE_ERASEZ | LEVELNODE_LASTDYNAMIC)) &&
+									DrawGltfSoldier(*pSoldier, usAnimSurface, usImageIndex, sXPos, sYPos,
+										gClippingRect, reinterpret_cast<UINT16*>(pDestBuf), gpZBuffer,
+										uiDestPitchBYTES, sZLevel, fZBlitter, fZWrite, fObscuredBlitter,
+										(uiFlags & TILES_DIRTY) != 0, gltfBounds);
+
 								using namespace LogicalBodyTypes;
 								static BodyTypeDB * bodyTypeDB = &BodyTypeDB::Instance();
 								static Layers::LayerPropertiesVector::size_type numLayers = max(1, Layers::Instance().GetCount()); //defaults to 1 in case the layers.xml file could not be read
@@ -2230,7 +2240,7 @@ static void RenderTiles(UINT32 uiFlags, INT32 iStartPointX_M, INT32 iStartPointY
 								// every render cycle and the find provedure will get quite expensive at later stages (lots of logical body types, animations and filters!)
 								// Should only be done once every cycle, or better yet, only and directly after a SOLDIERTYPE object has been altered (if at all possible)!
 								BodyType * bt = NULL;
-								if ((gGameSettings.fOptions[TOPTION_USE_LOGICAL_BODYTYPES] == TRUE)
+								if (!gltfDrawn && (gGameSettings.fOptions[TOPTION_USE_LOGICAL_BODYTYPES] == TRUE)
 									&& (uiRowFlags == TILES_DYNAMIC_MERCS || uiRowFlags == TILES_DYNAMIC_HIGHMERCS || uiRowFlags == TILES_DYNAMIC_STRUCT_MERCS))
 								{
 									bt = bodyTypeDB->Find(pSoldier);
@@ -2292,7 +2302,11 @@ static void RenderTiles(UINT32 uiFlags, INT32 iStartPointX_M, INT32 iStartPointY
 									}
 
 								// RENDER
-								if (fTileInvisible)
+								if (gltfDrawn)
+								{
+									backRect = {gltfBounds.iLeft, gltfBounds.iTop, gltfBounds.iRight, gltfBounds.iBottom};
+								}
+								else if (fTileInvisible)
 								{
 
 								}
