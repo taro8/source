@@ -1,10 +1,12 @@
 # Photobooth regular-male rifle walk. 192 px across 6.7 m, 30 degree view elevation.
 # camera pixels-per-unit, north yaw, elevation, anchor X/Y, yaw step per JA2 facing
 camera 28.656716 135.40665 30 0 0 -45
-# Photobooth contour. Coverage for the one-pixel inner edge, zero disables it.
-outline 0.5
+# Photobooth contour: width in native pixels, then Darken blend strength (0 to 1).
+outline 1 0.5
 # Tone curve: shadow, midtone, highlight multipliers in linear light (1 = base color).
 tone 0.01 0.50 5
+# Skin-only brightness in linear light (1 = unchanged).
+skin_brightness 1.25
 # Directional lights: Blender XYZ rotation in degrees, strength times linear gray.
 light 10 5 -90 1
 light 37.6262 -4.21643 -80 6.55556

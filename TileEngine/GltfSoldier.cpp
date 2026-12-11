@@ -143,9 +143,25 @@ struct Config
             }
             else if (kind == "outline")
             {
-                float coverage;
-                if (row >> coverage && std::isfinite(coverage))
-                    outlineCoverage = std::clamp(coverage, 0.f, 1.f);
+                float widthOrStrength;
+                if (!(row >> widthOrStrength) || !std::isfinite(widthOrStrength))
+                    continue;
+
+                row >> std::ws;
+                if (row.eof() || row.peek() == '#')
+                {
+                    // Older manifests supply only the strength of the one-pixel outline.
+                    outlineWidth = 1.f;
+                    outlineStrength = std::clamp(widthOrStrength, 0.f, 1.f);
+                }
+                else
+                {
+                    float strength;
+                    if (!(row >> strength) || !std::isfinite(strength))
+                        continue;
+                    outlineWidth = std::clamp(widthOrStrength, 0.f, static_cast<float>(imageSize));
+                    outlineStrength = std::clamp(strength, 0.f, 1.f);
+                }
             }
             else if (kind == "tone")
             {
@@ -154,6 +170,12 @@ struct Config
                     candidate.shadow >= 0.f && candidate.midtone >= candidate.shadow &&
                     candidate.highlight >= candidate.midtone && std::isfinite(candidate.highlight))
                     lightingTone = candidate;
+            }
+            else if (kind == "skin_brightness")
+            {
+                float multiplier;
+                if (row >> multiplier && multiplier > 0.f && std::isfinite(multiplier))
+                    skinBrightness = std::pow(multiplier, 1.f / 2.2f);
             }
             else if (kind == "light")
             {
@@ -231,8 +253,10 @@ struct Config
     float directionStep = XM_PIDIV4;
     float offsetX = 0;
     float offsetY = 0;
-    float outlineCoverage = 0;
+    float outlineWidth = 1.f;
+    float outlineStrength = 0;
     LightingTone lightingTone;
+    float skinBrightness = 1.f;
     std::vector<DirectionalLight> lights;
     std::string rigPath;
     std::unordered_map<unsigned, std::string> bodies;
@@ -399,6 +423,14 @@ std::optional<UINT16> PaletteMidtone(const PaletteRepID& id)
     return Get16BPPColor(FROMRGB(palette.r[middle], palette.g[middle], palette.b[middle]));
 }
 
+bool IsSkinMaterial(const cgltf_material* material)
+{
+    if (!material || !material->name)
+        return false;
+    const auto* name = material->name;
+    return _stricmp(name, "skin") == 0 || _stricmp(name, "body") == 0 || _stricmp(name, "face") == 0;
+}
+
 std::optional<UINT16> BodyMaterialColor(const cgltf_material* material, const BodyColors* colors)
 {
     if (!colors || !material || !material->name)
@@ -408,7 +440,7 @@ std::optional<UINT16> BodyMaterialColor(const cgltf_material* material, const Bo
         return (*colors)[0];
     if (_stricmp(name, "shirt") == 0 || _stricmp(name, "vest") == 0)
         return (*colors)[1];
-    if (_stricmp(name, "skin") == 0 || _stricmp(name, "body") == 0 || _stricmp(name, "face") == 0)
+    if (IsSkinMaterial(material))
         return (*colors)[2];
     if (_stricmp(name, "hair") == 0)
         return (*colors)[3];
@@ -444,19 +476,38 @@ std::array<UINT8, 256> MakeOutlineRamp(float coverage)
     return ramp;
 }
 
-void ApplyOutline(Image& image, const std::array<UINT8, 256>& ramp)
+void ApplyOutline(Image& image, int width, const std::array<UINT8, 256>& fullRamp,
+                  const std::array<UINT8, 256>& fringeRamp, bool hasFringe)
 {
-    const auto covered = [&image](int x, int y) {
-        return x >= image.left && x < image.right && y >= image.top && y < image.bottom &&
-               std::isfinite(image.pixels[y * imageSize + x].depth);
-    };
-    for (int y = image.top; y < image.bottom; ++y)
-        for (int x = image.left; x < image.right; ++x)
+    const int columns = image.right - image.left;
+    const int rows = image.bottom - image.top;
+    const int stride = columns + 2;
+    std::vector<UINT16> distance(stride * (rows + 2), 0);
+
+    // Empty pixels and the padded border are zero. Two sweeps find the nearest empty pixel.
+    for (int y = 0; y < rows; ++y)
+        for (int x = 0; x < columns; ++x)
         {
-            auto& pixel = image.pixels[y * imageSize + x];
-            if (!std::isfinite(pixel.depth) ||
-                (covered(x - 1, y) && covered(x + 1, y) && covered(x, y - 1) && covered(x, y + 1)))
+            const auto& pixel = image.pixels[(image.top + y) * imageSize + image.left + x];
+            const int index = (y + 1) * stride + x + 1;
+            if (std::isfinite(pixel.depth))
+                distance[index] = 1 + (std::min)(distance[index - 1], distance[index - stride]);
+        }
+
+    for (int y = rows - 1; y >= 0; --y)
+        for (int x = columns - 1; x >= 0; --x)
+        {
+            const int index = (y + 1) * stride + x + 1;
+            auto& depth = distance[index];
+            if (!depth)
                 continue;
+            const auto neighbor = 1 + (std::min)(distance[index + 1], distance[index + stride]);
+            depth = (std::min)(depth, static_cast<UINT16>(neighbor));
+            if (depth > width && (!hasFringe || depth != width + 1))
+                continue;
+
+            const auto& ramp = depth <= width ? fullRamp : fringeRamp;
+            auto& pixel = image.pixels[(image.top + y) * imageSize + image.left + x];
             const auto rgb = GetRGBColor(pixel.color);
             pixel.color = Get16BPPColor(FROMRGB(ramp[SGPGetRValue(rgb)],
                                                ramp[SGPGetGValue(rgb)],
@@ -642,7 +693,8 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
             const UINT16 color = bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
             std::vector<Rgb> vertexColors;
             const auto* colors = bodyColor ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
-            if (colors || normals)
+            const float skinBrightness = bodyColors && IsSkinMaterial(primitive.material) ? config.skinBrightness : 1.f;
+            if (colors || normals || skinBrightness != 1.f)
             {
                 const auto packed = GetRGBColor(color);
                 const Rgb base{SGPGetRValue(packed) / 255.f, SGPGetGValue(packed) / 255.f,
@@ -662,9 +714,9 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                             vertexColors[v][component] = DisplayColor(vertexColor[component] * factor);
                         }
                     }
-                    if (normals)
-                        for (auto& component : vertexColors[v])
-                            component *= illumination[v];
+                    const float brightness = skinBrightness * (normals ? illumination[v] : 1.f);
+                    for (auto& component : vertexColors[v])
+                        component *= brightness;
                 }
             }
             const size_t count = primitive.indices ? primitive.indices->count : vertices.size();
@@ -772,10 +824,13 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         }
         if (image.left >= image.right)
             return false;
-        if (config.outlineCoverage > 0)
+        if (config.outlineWidth > 0 && config.outlineStrength > 0)
         {
-            static const auto outlineRamp = MakeOutlineRamp(config.outlineCoverage);
-            ApplyOutline(image, outlineRamp);
+            const int wholePixels = static_cast<int>(config.outlineWidth);
+            const float fringe = config.outlineWidth - wholePixels;
+            static const auto fullRamp = MakeOutlineRamp(config.outlineStrength);
+            static const auto fringeRamp = MakeOutlineRamp(config.outlineStrength * fringe);
+            ApplyOutline(image, wholePixels, fullRamp, fringeRamp, fringe > 0);
         }
         previousModel = model;
         previousAnimation = animation;
