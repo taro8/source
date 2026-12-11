@@ -21,6 +21,5 @@ light 37.6262 -4.21643 190 0.655556
 # The ground shadow uses the first directional light above.
 ground_shadow 1 1
 # Light travel in GLB axes: 0.173648, -0.981060, -0.085832.
-rig ANIMS\Gltf\Rigs\Photobooth_Rig.glb
 # Animation mappings are in TableData\CharacterAnimations.xml.
 # Body and gear mappings are in TableData\CharacterMeshes.xml.

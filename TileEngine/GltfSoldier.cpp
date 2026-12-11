@@ -524,8 +524,6 @@ struct Config
                     clips[ClipKey(state, clip.surface)] = std::move(clip);
                 }
             }
-            else if (kind == "rig")
-                row >> std::quoted(rigPath, '"', '|');
             else if (kind == "gear")
             {
                 Gear gear{};
@@ -599,7 +597,6 @@ struct Config
     float shadowOpacity = 0.f;
     std::vector<DirectionalLight> lights;
     std::unordered_map<std::string, UINT32> materialColors;
-    std::string rigPath;
     std::unordered_map<unsigned, std::string> bodies;
     ClipMap clips;
     std::vector<Gear> equipment;
@@ -1360,9 +1357,8 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     if (body == config.bodies.end() || !clipConfig || !framesPerDirection)
         return false;
     const auto* model = config.Load(body->second);
-    const auto* rig = config.rigPath.empty() ? model : config.Load(config.rigPath);
     const auto* animations = config.Load(clipConfig->path);
-    if (!model || !model->nodes_count || !rig || !rig->nodes_count || !animations)
+    if (!model || !model->nodes_count || !animations)
         return false;
     const cgltf_animation* animation = nullptr;
     if (clipConfig->name == "*")
@@ -1422,8 +1418,8 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         std::optional<PaletteRamp> pantsRamp;
         if (pantsPalette)
             pantsRamp = MakePaletteRamp(*pantsPalette);
-        if (!MakePose(*rig, *animation, time, pose) ||
-            !DrawMesh(image, *model, rig == model ? pose.data() : model->nodes, pose, nullptr,
+        if (!MakePose(*model, *animation, time, pose) ||
+            !DrawMesh(image, *model, pose.data(), pose, nullptr,
                       config, direction, &bodyColors, pantsRamp ? &*pantsRamp : nullptr, shadowTarget))
             return false;
         for (const auto* gear : equipment)
