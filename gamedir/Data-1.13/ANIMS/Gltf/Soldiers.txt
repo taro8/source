@@ -1,7 +1,14 @@
 # Photobooth regular-male rifle walk. 192 px across 6.7 m, 30 degree view elevation.
 # camera pixels-per-unit, north yaw, elevation, anchor X/Y, yaw step per JA2 facing
 camera 28.656716 135.40665 30 0 0 -45
-# Fixed sun reference (Blender XYZ): 10, 5, -90 degrees.
+# Photobooth contour. Coverage for the one-pixel inner edge, zero disables it.
+outline 0.5
+# Tone curve: shadow, midtone, highlight multipliers in linear light (1 = base color).
+tone 0.18 1.00 1.60
+# Directional lights: Blender XYZ rotation in degrees, strength times linear gray.
+light 10 5 -90 1
+light 37.6262 -4.21643 -80 6.55556
+light 37.6262 -4.21643 190 0.655556
 # Light travel in GLB axes: 0.173648, -0.981060, -0.085832.
 rig ANIMS\Gltf\Photobooth_Rig.glb
 body 0 ANIMS\Gltf\Photobooth_RGM.glb

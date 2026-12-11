@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -89,6 +90,27 @@ struct Gear
     std::string socket;
 };
 
+struct DirectionalLight
+{
+    XMFLOAT3 towardLight;
+    float strength;
+};
+
+struct LightingTone
+{
+    float shadow = 0.30f;
+    float midtone = 0.65f;
+    float highlight = 1.f;
+
+    float Evaluate(float incoming) const
+    {
+        const float amount = 1.f - 1.f / (1.f + incoming);
+        if (amount <= 0.5f)
+            return shadow + (midtone - shadow) * (2.f * amount);
+        return midtone + (highlight - midtone) * (2.f * amount - 1.f);
+    }
+};
+
 struct Config
 {
     Config()
@@ -116,6 +138,37 @@ struct Config
                     float newDirectionStep;
                     if (row >> newDirectionStep && std::isfinite(newDirectionStep))
                         directionStep = XMConvertToRadians(newDirectionStep);
+                }
+            }
+            else if (kind == "outline")
+            {
+                float coverage;
+                if (row >> coverage && std::isfinite(coverage))
+                    outlineCoverage = std::clamp(coverage, 0.f, 1.f);
+            }
+            else if (kind == "tone")
+            {
+                LightingTone candidate;
+                if (row >> candidate.shadow >> candidate.midtone >> candidate.highlight &&
+                    candidate.shadow >= 0.f && candidate.midtone >= candidate.shadow &&
+                    candidate.highlight >= candidate.midtone && std::isfinite(candidate.highlight))
+                    lightingTone = candidate;
+            }
+            else if (kind == "light")
+            {
+                float x, y, z, strength;
+                if (row >> x >> y >> z >> strength && std::isfinite(x) && std::isfinite(y) &&
+                    std::isfinite(z) && std::isfinite(strength) && strength > 0)
+                {
+                    x = XMConvertToRadians(x);
+                    y = XMConvertToRadians(y);
+                    z = XMConvertToRadians(z);
+                    // Blender XYZ Euler rotates the Sun's local +Z toward the source.
+                    const float bx = std::sin(y) * std::cos(x);
+                    const float by = -std::sin(x);
+                    lights.push_back({{std::cos(z) * bx - std::sin(z) * by,
+                                       std::cos(y) * std::cos(x),
+                                      -std::sin(z) * bx - std::cos(z) * by}, strength});
                 }
             }
             else if (kind == "body")
@@ -165,6 +218,9 @@ struct Config
     float directionStep = XM_PIDIV4;
     float offsetX = 0;
     float offsetY = 0;
+    float outlineCoverage = 0;
+    LightingTone lightingTone;
+    std::vector<DirectionalLight> lights;
     std::string rigPath;
     std::unordered_map<unsigned, std::string> bodies;
     std::unordered_map<unsigned, Clip> clips;
@@ -310,6 +366,41 @@ struct Image
 };
 
 using Rgb = std::array<float, 3>;
+using BodyColors = std::array<std::optional<UINT16>, 4>;
+
+std::optional<UINT16> PaletteMidtone(const PaletteRepID& id)
+{
+    if (!gpPalRep || !id[0])
+        return std::nullopt;
+
+    PaletteRepID mutableId{};
+    std::copy_n(id, sizeof(mutableId), mutableId);
+    UINT8 index = 0;
+    if (!GetPaletteRepIndexFromID(mutableId, &index))
+        return std::nullopt;
+
+    const auto& palette = gpPalRep[index];
+    if (!palette.ubPaletteSize)
+        return std::nullopt;
+    const auto middle = palette.ubPaletteSize / 2;
+    return Get16BPPColor(FROMRGB(palette.r[middle], palette.g[middle], palette.b[middle]));
+}
+
+std::optional<UINT16> BodyMaterialColor(const cgltf_material* material, const BodyColors* colors)
+{
+    if (!colors || !material || !material->name)
+        return std::nullopt;
+    const auto* name = material->name;
+    if (_stricmp(name, "pants") == 0)
+        return (*colors)[0];
+    if (_stricmp(name, "shirt") == 0 || _stricmp(name, "vest") == 0)
+        return (*colors)[1];
+    if (_stricmp(name, "skin") == 0 || _stricmp(name, "body") == 0 || _stricmp(name, "face") == 0)
+        return (*colors)[2];
+    if (_stricmp(name, "hair") == 0)
+        return (*colors)[3];
+    return std::nullopt;
+}
 
 UINT16 PackColor(const Rgb& rgb)
 {
@@ -322,6 +413,42 @@ UINT16 PackColor(const Rgb& rgb)
 float DisplayColor(float linear)
 {
     return linear <= 0.0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - 0.055f;
+}
+
+std::array<UINT8, 256> MakeOutlineRamp(float coverage)
+{
+    // FullBodyGroup Darken color in the Photobooth compositor, in linear RGB.
+    constexpr float outlineGray = 0.01639115f;
+    std::array<UINT8, 256> ramp{};
+    for (size_t i = 0; i < ramp.size(); ++i)
+    {
+        const float display = i / 255.f;
+        const float linear = display <= 0.04045f
+            ? display / 12.92f : std::pow((display + 0.055f) / 1.055f, 2.4f);
+        const float darkened = linear + coverage * ((std::min)(outlineGray, linear) - linear);
+        ramp[i] = static_cast<UINT8>(std::lround(DisplayColor(darkened) * 255.f));
+    }
+    return ramp;
+}
+
+void ApplyOutline(Image& image, const std::array<UINT8, 256>& ramp)
+{
+    const auto covered = [&image](int x, int y) {
+        return x >= image.left && x < image.right && y >= image.top && y < image.bottom &&
+               std::isfinite(image.pixels[y * imageSize + x].depth);
+    };
+    for (int y = image.top; y < image.bottom; ++y)
+        for (int x = image.left; x < image.right; ++x)
+        {
+            auto& pixel = image.pixels[y * imageSize + x];
+            if (!std::isfinite(pixel.depth) ||
+                (covered(x - 1, y) && covered(x + 1, y) && covered(x, y - 1) && covered(x, y + 1)))
+                continue;
+            const auto rgb = GetRGBColor(pixel.color);
+            pixel.color = Get16BPPColor(FROMRGB(ramp[SGPGetRValue(rgb)],
+                                               ramp[SGPGetGValue(rgb)],
+                                               ramp[SGPGetBValue(rgb)]));
+        }
 }
 
 float Edge(const XMFLOAT3& a, const XMFLOAT3& b, float x, float y)
@@ -373,10 +500,17 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
 
 bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes,
               const std::vector<cgltf_node>& bodyPose, const cgltf_node* socket,
-              const Config& config, unsigned direction)
+              const Config& config, unsigned direction, const BodyColors* bodyColors = nullptr)
 {
     const auto rotation = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
                           XMMatrixRotationX(config.elevation);
+    // The Photobooth angles are given in the rear-view reference orientation.
+    const auto lightView = XMMatrixRotationY(config.yaw + NORTHWEST * config.directionStep) *
+                           XMMatrixRotationX(config.elevation);
+    std::vector<DirectionalLight> viewLights = config.lights;
+    for (auto& light : viewLights)
+        XMStoreFloat3(&light.towardLight, XMVector3TransformNormal(XMLoadFloat3(&light.towardLight), lightView));
+
     bool hasMesh = false;
     for (size_t meshIndex = 0; meshIndex < asset.nodes_count; ++meshIndex)
     {
@@ -387,7 +521,10 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
             continue;
         hasMesh = true;
         std::vector<XMMATRIX> joints;
+        std::vector<XMMATRIX> jointNormals;
         const auto rigidTransform = socket ? WorldMatrix(node) * WorldMatrix(*socket) : XMMatrixIdentity();
+        const auto rigidNormal = socket && !viewLights.empty()
+            ? XMMatrixTranspose(XMMatrixInverse(nullptr, rigidTransform)) : XMMatrixIdentity();
         for (size_t i = 0; node.skin && i < node.skin->joints_count; ++i)
         {
             XMFLOAT4X4 inverseBind;
@@ -401,6 +538,8 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
             if (!joint)
                 return false;
             joints.push_back(XMLoadFloat4x4(&inverseBind) * WorldMatrix(*joint));
+            if (!viewLights.empty())
+                jointNormals.push_back(XMMatrixTranspose(XMMatrixInverse(nullptr, joints.back())));
         }
 
         for (size_t i = 0; i < node.mesh->primitives_count; ++i)
@@ -414,6 +553,10 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                 positions->count > 65536)
                 return false;
             std::vector<XMFLOAT3> vertices(positions->count);
+            const auto* normals = viewLights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
+            std::vector<float> illumination;
+            if (normals)
+                illumination.resize(vertices.size());
             for (size_t v = 0; v < vertices.size(); ++v)
             {
                 float position[3], weight[4];
@@ -422,6 +565,17 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                     return false;
                 const auto point = XMVectorSet(position[0], position[1], position[2], 1.f);
                 auto result = XMVector3TransformCoord(point, rigidTransform);
+                XMVECTOR normal = XMVectorZero();
+                XMVECTOR skinnedNormal = XMVectorZero();
+                if (normals)
+                {
+                    XMFLOAT3 sourceNormal{};
+                    if (!cgltf_accessor_read_float(normals, v, &sourceNormal.x, 3))
+                        return false;
+                    normal = XMLoadFloat3(&sourceNormal);
+                    if (!node.skin)
+                        skinnedNormal = XMVector3TransformNormal(normal, rigidNormal);
+                }
                 if (node.skin)
                 {
                     if (!cgltf_accessor_read_float(weights, v, weight, 4) ||
@@ -435,11 +589,30 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                             return false;
                         result = XMVectorAdd(result, XMVectorScale(
                             XMVector3TransformCoord(point, joints[joint[influence]]), weight[influence]));
+                        if (normals && weight[influence] != 0)
+                        {
+                            const auto transformed = XMVector3TransformNormal(normal, jointNormals[joint[influence]]);
+                            skinnedNormal = XMVectorAdd(skinnedNormal, XMVectorScale(transformed, weight[influence]));
+                        }
                         total += weight[influence];
                     }
                     if (!(total > 0))
                         return false;
                     result = XMVectorScale(result, 1.f / total);
+                }
+                if (normals)
+                {
+                    float incoming = 0;
+                    const float lengthSquared = XMVectorGetX(XMVector3LengthSq(skinnedNormal));
+                    if (std::isfinite(lengthSquared) && lengthSquared > 1.e-8f)
+                    {
+                        const auto viewNormal = XMVector3Normalize(XMVector3TransformNormal(skinnedNormal, rotation));
+                        for (const auto& light : viewLights)
+                            incoming += light.strength * (std::max)(0.f, XMVectorGetX(
+                                XMVector3Dot(viewNormal, XMLoadFloat3(&light.towardLight))));
+                    }
+                    const float linear = config.lightingTone.Evaluate(incoming);
+                    illumination[v] = std::pow(linear, 1.f / 2.2f);
                 }
                 XMStoreFloat3(&vertices[v], XMVector3TransformNormal(result, rotation));
                 vertices[v].x = imageOrigin + config.offsetX + vertices[v].x * config.scale;
@@ -452,22 +625,33 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
             const float fallback[4]{0.6f, 0.6f, 0.6f, 1.f};
             const float* tint = primitive.material && primitive.material->has_pbr_metallic_roughness
                 ? primitive.material->pbr_metallic_roughness.base_color_factor : fallback;
-            const UINT16 color = PackColor({tint[0], tint[1], tint[2]});
+            const auto bodyColor = BodyMaterialColor(primitive.material, bodyColors);
+            const UINT16 color = bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
             std::vector<Rgb> vertexColors;
-            if (const auto* colors = Attribute(primitive, cgltf_attribute_type_color))
+            const auto* colors = bodyColor ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
+            if (colors || normals)
             {
-                vertexColors.resize(vertices.size());
+                const auto packed = GetRGBColor(color);
+                const Rgb base{SGPGetRValue(packed) / 255.f, SGPGetGValue(packed) / 255.f,
+                               SGPGetBValue(packed) / 255.f};
+                vertexColors.resize(vertices.size(), base);
                 for (size_t v = 0; v < vertexColors.size(); ++v)
                 {
-                    float vertexColor[4]{};
-                    if (!cgltf_accessor_read_float(colors, v, vertexColor, 4))
-                        return false;
-                    for (size_t component = 0; component < vertexColors[v].size(); ++component)
+                    if (colors)
                     {
-                        const float factor = primitive.material && primitive.material->has_pbr_metallic_roughness
-                            ? tint[component] : 1.f;
-                        vertexColors[v][component] = DisplayColor(vertexColor[component] * factor);
+                        float vertexColor[4]{};
+                        if (!cgltf_accessor_read_float(colors, v, vertexColor, 4))
+                            return false;
+                        for (size_t component = 0; component < vertexColors[v].size(); ++component)
+                        {
+                            const float factor = primitive.material && primitive.material->has_pbr_metallic_roughness
+                                ? tint[component] : 1.f;
+                            vertexColors[v][component] = DisplayColor(vertexColor[component] * factor);
+                        }
                     }
+                    if (normals)
+                        for (auto& component : vertexColors[v])
+                            component *= illumination[v];
                 }
             }
             const size_t count = primitive.indices ? primitive.indices->count : vertices.size();
@@ -535,11 +719,17 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     static unsigned previousDirection = 0;
     static float previousTime = 0;
     static std::vector<const Gear*> previousEquipment;
+    static BodyColors previousBodyColors;
+    const BodyColors bodyColors = {
+        PaletteMidtone(soldier.PantsPal), PaletteMidtone(soldier.VestPal),
+        PaletteMidtone(soldier.SkinPal), PaletteMidtone(soldier.HeadPal)
+    };
     const unsigned poseFrame = frame % framesPerDirection;
     const unsigned direction = soldier.ubDirection;
     const float time = clipConfig->second.startTime + poseFrame / clipConfig->second.samplesPerSecond;
     if (previousModel != model || previousAnimation != animation ||
-        previousTime != time || previousDirection != direction || previousEquipment != equipment)
+        previousTime != time || previousDirection != direction ||
+        previousEquipment != equipment || previousBodyColors != bodyColors)
     {
         previousModel = nullptr;
         std::vector<cgltf_node> pose;
@@ -547,7 +737,8 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         image.left = image.top = imageSize;
         image.right = image.bottom = 0;
         if (!MakePose(*rig, *animation, time, pose) ||
-            !DrawMesh(image, *model, rig == model ? pose.data() : model->nodes, pose, nullptr, config, direction))
+            !DrawMesh(image, *model, rig == model ? pose.data() : model->nodes, pose, nullptr,
+                      config, direction, &bodyColors))
             return false;
         for (const auto* gear : equipment)
         {
@@ -559,11 +750,17 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         }
         if (image.left >= image.right)
             return false;
+        if (config.outlineCoverage > 0)
+        {
+            static const auto outlineRamp = MakeOutlineRamp(config.outlineCoverage);
+            ApplyOutline(image, outlineRamp);
+        }
         previousModel = model;
         previousAnimation = animation;
         previousDirection = direction;
         previousTime = time;
         previousEquipment = std::move(equipment);
+        previousBodyColors = bodyColors;
     }
     x -= imageOrigin;
     y -= imageOrigin;
