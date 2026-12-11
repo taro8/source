@@ -177,6 +177,14 @@ struct Config
                 if (row >> multiplier && multiplier > 0.f && std::isfinite(multiplier))
                     skinBrightness = std::pow(multiplier, 1.f / 2.2f);
             }
+            else if (kind == "material_color")
+            {
+                std::string name;
+                unsigned red, green, blue;
+                if (row >> std::quoted(name) >> red >> green >> blue &&
+                    !name.empty() && red <= 255 && green <= 255 && blue <= 255)
+                    materialColors[name] = FROMRGB(red, green, blue);
+            }
             else if (kind == "light")
             {
                 float x, y, z, strength;
@@ -258,6 +266,7 @@ struct Config
     LightingTone lightingTone;
     float skinBrightness = 1.f;
     std::vector<DirectionalLight> lights;
+    std::unordered_map<std::string, UINT32> materialColors;
     std::string rigPath;
     std::unordered_map<unsigned, std::string> bodies;
     std::unordered_map<unsigned, Clip> clips;
@@ -404,23 +413,55 @@ struct Image
 
 using Rgb = std::array<float, 3>;
 using BodyColors = std::array<std::optional<UINT16>, 4>;
+using PaletteRamp = std::array<UINT16, 256>;
 
-std::optional<UINT16> PaletteMidtone(const PaletteRepID& id)
+const PaletteReplacementType* FindPaletteReplacement(const PaletteRepID& id)
 {
     if (!gpPalRep || !id[0])
-        return std::nullopt;
+        return nullptr;
 
     PaletteRepID mutableId{};
     std::copy_n(id, sizeof(mutableId), mutableId);
     UINT8 index = 0;
-    if (!GetPaletteRepIndexFromID(mutableId, &index))
-        return std::nullopt;
+    if (!GetPaletteRepIndexFromID(mutableId, &index) || !gpPalRep[index].ubPaletteSize)
+        return nullptr;
+    return &gpPalRep[index];
+}
 
-    const auto& palette = gpPalRep[index];
-    if (!palette.ubPaletteSize)
+std::optional<UINT16> PaletteMidtone(const PaletteReplacementType* palette)
+{
+    if (!palette)
         return std::nullopt;
-    const auto middle = palette.ubPaletteSize / 2;
-    return Get16BPPColor(FROMRGB(palette.r[middle], palette.g[middle], palette.b[middle]));
+    const auto middle = palette->ubPaletteSize / 2;
+    return Get16BPPColor(FROMRGB(palette->r[middle], palette->g[middle], palette->b[middle]));
+}
+
+int Brightness(const Rgb& rgb)
+{
+    const float value = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+    return std::isnan(value) ? 0 : static_cast<int>(std::lround(255.f * std::clamp(value, 0.f, 1.f)));
+}
+
+PaletteRamp MakePaletteRamp(const PaletteReplacementType& palette)
+{
+    PaletteRamp ramp{};
+    std::array<int, 256> distance;
+    distance.fill(256);
+    for (unsigned i = 0; i < palette.ubPaletteSize; ++i)
+    {
+        const auto color = Get16BPPColor(FROMRGB(palette.r[i], palette.g[i], palette.b[i]));
+        const int brightness = Brightness({palette.r[i] / 255.f, palette.g[i] / 255.f, palette.b[i] / 255.f});
+        for (int level = 0; level < static_cast<int>(ramp.size()); ++level)
+        {
+            const int error = std::abs(brightness - level);
+            if (error < distance[level])
+            {
+                distance[level] = error;
+                ramp[level] = color;
+            }
+        }
+    }
+    return ramp;
 }
 
 bool IsSkinMaterial(const cgltf_material* material)
@@ -521,7 +562,7 @@ float Edge(const XMFLOAT3& a, const XMFLOAT3& b, float x, float y)
 }
 
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
-                    const XMFLOAT3& c, UINT16 color, const Rgb* colors = nullptr)
+                    const XMFLOAT3& c, UINT16 color, const Rgb* colors, const PaletteRamp* paletteRamp)
 {
     const float area = Edge(a, b, c.x, c.y);
     if (!std::isfinite(area) || std::abs(area) < 0.001f)
@@ -552,7 +593,7 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                 for (size_t component = 0; component < interpolated.size(); ++component)
                     interpolated[component] = wa * colors[0][component] + wb * colors[1][component] +
                                               wc * colors[2][component];
-                shaded = PackColor(interpolated);
+                shaded = paletteRamp ? (*paletteRamp)[Brightness(interpolated)] : PackColor(interpolated);
             }
             pixel = {z, shaded};
             image.left = (std::min)(image.left, x);
@@ -564,7 +605,8 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
 
 bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes,
               const std::vector<cgltf_node>& bodyPose, const cgltf_node* socket,
-              const Config& config, unsigned direction, const BodyColors* bodyColors = nullptr)
+              const Config& config, unsigned direction, const BodyColors* bodyColors = nullptr,
+              const PaletteRamp* pantsRamp = nullptr)
 {
     const auto rotation = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
                           XMMatrixRotationX(config.elevation);
@@ -689,10 +731,17 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
             const float fallback[4]{0.6f, 0.6f, 0.6f, 1.f};
             const float* tint = primitive.material && primitive.material->has_pbr_metallic_roughness
                 ? primitive.material->pbr_metallic_roughness.base_color_factor : fallback;
-            const auto bodyColor = BodyMaterialColor(primitive.material, bodyColors);
-            const UINT16 color = bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
+            const auto* material = primitive.material;
+            const auto configured = material && material->name ? config.materialColors.find(material->name)
+                                                               : config.materialColors.end();
+            const bool hasColorOverride = configured != config.materialColors.end();
+            const auto bodyColor = BodyMaterialColor(material, bodyColors);
+            const auto* paletteRamp = !hasColorOverride && pantsRamp && material && material->name &&
+                _stricmp(material->name, "pants") == 0 ? pantsRamp : nullptr;
+            const UINT16 color = hasColorOverride ? Get16BPPColor(configured->second)
+                                                 : bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
             std::vector<Rgb> vertexColors;
-            const auto* colors = bodyColor ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
+            const auto* colors = hasColorOverride || bodyColor ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
             const float skinBrightness = bodyColors && IsSkinMaterial(primitive.material) ? config.skinBrightness : 1.f;
             if (colors || normals || skinBrightness != 1.f)
             {
@@ -737,7 +786,7 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                     for (size_t corner = 0; corner < 3; ++corner)
                         colors[corner] = vertexColors[triangle[corner]];
                 RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
-                               color, vertexColors.empty() ? nullptr : colors);
+                               color, vertexColors.empty() ? nullptr : colors, paletteRamp);
             }
         }
     }
@@ -794,25 +843,30 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     static float previousTime = 0;
     static std::vector<const Gear*> previousEquipment;
     static BodyColors previousBodyColors;
+    static const PaletteReplacementType* previousPantsPalette = nullptr;
+    const auto* pantsPalette = FindPaletteReplacement(soldier.PantsPal);
     const BodyColors bodyColors = {
-        PaletteMidtone(soldier.PantsPal), PaletteMidtone(soldier.VestPal),
-        PaletteMidtone(soldier.SkinPal), PaletteMidtone(soldier.HeadPal)
+        PaletteMidtone(pantsPalette), PaletteMidtone(FindPaletteReplacement(soldier.VestPal)),
+        PaletteMidtone(FindPaletteReplacement(soldier.SkinPal)), PaletteMidtone(FindPaletteReplacement(soldier.HeadPal))
     };
     const unsigned poseFrame = frame % framesPerDirection;
     const unsigned direction = soldier.ubDirection;
     const float time = clipConfig->second.startTime + poseFrame / clipConfig->second.samplesPerSecond;
     if (previousModel != model || previousAnimation != animation ||
         previousTime != time || previousDirection != direction ||
-        previousEquipment != equipment || previousBodyColors != bodyColors)
+        previousEquipment != equipment || previousBodyColors != bodyColors || previousPantsPalette != pantsPalette)
     {
         previousModel = nullptr;
         std::vector<cgltf_node> pose;
         image.pixels.fill(Pixel{});
         image.left = image.top = imageSize;
         image.right = image.bottom = 0;
+        std::optional<PaletteRamp> pantsRamp;
+        if (pantsPalette)
+            pantsRamp = MakePaletteRamp(*pantsPalette);
         if (!MakePose(*rig, *animation, time, pose) ||
             !DrawMesh(image, *model, rig == model ? pose.data() : model->nodes, pose, nullptr,
-                      config, direction, &bodyColors))
+                      config, direction, &bodyColors, pantsRamp ? &*pantsRamp : nullptr))
             return false;
         for (const auto* gear : equipment)
         {
@@ -838,6 +892,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         previousTime = time;
         previousEquipment = std::move(equipment);
         previousBodyColors = bodyColors;
+        previousPantsPalette = pantsPalette;
     }
     x -= imageOrigin;
     y -= imageOrigin;

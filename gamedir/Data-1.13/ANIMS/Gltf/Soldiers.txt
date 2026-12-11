@@ -2,11 +2,15 @@
 # camera pixels-per-unit, north yaw, elevation, anchor X/Y, yaw step per JA2 facing
 camera 28.656716 135.40665 30 0 0 -45
 # Photobooth contour: width in native pixels, then Darken blend strength (0 to 1).
-outline 1 0.5
+outline 1 0.75
 # Tone curve: shadow, midtone, highlight multipliers in linear light (1 = base color).
-tone 0.01 0.50 5
+tone 0.01 0.50 3
 # Skin-only brightness in linear light (1 = unchanged).
-skin_brightness 1.25
+skin_brightness 2
+# Material color override: exact GLB material name and sRGB bytes.
+# The current Photobooth mesh uses boots for the belt as well.
+material_color boots 62 48 16
+material_color belt 42 33 6
 # Directional lights: Blender XYZ rotation in degrees, strength times linear gray.
 light 10 5 -90 1
 light 37.6262 -4.21643 -80 6.55556
