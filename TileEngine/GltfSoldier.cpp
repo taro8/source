@@ -2,6 +2,7 @@
 #include "cgltf.h"
 
 #include <DirectXMath.h>
+#include <expat.h>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -12,13 +13,22 @@
 #include <sstream>
 #include <unordered_map>
 #include <vector>
+// JA2 uses C-style DirectDraw interfaces. WIC and WRL below use C++ interfaces.
+#pragma push_macro("CINTERFACE")
+#undef CINTERFACE
+#include <wincodec.h>
+#include <wrl/client.h>
+#pragma pop_macro("CINTERFACE")
 
 #include "GltfSoldier.h"
 #include "Animation Control.h"
 #include "Animation Data.h"
 #include "FileMan.h"
+#include "LogicalBodyTypes/BodyTypeDB.h"
+#include "LogicalBodyTypes/EnumeratorDB.h"
 #include "Soldier Control.h"
 #include "himage.h"
+#include "shading.h"
 #include "vobject.h"
 
 namespace
@@ -50,6 +60,87 @@ std::vector<BYTE> ReadFile(std::string path)
     return bytes;
 }
 
+using Texel = std::array<UINT8, 4>;
+
+struct Texture
+{
+    UINT width = 0;
+    UINT height = 0;
+    std::vector<Texel> pixels;
+
+    const Texel& Sample(float u, float v, const cgltf_sampler* sampler) const
+    {
+        const auto coordinate = [](float uv, UINT length, cgltf_wrap_mode wrap) {
+            if (wrap == cgltf_wrap_mode_mirrored_repeat)
+            {
+                uv = std::fmod(uv, 2.f);
+                if (uv < 0.f)
+                    uv += 2.f;
+                if (uv > 1.f)
+                    uv = 2.f - uv;
+            }
+            else if (wrap == cgltf_wrap_mode_clamp_to_edge)
+                uv = std::clamp(uv, 0.f, 1.f);
+            else
+                uv -= std::floor(uv);
+            return (std::min)(static_cast<UINT>(uv * length), length - 1);
+        };
+        const UINT x = coordinate(u, width, sampler ? sampler->wrap_s : cgltf_wrap_mode_repeat);
+        const UINT y = coordinate(v, height, sampler ? sampler->wrap_t : cgltf_wrap_mode_repeat);
+        return pixels[y * width + x];
+    }
+};
+
+Texture DecodeTexture(const cgltf_image& image)
+{
+    if (!image.buffer_view || !image.buffer_view->size)
+        return {};
+    const auto* encoded = cgltf_buffer_view_data(image.buffer_view);
+    if (!encoded)
+        return {};
+
+    struct ComInitialization
+    {
+        HRESULT result = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        ~ComInitialization() { if (SUCCEEDED(result)) CoUninitialize(); }
+    } com;
+    if (FAILED(com.result) && com.result != RPC_E_CHANGED_MODE)
+        return {};
+
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IWICImagingFactory> factory;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> rgba;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(factory.GetAddressOf()))) ||
+        FAILED(factory->CreateStream(stream.GetAddressOf())) ||
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(encoded), static_cast<DWORD>(image.buffer_view->size))) ||
+        FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
+                                                decoder.GetAddressOf())))
+        return {};
+
+    GUID format{};
+    Texture texture;
+    if (FAILED(decoder->GetContainerFormat(&format)) ||
+        (format != GUID_ContainerFormatPng && format != GUID_ContainerFormatJpeg) ||
+        FAILED(decoder->GetFrame(0, frame.GetAddressOf())) ||
+        FAILED(frame->GetSize(&texture.width, &texture.height)) ||
+        !texture.width || !texture.height || texture.width > 4096 || texture.height > 4096 ||
+        FAILED(factory->CreateFormatConverter(rgba.GetAddressOf())) ||
+        FAILED(rgba->Initialize(frame.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone,
+                                nullptr, 0, WICBitmapPaletteTypeCustom)))
+        return {};
+
+    texture.pixels.resize(texture.width * texture.height);
+    if (FAILED(rgba->CopyPixels(nullptr, texture.width * sizeof(Texel),
+                                static_cast<UINT>(texture.pixels.size() * sizeof(Texel)),
+                                reinterpret_cast<BYTE*>(texture.pixels.data()))))
+        return {};
+    return texture;
+}
+
 struct Asset
 {
     explicit Asset(const std::string& path) : bytes(ReadFile(path))
@@ -79,9 +170,113 @@ struct Clip
     std::string path;
     std::string name;
     float samplesPerSecond = 0;
-    float startTime = 0;
+    std::optional<float> startTime;
     std::optional<UINT16> surface;
 };
+
+using ClipMap = std::unordered_map<UINT32, Clip>;
+
+UINT32 ClipKey(unsigned state, std::optional<UINT16> surface)
+{
+    return (state << 16) | (surface ? static_cast<UINT32>(*surface) + 1 : 0);
+}
+
+const char* XmlAttribute(const XML_Char** attributes, const char* key)
+{
+    for (auto entry = attributes; *entry; entry += 2)
+        if (std::strcmp(entry[0], key) == 0)
+            return entry[1];
+    return "";
+}
+
+template<class Mapping>
+bool ReadMappingXml(const char* path, Mapping& mapping)
+{
+    const auto bytes = ReadFile(path);
+    if (bytes.empty())
+        return false;
+    const auto parser = XML_ParserCreate(nullptr);
+    if (!parser)
+        return false;
+    XML_SetUserData(parser, &mapping);
+    XML_SetElementHandler(parser, Mapping::Start, Mapping::End);
+    const auto parsed = XML_Parse(parser, reinterpret_cast<const char*>(bytes.data()),
+                                  static_cast<int>(bytes.size()), XML_TRUE);
+    XML_ParserFree(parser);
+    return parsed == XML_STATUS_OK && mapping.validRoot;
+}
+
+struct AnimationXml
+{
+    ClipMap clips;
+    unsigned depth = 0;
+    bool validRoot = false;
+
+    static void XMLCALL Start(void* data, const XML_Char* name, const XML_Char** attributes)
+    {
+        auto& table = *static_cast<AnimationXml*>(data);
+        ++table.depth;
+        if (table.depth == 1)
+            table.validRoot = std::strcmp(name, "CharacterAnimations") == 0;
+        if (!table.validRoot || table.depth != 2 || std::strcmp(name, "Animation") != 0)
+            return;
+
+        const auto attribute = [attributes](const char* key) {
+            return XmlAttribute(attributes, key);
+        };
+        auto& enums = LogicalBodyTypes::EnumeratorDB::Instance();
+        int state = 0;
+        if (!enums.GetEnumeratorByStr("AnimationStates", attribute("state"), state) ||
+            state < 0 || state >= NUMANIMATIONSTATES)
+            return;
+
+        Clip clip;
+        clip.path = attribute("file");
+        clip.name = attribute("clip");
+        if (clip.name.empty())
+            clip.name = "*";
+        const char* surfaceName = attribute("surface");
+        if (*surfaceName)
+        {
+            int surface = 0;
+            if (!enums.GetEnumeratorByStr("AnimationSurfaces", surfaceName, surface) ||
+                surface < 0 || surface >= NUMANIMATIONSURFACETYPES)
+                return;
+            clip.surface = static_cast<UINT16>(surface);
+        }
+        const auto readNumber = [](const char* value, float& result) {
+            std::istringstream input(value);
+            return (input >> result) && std::isfinite(result) && (input >> std::ws).eof();
+        };
+        if (clip.path.empty() || !readNumber(attribute("fps"), clip.samplesPerSecond) ||
+            clip.samplesPerSecond <= 0)
+            return;
+        if (const char* start = attribute("start"); *start)
+        {
+            float time;
+            if (!readNumber(start, time) || time < 0)
+                return;
+            clip.startTime = time;
+        }
+
+        table.clips[ClipKey(state, clip.surface)] = std::move(clip);
+    }
+
+    static void XMLCALL End(void* data, const XML_Char*)
+    {
+        --static_cast<AnimationXml*>(data)->depth;
+    }
+};
+
+void LoadAnimationMappings(ClipMap& clips)
+{
+    // Construction registers enum names even when Logical Body Types aren't enabled.
+    LogicalBodyTypes::BodyTypeDB::Instance();
+    AnimationXml table;
+    if (ReadMappingXml("TableData\\CharacterAnimations.xml", table))
+        for (auto& entry : table.clips)
+            clips[entry.first] = std::move(entry.second);
+}
 
 struct Gear
 {
@@ -90,6 +285,85 @@ struct Gear
     std::string path;
     std::string socket;
 };
+
+struct MeshXml
+{
+    std::unordered_map<std::string, std::string> meshes;
+    std::unordered_map<unsigned, std::string> bodies;
+    std::vector<Gear> gear;
+    unsigned depth = 0;
+    bool validRoot = false;
+
+    static void XMLCALL Start(void* data, const XML_Char* name, const XML_Char** attributes)
+    {
+        auto& table = *static_cast<MeshXml*>(data);
+        ++table.depth;
+        if (table.depth == 1)
+            table.validRoot = std::strcmp(name, "CharacterMeshes") == 0;
+        if (!table.validRoot || table.depth != 2)
+            return;
+        const auto attribute = [attributes](const char* key) { return XmlAttribute(attributes, key); };
+        if (std::strcmp(name, "Mesh") == 0)
+        {
+            const char* id = attribute("id");
+            const char* file = attribute("file");
+            if (*id && *file)
+                table.meshes[id] = file;
+        }
+        else if (std::strcmp(name, "Body") == 0)
+        {
+            constexpr std::array<const char*, 4> names{"REGMALE", "BIGMALE", "STOCKYMALE", "REGFEMALE"};
+            static_assert(REGMALE == 0 && BIGMALE == 1 && STOCKYMALE == 2 && REGFEMALE == 3);
+            const auto body = std::find_if(names.begin(), names.end(), [type = attribute("type")](const char* value) {
+                return std::strcmp(type, value) == 0;
+            });
+            const char* mesh = attribute("mesh");
+            if (body != names.end() && *mesh)
+                table.bodies[static_cast<unsigned>(body - names.begin())] = mesh;
+        }
+        else if (std::strcmp(name, "Gear") == 0)
+        {
+            Gear entry{};
+            std::istringstream slot(attribute("slot")), item(attribute("item"));
+            entry.path = attribute("mesh");
+            entry.socket = attribute("socket");
+            if ((slot >> entry.slot) && (slot >> std::ws).eof() &&
+                (item >> entry.item) && (item >> std::ws).eof() &&
+                entry.item && entry.item <= (std::numeric_limits<UINT16>::max)() &&
+                !entry.path.empty() && !entry.socket.empty())
+                table.gear.push_back(std::move(entry));
+        }
+    }
+
+    static void XMLCALL End(void* data, const XML_Char*)
+    {
+        --static_cast<MeshXml*>(data)->depth;
+    }
+};
+
+void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::vector<Gear>& equipment)
+{
+    MeshXml table;
+    if (!ReadMappingXml("TableData\\CharacterMeshes.xml", table))
+        return;
+
+    for (const auto& entry : table.bodies)
+        if (const auto mesh = table.meshes.find(entry.second); mesh != table.meshes.end())
+            bodies[entry.first] = mesh->second;
+
+    for (auto& entry : table.gear)
+        if (const auto mesh = table.meshes.find(entry.path); mesh != table.meshes.end())
+        {
+            entry.path = mesh->second;
+            const auto old = std::find_if(equipment.begin(), equipment.end(), [&entry](const Gear& other) {
+                return other.item == entry.item && other.slot == entry.slot;
+            });
+            if (old == equipment.end())
+                equipment.push_back(std::move(entry));
+            else
+                *old = std::move(entry);
+        }
+}
 
 struct DirectionalLight
 {
@@ -141,6 +415,12 @@ struct Config
                         directionStep = XMConvertToRadians(newDirectionStep);
                 }
             }
+            else if (kind == "pixel_size")
+            {
+                int size;
+                if (row >> size && size >= 1 && size <= imageSize)
+                    pixelSize = size;
+            }
             else if (kind == "outline")
             {
                 float widthOrStrength;
@@ -184,6 +464,15 @@ struct Config
                 if (row >> std::quoted(name) >> red >> green >> blue &&
                     !name.empty() && red <= 255 && green <= 255 && blue <= 255)
                     materialColors[name] = FROMRGB(red, green, blue);
+            }
+            else if (kind == "ground_shadow")
+            {
+                float darkness, opacity;
+                if (row >> darkness >> opacity && std::isfinite(darkness) && std::isfinite(opacity))
+                {
+                    shadowDarkness = std::clamp(darkness, 0.f, 2.f);
+                    shadowOpacity = std::clamp(opacity, 0.f, 1.f);
+                }
             }
             else if (kind == "light")
             {
@@ -232,7 +521,7 @@ struct Config
                             clip.surface = static_cast<UINT16>(surface);
                         }
                     }
-                    clips[state] = clip;
+                    clips[ClipKey(state, clip.surface)] = std::move(clip);
                 }
             }
             else if (kind == "rig")
@@ -245,6 +534,16 @@ struct Config
                     equipment.push_back(std::move(gear));
             }
         }
+        LoadAnimationMappings(clips);
+        LoadMeshMappings(bodies, equipment);
+    }
+
+    const Clip* FindClip(unsigned state, UINT16 surface) const
+    {
+        auto clip = clips.find(ClipKey(state, surface));
+        if (clip == clips.end())
+            clip = clips.find(ClipKey(state, std::nullopt));
+        return clip == clips.end() ? nullptr : &clip->second;
     }
 
     const cgltf_data* Load(const std::string& path)
@@ -255,29 +554,64 @@ struct Config
         return found->second->data.get();
     }
 
+    const Texture* LoadTexture(const cgltf_image* image)
+    {
+        if (!image)
+            return nullptr;
+        auto found = textures.find(image);
+        if (found == textures.end())
+            found = textures.emplace(image, DecodeTexture(*image)).first;
+        return found->second.pixels.empty() ? nullptr : &found->second;
+    }
+
+    float FirstKey(const cgltf_animation& animation)
+    {
+        const auto cached = firstKeys.find(&animation);
+        if (cached != firstKeys.end())
+            return cached->second;
+
+        float earliest = std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < animation.channels_count; ++i)
+        {
+            const auto* sampler = animation.channels[i].sampler;
+            float time = 0.f;
+            if (sampler && sampler->input && sampler->input->count &&
+                cgltf_accessor_read_float(sampler->input, 0, &time, 1) && std::isfinite(time))
+                earliest = (std::min)(earliest, time);
+        }
+        const float start = std::isfinite(earliest) ? earliest : 0.f;
+        firstKeys.emplace(&animation, start);
+        return start;
+    }
+
     float scale = 40;
     float yaw = XM_PIDIV4;
     float elevation = std::atan(0.5f);
     float directionStep = XM_PIDIV4;
     float offsetX = 0;
     float offsetY = 0;
+    int pixelSize = 1;
     float outlineWidth = 1.f;
     float outlineStrength = 0;
     LightingTone lightingTone;
     float skinBrightness = 1.f;
+    float shadowDarkness = 0.f;
+    float shadowOpacity = 0.f;
     std::vector<DirectionalLight> lights;
     std::unordered_map<std::string, UINT32> materialColors;
     std::string rigPath;
     std::unordered_map<unsigned, std::string> bodies;
-    std::unordered_map<unsigned, Clip> clips;
+    ClipMap clips;
     std::vector<Gear> equipment;
     std::unordered_map<std::string, std::unique_ptr<Asset>> assets;
+    std::unordered_map<const cgltf_animation*, float> firstKeys;
+    std::unordered_map<const cgltf_image*, Texture> textures;
 };
 
-const cgltf_accessor* Attribute(const cgltf_primitive& primitive, cgltf_attribute_type type)
+const cgltf_accessor* Attribute(const cgltf_primitive& primitive, cgltf_attribute_type type, int set = 0)
 {
     for (size_t i = 0; i < primitive.attributes_count; ++i)
-        if (primitive.attributes[i].type == type && primitive.attributes[i].index == 0)
+        if (primitive.attributes[i].type == type && primitive.attributes[i].index == set)
             return primitive.attributes[i].data;
     return nullptr;
 }
@@ -409,6 +743,67 @@ struct Image
 {
     std::array<Pixel, imageSize * imageSize> pixels;
     int left = imageSize, top = imageSize, right = 0, bottom = 0;
+};
+
+void Pixelate(Image& image, int size)
+{
+    // Use the soldier origin, so the grid stays fixed even when pose bounds change.
+    const auto blockStart = [size](int coordinate) {
+        const int offset = (coordinate - imageOrigin) % size;
+        return coordinate - (offset < 0 ? offset + size : offset);
+    };
+    const int firstX = blockStart(image.left);
+    const int firstY = blockStart(image.top);
+    const int lastX = image.right;
+    const int lastY = image.bottom;
+    const auto sample = [&image, size](int x, int y) {
+        const int px = std::clamp(x + size / 2, 0, imageSize - 1);
+        const int py = std::clamp(y + size / 2, 0, imageSize - 1);
+        return image.pixels[py * imageSize + px];
+    };
+
+    // Keep a visible pose if every sample misses a very small silhouette.
+    bool hasSample = false;
+    for (int y = firstY; y < lastY && !hasSample; y += size)
+        for (int x = firstX; x < lastX && !hasSample; x += size)
+            hasSample = std::isfinite(sample(x, y).depth);
+    if (!hasSample)
+        return;
+
+    image.left = image.top = imageSize;
+    image.right = image.bottom = 0;
+    for (int y = firstY; y < lastY; y += size)
+        for (int x = firstX; x < lastX; x += size)
+        {
+            const auto pixel = sample(x, y);
+            const int left = (std::max)(0, x);
+            const int top = (std::max)(0, y);
+            const int right = (std::min)(imageSize, x + size);
+            const int bottom = (std::min)(imageSize, y + size);
+            for (int row = top; row < bottom; ++row)
+                std::fill_n(image.pixels.begin() + row * imageSize + left, right - left, pixel);
+            if (std::isfinite(pixel.depth))
+            {
+                image.left = (std::min)(image.left, left);
+                image.top = (std::min)(image.top, top);
+                image.right = (std::max)(image.right, right);
+                image.bottom = (std::max)(image.bottom, bottom);
+            }
+        }
+}
+
+struct ShadowMask
+{
+    std::array<UINT8, imageSize * imageSize> pixels{};
+    int left = imageSize, top = imageSize, right = 0, bottom = 0;
+
+    void Clear()
+    {
+        for (int y = top; y < bottom; ++y)
+            std::fill_n(pixels.begin() + y * imageSize + left, right - left, 0);
+        left = top = imageSize;
+        right = bottom = 0;
+    }
 };
 
 using Rgb = std::array<float, 3>;
@@ -561,8 +956,8 @@ float Edge(const XMFLOAT3& a, const XMFLOAT3& b, float x, float y)
     return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
 }
 
-void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
-                    const XMFLOAT3& c, UINT16 color, const Rgb* colors, const PaletteRamp* paletteRamp)
+template<class Visit>
+void VisitTrianglePixels(const XMFLOAT3& a, const XMFLOAT3& b, const XMFLOAT3& c, Visit visit)
 {
     const float area = Edge(a, b, c.x, c.y);
     if (!std::isfinite(area) || std::abs(area) < 0.001f)
@@ -580,12 +975,54 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
             const float wa = Edge(b, c, x + 0.5f, y + 0.5f) / area;
             const float wb = Edge(c, a, x + 0.5f, y + 0.5f) / area;
             const float wc = 1.f - wa - wb;
-            if (wa < 0 || wb < 0 || wc < 0)
-                continue;
+            if (wa >= 0 && wb >= 0 && wc >= 0)
+                visit(x, y, wa, wb, wc);
+        }
+}
+
+struct TriangleTexture
+{
+    const Texture* image = nullptr;
+    const cgltf_sampler* sampler = nullptr;
+    XMFLOAT2 uv[3]{};
+    float alphaCutoff = 0.f;
+    float alpha[3]{1.f, 1.f, 1.f};
+
+    const Texel& Sample(float a, float b, float c) const
+    {
+        return image->Sample(a * uv[0].x + b * uv[1].x + c * uv[2].x,
+                             a * uv[0].y + b * uv[1].y + c * uv[2].y, sampler);
+    }
+
+    bool Covers(const Texel& texel, float a, float b, float c) const
+    {
+        return texel[3] / 255.f * (a * alpha[0] + b * alpha[1] + c * alpha[2]) >= alphaCutoff;
+    }
+};
+
+float TextureChannel(UINT8 value, float multiplier)
+{
+    static const auto linear = [] {
+        std::array<float, 256> values{};
+        for (size_t i = 0; i < values.size(); ++i)
+        {
+            const float srgb = i / 255.f;
+            values[i] = srgb <= 0.04045f ? srgb / 12.92f : std::pow((srgb + 0.055f) / 1.055f, 2.4f);
+        }
+        return values;
+    }();
+    return DisplayColor(linear[value] * multiplier);
+}
+
+void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
+                    const XMFLOAT3& c, UINT16 color, const Rgb* colors, const PaletteRamp* paletteRamp,
+                    const TriangleTexture* texture)
+{
+    VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
             const float z = a.z * wa + b.z * wb + c.z * wc;
             auto& pixel = image.pixels[y * imageSize + x];
             if (z <= pixel.depth)
-                continue;
+                return;
             UINT16 shaded = color;
             if (colors)
             {
@@ -593,6 +1030,14 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                 for (size_t component = 0; component < interpolated.size(); ++component)
                     interpolated[component] = wa * colors[0][component] + wb * colors[1][component] +
                                               wc * colors[2][component];
+                if (texture)
+                {
+                    const auto& texel = texture->Sample(wa, wb, wc);
+                    if (!texture->Covers(texel, wa, wb, wc))
+                        return;
+                    for (size_t i = 0; i < interpolated.size(); ++i)
+                        interpolated[i] = TextureChannel(texel[i], interpolated[i]);
+                }
                 shaded = paletteRamp ? (*paletteRamp)[Brightness(interpolated)] : PackColor(interpolated);
             }
             pixel = {z, shaded};
@@ -600,13 +1045,52 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
             image.top = (std::min)(image.top, y);
             image.right = (std::max)(image.right, x + 1);
             image.bottom = (std::max)(image.bottom, y + 1);
-        }
+    });
+}
+
+void RasterShadow(ShadowMask& shadow, const XMFLOAT3& a, const XMFLOAT3& b, const XMFLOAT3& c,
+                  const TriangleTexture* texture)
+{
+    VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
+        if (texture && texture->alphaCutoff > 0.f && !texture->Covers(texture->Sample(wa, wb, wc), wa, wb, wc))
+            return;
+        shadow.pixels[y * imageSize + x] = 1;
+        shadow.left = (std::min)(shadow.left, x);
+        shadow.top = (std::min)(shadow.top, y);
+        shadow.right = (std::max)(shadow.right, x + 1);
+        shadow.bottom = (std::max)(shadow.bottom, y + 1);
+    });
+}
+
+UINT16 BlendShadowColor(UINT16 base, UINT16 shade, float amount)
+{
+    if (amount <= 0.f)
+        return base;
+    if (amount >= 1.f)
+        return shade;
+    const auto from = GetRGBColor(base);
+    const auto to = GetRGBColor(shade);
+    const auto mix = [amount](int a, int b) {
+        return static_cast<int>(std::lround(a + (b - a) * amount));
+    };
+    return Get16BPPColor(FROMRGB(mix(SGPGetRValue(from), SGPGetRValue(to)),
+                                mix(SGPGetGValue(from), SGPGetGValue(to)),
+                                mix(SGPGetBValue(from), SGPGetBValue(to))));
+}
+
+UINT16 GroundShadowColor(UINT16 base, float darkness, float opacity)
+{
+    const UINT16 stock = ShadeTable[base];
+    const UINT16 target = darkness <= 1.f
+        ? BlendShadowColor(base, stock, darkness)
+        : BlendShadowColor(stock, ShadeTable[stock], darkness - 1.f);
+    return BlendShadowColor(base, target, opacity);
 }
 
 bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes,
               const std::vector<cgltf_node>& bodyPose, const cgltf_node* socket,
-              const Config& config, unsigned direction, const BodyColors* bodyColors = nullptr,
-              const PaletteRamp* pantsRamp = nullptr)
+              Config& config, unsigned direction, const BodyColors* bodyColors = nullptr,
+              const PaletteRamp* pantsRamp = nullptr, ShadowMask* shadow = nullptr)
 {
     const auto rotation = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
                           XMMatrixRotationX(config.elevation);
@@ -616,6 +1100,16 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
     std::vector<DirectionalLight> viewLights = config.lights;
     for (auto& light : viewLights)
         XMStoreFloat3(&light.towardLight, XMVector3TransformNormal(XMLoadFloat3(&light.towardLight), lightView));
+
+    // The first directional light is the fixed Photobooth sun. Project the posed geometry onto y = 0.
+    const bool projectShadow = shadow && !viewLights.empty() && config.lights.front().towardLight.y > 0.001f;
+    XMFLOAT2 shadowOffset{};
+    if (projectShadow)
+    {
+        const auto& sun = viewLights.front().towardLight;
+        const float pixelsPerHeight = config.scale / config.lights.front().towardLight.y;
+        shadowOffset = {-sun.x * pixelsPerHeight, sun.y * pixelsPerHeight};
+    }
 
     bool hasMesh = false;
     for (size_t meshIndex = 0; meshIndex < asset.nodes_count; ++meshIndex)
@@ -659,6 +1153,7 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                 positions->count > 65536)
                 return false;
             std::vector<XMFLOAT3> vertices(positions->count);
+            std::vector<XMFLOAT3> shadowVertices(projectShadow ? positions->count : 0);
             const auto* normals = viewLights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
             std::vector<float> illumination;
             if (normals)
@@ -726,29 +1221,69 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                 if (!std::isfinite(vertices[v].x) || !std::isfinite(vertices[v].y) ||
                     !std::isfinite(vertices[v].z))
                     return false;
+                if (projectShadow)
+                {
+                    const float height = XMVectorGetY(result);
+                    shadowVertices[v] = {vertices[v].x + shadowOffset.x * height,
+                                         vertices[v].y + shadowOffset.y * height, 0.f};
+                }
             }
 
             const float fallback[4]{0.6f, 0.6f, 0.6f, 1.f};
             const float* tint = primitive.material && primitive.material->has_pbr_metallic_roughness
                 ? primitive.material->pbr_metallic_roughness.base_color_factor : fallback;
             const auto* material = primitive.material;
-            const auto configured = material && material->name ? config.materialColors.find(material->name)
+            const auto* textureView = material && material->has_pbr_metallic_roughness
+                ? &material->pbr_metallic_roughness.base_color_texture : nullptr;
+            const auto* textureInfo = textureView ? textureView->texture : nullptr;
+            const auto* uvAccessor = textureInfo ? Attribute(primitive, cgltf_attribute_type_texcoord,
+                textureView->has_transform && textureView->transform.has_texcoord
+                    ? textureView->transform.texcoord : textureView->texcoord) : nullptr;
+            const auto* texture = uvAccessor ? config.LoadTexture(textureInfo->image) : nullptr;
+            std::vector<XMFLOAT2> uvs;
+            std::vector<float> alphas;
+            if (texture)
+            {
+                uvs.resize(vertices.size());
+                alphas.resize(vertices.size(), tint[3]);
+                for (size_t v = 0; v < uvs.size(); ++v)
+                {
+                    float uv[2]{};
+                    if (!cgltf_accessor_read_float(uvAccessor, v, uv, 2))
+                        return false;
+                    if (textureView->has_transform)
+                    {
+                        const auto& transform = textureView->transform;
+                        const float x = uv[0] * transform.scale[0];
+                        const float y = uv[1] * transform.scale[1];
+                        const float sine = std::sin(transform.rotation);
+                        const float cosine = std::cos(transform.rotation);
+                        uv[0] = transform.offset[0] + cosine * x - sine * y;
+                        uv[1] = transform.offset[1] + sine * x + cosine * y;
+                    }
+                    if (!std::isfinite(uv[0]) || !std::isfinite(uv[1]))
+                        return false;
+                    uvs[v] = {uv[0], uv[1]};
+                }
+            }
+
+            const auto configured = !texture && material && material->name ? config.materialColors.find(material->name)
                                                                : config.materialColors.end();
             const bool hasColorOverride = configured != config.materialColors.end();
-            const auto bodyColor = BodyMaterialColor(material, bodyColors);
-            const auto* paletteRamp = !hasColorOverride && pantsRamp && material && material->name &&
+            const auto bodyColor = texture ? std::nullopt : BodyMaterialColor(material, bodyColors);
+            const auto* paletteRamp = !texture && !hasColorOverride && pantsRamp && material && material->name &&
                 _stricmp(material->name, "pants") == 0 ? pantsRamp : nullptr;
             const UINT16 color = hasColorOverride ? Get16BPPColor(configured->second)
                                                  : bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
             std::vector<Rgb> vertexColors;
             const auto* colors = hasColorOverride || bodyColor ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
             const float skinBrightness = bodyColors && IsSkinMaterial(primitive.material) ? config.skinBrightness : 1.f;
-            if (colors || normals || skinBrightness != 1.f)
+            if (texture || colors || normals || skinBrightness != 1.f)
             {
                 const auto packed = GetRGBColor(color);
                 const Rgb base{SGPGetRValue(packed) / 255.f, SGPGetGValue(packed) / 255.f,
                                SGPGetBValue(packed) / 255.f};
-                vertexColors.resize(vertices.size(), base);
+                vertexColors.resize(vertices.size(), texture ? Rgb{tint[0], tint[1], tint[2]} : base);
                 for (size_t v = 0; v < vertexColors.size(); ++v)
                 {
                     if (colors)
@@ -760,12 +1295,16 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                         {
                             const float factor = primitive.material && primitive.material->has_pbr_metallic_roughness
                                 ? tint[component] : 1.f;
-                            vertexColors[v][component] = DisplayColor(vertexColor[component] * factor);
+                            const float linear = vertexColor[component] * factor;
+                            vertexColors[v][component] = texture ? linear : DisplayColor(linear);
                         }
+                        if (texture && colors->type == cgltf_type_vec4)
+                            alphas[v] *= vertexColor[3];
                     }
                     const float brightness = skinBrightness * (normals ? illumination[v] : 1.f);
+                    const float multiplier = texture ? std::pow(brightness, 2.2f) : brightness;
                     for (auto& component : vertexColors[v])
-                        component *= brightness;
+                        component *= multiplier;
                 }
             }
             const size_t count = primitive.indices ? primitive.indices->count : vertices.size();
@@ -785,8 +1324,23 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                 if (!vertexColors.empty())
                     for (size_t corner = 0; corner < 3; ++corner)
                         colors[corner] = vertexColors[triangle[corner]];
+                TriangleTexture mapped;
+                if (texture)
+                {
+                    mapped.image = texture;
+                    mapped.sampler = textureInfo->sampler;
+                    mapped.alphaCutoff = material->alpha_mode == cgltf_alpha_mode_mask ? material->alpha_cutoff : 0.f;
+                    for (size_t corner = 0; corner < 3; ++corner)
+                    {
+                        mapped.uv[corner] = uvs[triangle[corner]];
+                        mapped.alpha[corner] = alphas[triangle[corner]];
+                    }
+                }
                 RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
-                               color, vertexColors.empty() ? nullptr : colors, paletteRamp);
+                               color, vertexColors.empty() ? nullptr : colors, paletteRamp, texture ? &mapped : nullptr);
+                if (projectShadow)
+                    RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
+                                 shadowVertices[triangle[2]], texture ? &mapped : nullptr);
             }
         }
     }
@@ -801,18 +1355,17 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
 {
     static Config config;
     const auto body = config.bodies.find(soldier.ubBodyType);
-    const auto clipConfig = config.clips.find(soldier.usAnimState);
+    const auto* clipConfig = config.FindClip(soldier.usAnimState, surface);
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
-    if (body == config.bodies.end() || clipConfig == config.clips.end() || !framesPerDirection ||
-        (clipConfig->second.surface && *clipConfig->second.surface != surface))
+    if (body == config.bodies.end() || !clipConfig || !framesPerDirection)
         return false;
     const auto* model = config.Load(body->second);
     const auto* rig = config.rigPath.empty() ? model : config.Load(config.rigPath);
-    const auto* animations = config.Load(clipConfig->second.path);
+    const auto* animations = config.Load(clipConfig->path);
     if (!model || !model->nodes_count || !rig || !rig->nodes_count || !animations)
         return false;
     const cgltf_animation* animation = nullptr;
-    if (clipConfig->second.name == "*")
+    if (clipConfig->name == "*")
     {
         if (animations->animations_count == 1)
             animation = &animations->animations[0];
@@ -821,7 +1374,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     {
         for (size_t i = 0; i < animations->animations_count; ++i)
             if (animations->animations[i].name &&
-                clipConfig->second.name == animations->animations[i].name)
+                clipConfig->name == animations->animations[i].name)
             {
                 animation = &animations->animations[i];
                 break;
@@ -837,6 +1390,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             equipment.push_back(&gear);
 
     static Image image;
+    static ShadowMask shadow;
+    const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
+    auto* shadowTarget = shadowsEnabled ? &shadow : nullptr;
     static const cgltf_data* previousModel = nullptr;
     static const cgltf_animation* previousAnimation = nullptr;
     static unsigned previousDirection = 0;
@@ -851,7 +1407,8 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     };
     const unsigned poseFrame = frame % framesPerDirection;
     const unsigned direction = soldier.ubDirection;
-    const float time = clipConfig->second.startTime + poseFrame / clipConfig->second.samplesPerSecond;
+    const float start = clipConfig->startTime ? *clipConfig->startTime : config.FirstKey(*animation);
+    const float time = start + poseFrame / clipConfig->samplesPerSecond;
     if (previousModel != model || previousAnimation != animation ||
         previousTime != time || previousDirection != direction ||
         previousEquipment != equipment || previousBodyColors != bodyColors || previousPantsPalette != pantsPalette)
@@ -859,6 +1416,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         previousModel = nullptr;
         std::vector<cgltf_node> pose;
         image.pixels.fill(Pixel{});
+        shadow.Clear();
         image.left = image.top = imageSize;
         image.right = image.bottom = 0;
         std::optional<PaletteRamp> pantsRamp;
@@ -866,18 +1424,20 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             pantsRamp = MakePaletteRamp(*pantsPalette);
         if (!MakePose(*rig, *animation, time, pose) ||
             !DrawMesh(image, *model, rig == model ? pose.data() : model->nodes, pose, nullptr,
-                      config, direction, &bodyColors, pantsRamp ? &*pantsRamp : nullptr))
+                      config, direction, &bodyColors, pantsRamp ? &*pantsRamp : nullptr, shadowTarget))
             return false;
         for (const auto* gear : equipment)
         {
             const auto* asset = config.Load(gear->path);
             const auto* socket = gear->socket == "-" ? nullptr : FindNode(pose, gear->socket.c_str());
             if (!asset || (gear->socket != "-" && !socket) ||
-                !DrawMesh(image, *asset, asset->nodes, pose, socket, config, direction))
+                !DrawMesh(image, *asset, asset->nodes, pose, socket, config, direction, nullptr, nullptr, shadowTarget))
                 return false;
         }
         if (image.left >= image.right)
             return false;
+        if (config.pixelSize > 1)
+            Pixelate(image, config.pixelSize);
         if (config.outlineWidth > 0 && config.outlineStrength > 0)
         {
             const int wholePixels = static_cast<int>(config.outlineWidth);
@@ -900,11 +1460,37 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
               (std::max)(y + image.top, static_cast<int>(clip.iTop)),
               (std::min)(x + image.right, static_cast<int>(clip.iRight)),
               (std::min)(y + image.bottom, static_cast<int>(clip.iBottom))};
+    const SGPRect bodyBounds = bounds;
+    const bool drawGroundShadow = shadowsEnabled && soldier.pathing.bLevel == 0 && shadow.left < shadow.right;
+    SGPRect shadowBounds{};
+    if (drawGroundShadow)
+    {
+        shadowBounds = {(std::max)(x + shadow.left, static_cast<int>(clip.iLeft)),
+                        (std::max)(y + shadow.top, static_cast<int>(clip.iTop)),
+                        (std::min)(x + shadow.right, static_cast<int>(clip.iRight)),
+                        (std::min)(y + shadow.bottom, static_cast<int>(clip.iBottom))};
+        if (shadowBounds.iLeft < shadowBounds.iRight && shadowBounds.iTop < shadowBounds.iBottom)
+        {
+            bounds = {(std::min)(bounds.iLeft, shadowBounds.iLeft), (std::min)(bounds.iTop, shadowBounds.iTop),
+                      (std::max)(bounds.iRight, shadowBounds.iRight), (std::max)(bounds.iBottom, shadowBounds.iBottom)};
+        }
+    }
     if (measureOnly)
         return true;
+
     const auto stride = pitch / sizeof(UINT16);
-    for (int py = bounds.iTop; py < bounds.iBottom; ++py)
-        for (int px = bounds.iLeft; px < bounds.iRight; ++px)
+    if (drawGroundShadow)
+    {
+        for (int py = shadowBounds.iTop; py < shadowBounds.iBottom; ++py)
+            for (int px = shadowBounds.iLeft; px < shadowBounds.iRight; ++px)
+            {
+                const auto offset = py * stride + px;
+                if (shadow.pixels[(py - y) * imageSize + px - x] && (!testZ || depth[offset] < z))
+                    color[offset] = GroundShadowColor(color[offset], config.shadowDarkness, config.shadowOpacity);
+            }
+    }
+    for (int py = bodyBounds.iTop; py < bodyBounds.iBottom; ++py)
+        for (int px = bodyBounds.iLeft; px < bodyBounds.iRight; ++px)
         {
             const auto& pixel = image.pixels[(py - y) * imageSize + px - x];
             if (!std::isfinite(pixel.depth))

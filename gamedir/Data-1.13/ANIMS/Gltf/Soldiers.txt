@@ -1,6 +1,8 @@
 # Photobooth regular-male rifle walk. 192 px across 6.7 m, 30 degree view elevation.
 # camera pixels-per-unit, north yaw, elevation, anchor X/Y, yaw step per JA2 facing
 camera 28.656716 135.40665 30 0 0 -45
+# Character and gear pixelation: block size in native pixels; 1 keeps native detail.
+pixel_size 1
 # Photobooth contour: width in native pixels, then Darken blend strength (0 to 1).
 outline 1 0.75
 # Tone curve: shadow, midtone, highlight multipliers in linear light (1 = base color).
@@ -15,10 +17,10 @@ material_color belt 42 33 6
 light 10 5 -90 1
 light 37.6262 -4.21643 -80 6.55556
 light 37.6262 -4.21643 190 0.655556
+# Ground shadow: darkness (1 = stock JA2, range 0 to 2), then opacity (0 to 1).
+# The ground shadow uses the first directional light above.
+ground_shadow 1 1
 # Light travel in GLB axes: 0.173648, -0.981060, -0.085832.
-rig ANIMS\Gltf\Photobooth_Rig.glb
-body 0 ANIMS\Gltf\Photobooth_RGM.glb
-clip 0 ANIMS\Gltf\walk.glb "standing rifle walk" 24 0.041666667
-# Standing rifle idle only: JA2 STANDING (1), RGMSTANDING surface (1).
-# The idle GLB should contain one animation. '*' selects it by count.
-clip 1 ANIMS\Gltf\rifle-idle.glb "*" 24 0 1
+rig ANIMS\Gltf\Rigs\Photobooth_Rig.glb
+# Animation mappings are in TableData\CharacterAnimations.xml.
+# Body and gear mappings are in TableData\CharacterMeshes.xml.
