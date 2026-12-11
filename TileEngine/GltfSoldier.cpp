@@ -78,6 +78,7 @@ struct Clip
     std::string path;
     std::string name;
     float samplesPerSecond = 0;
+    float startTime = 0;
 };
 
 struct Gear
@@ -112,6 +113,9 @@ struct Config
                     elevation = XMConvertToRadians(newElevation);
                     offsetX = newX;
                     offsetY = newY;
+                    float newDirectionStep;
+                    if (row >> newDirectionStep && std::isfinite(newDirectionStep))
+                        directionStep = XMConvertToRadians(newDirectionStep);
                 }
             }
             else if (kind == "body")
@@ -128,8 +132,15 @@ struct Config
                 if (row >> state >> std::quoted(clip.path, '"', '|') >> std::quoted(clip.name) >>
                     clip.samplesPerSecond && state < NUMANIMATIONSTATES &&
                     clip.samplesPerSecond > 0 && std::isfinite(clip.samplesPerSecond))
+                {
+                    float startTime;
+                    if (row >> startTime && startTime >= 0 && std::isfinite(startTime))
+                        clip.startTime = startTime;
                     clips[state] = clip;
+                }
             }
+            else if (kind == "rig")
+                row >> std::quoted(rigPath, '"', '|');
             else if (kind == "gear")
             {
                 Gear gear{};
@@ -151,8 +162,10 @@ struct Config
     float scale = 40;
     float yaw = XM_PIDIV4;
     float elevation = std::atan(0.5f);
+    float directionStep = XM_PIDIV4;
     float offsetX = 0;
     float offsetY = 0;
+    std::string rigPath;
     std::unordered_map<unsigned, std::string> bodies;
     std::unordered_map<unsigned, Clip> clips;
     std::vector<Gear> equipment;
@@ -296,13 +309,28 @@ struct Image
     int left = imageSize, top = imageSize, right = 0, bottom = 0;
 };
 
+using Rgb = std::array<float, 3>;
+
+UINT16 PackColor(const Rgb& rgb)
+{
+    const auto channel = [](float value) {
+        return std::isfinite(value) ? static_cast<int>(255 * std::clamp(value, 0.f, 1.f)) : 0;
+    };
+    return Get16BPPColor(FROMRGB(channel(rgb[0]), channel(rgb[1]), channel(rgb[2])));
+}
+
+float DisplayColor(float linear)
+{
+    return linear <= 0.0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - 0.055f;
+}
+
 float Edge(const XMFLOAT3& a, const XMFLOAT3& b, float x, float y)
 {
     return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
 }
 
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
-                    const XMFLOAT3& c, UINT16 color)
+                    const XMFLOAT3& c, UINT16 color, const Rgb* colors = nullptr)
 {
     const float area = Edge(a, b, c.x, c.y);
     if (!std::isfinite(area) || std::abs(area) < 0.001f)
@@ -326,7 +354,16 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
             auto& pixel = image.pixels[y * imageSize + x];
             if (z <= pixel.depth)
                 continue;
-            pixel = {z, color};
+            UINT16 shaded = color;
+            if (colors)
+            {
+                Rgb interpolated{};
+                for (size_t component = 0; component < interpolated.size(); ++component)
+                    interpolated[component] = wa * colors[0][component] + wb * colors[1][component] +
+                                              wc * colors[2][component];
+                shaded = PackColor(interpolated);
+            }
+            pixel = {z, shaded};
             image.left = (std::min)(image.left, x);
             image.top = (std::min)(image.top, y);
             image.right = (std::max)(image.right, x + 1);
@@ -338,7 +375,7 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
               const std::vector<cgltf_node>& bodyPose, const cgltf_node* socket,
               const Config& config, unsigned direction)
 {
-    const auto rotation = XMMatrixRotationY(config.yaw + direction * XM_PIDIV4) *
+    const auto rotation = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
                           XMMatrixRotationX(config.elevation);
     bool hasMesh = false;
     for (size_t meshIndex = 0; meshIndex < asset.nodes_count; ++meshIndex)
@@ -415,11 +452,24 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
             const float fallback[4]{0.6f, 0.6f, 0.6f, 1.f};
             const float* tint = primitive.material && primitive.material->has_pbr_metallic_roughness
                 ? primitive.material->pbr_metallic_roughness.base_color_factor : fallback;
-            const auto colorChannel = [](float value) {
-                return std::isfinite(value) ? static_cast<int>(255 * std::clamp(value, 0.f, 1.f)) : 0;
-            };
-            const auto material = FROMRGB(colorChannel(tint[0]), colorChannel(tint[1]), colorChannel(tint[2]));
-            const UINT16 color = Get16BPPColor(material);
+            const UINT16 color = PackColor({tint[0], tint[1], tint[2]});
+            std::vector<Rgb> vertexColors;
+            if (const auto* colors = Attribute(primitive, cgltf_attribute_type_color))
+            {
+                vertexColors.resize(vertices.size());
+                for (size_t v = 0; v < vertexColors.size(); ++v)
+                {
+                    float vertexColor[4]{};
+                    if (!cgltf_accessor_read_float(colors, v, vertexColor, 4))
+                        return false;
+                    for (size_t component = 0; component < vertexColors[v].size(); ++component)
+                    {
+                        const float factor = primitive.material && primitive.material->has_pbr_metallic_roughness
+                            ? tint[component] : 1.f;
+                        vertexColors[v][component] = DisplayColor(vertexColor[component] * factor);
+                    }
+                }
+            }
             const size_t count = primitive.indices ? primitive.indices->count : vertices.size();
             if (count > 393216 || count % 3)
                 return false;
@@ -433,7 +483,12 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                     if (triangle[corner] >= vertices.size())
                         return false;
                 }
-                RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]], color);
+                Rgb colors[3];
+                if (!vertexColors.empty())
+                    for (size_t corner = 0; corner < 3; ++corner)
+                        colors[corner] = vertexColors[triangle[corner]];
+                RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
+                               color, vertexColors.empty() ? nullptr : colors);
             }
         }
     }
@@ -453,8 +508,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     if (body == config.bodies.end() || clipConfig == config.clips.end() || !framesPerDirection)
         return false;
     const auto* model = config.Load(body->second);
+    const auto* rig = config.rigPath.empty() ? model : config.Load(config.rigPath);
     const auto* animations = config.Load(clipConfig->second.path);
-    if (!model || !model->nodes_count || !animations)
+    if (!model || !model->nodes_count || !rig || !rig->nodes_count || !animations)
         return false;
     const cgltf_animation* animation = nullptr;
     for (size_t i = 0; i < animations->animations_count; ++i)
@@ -476,22 +532,22 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     static Image image;
     static const cgltf_data* previousModel = nullptr;
     static const cgltf_animation* previousAnimation = nullptr;
-    static unsigned previousFrame = 0, previousDirection = 0;
-    static float previousRate = 0;
+    static unsigned previousDirection = 0;
+    static float previousTime = 0;
     static std::vector<const Gear*> previousEquipment;
     const unsigned poseFrame = frame % framesPerDirection;
     const unsigned direction = soldier.ubDirection;
+    const float time = clipConfig->second.startTime + poseFrame / clipConfig->second.samplesPerSecond;
     if (previousModel != model || previousAnimation != animation ||
-        previousFrame != poseFrame || previousDirection != direction ||
-        previousRate != clipConfig->second.samplesPerSecond || previousEquipment != equipment)
+        previousTime != time || previousDirection != direction || previousEquipment != equipment)
     {
         previousModel = nullptr;
         std::vector<cgltf_node> pose;
         image.pixels.fill(Pixel{});
         image.left = image.top = imageSize;
         image.right = image.bottom = 0;
-        if (!MakePose(*model, *animation, poseFrame / clipConfig->second.samplesPerSecond, pose) ||
-            !DrawMesh(image, *model, pose.data(), pose, nullptr, config, direction))
+        if (!MakePose(*rig, *animation, time, pose) ||
+            !DrawMesh(image, *model, rig == model ? pose.data() : model->nodes, pose, nullptr, config, direction))
             return false;
         for (const auto* gear : equipment)
         {
@@ -505,9 +561,8 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             return false;
         previousModel = model;
         previousAnimation = animation;
-        previousFrame = poseFrame;
         previousDirection = direction;
-        previousRate = clipConfig->second.samplesPerSecond;
+        previousTime = time;
         previousEquipment = std::move(equipment);
     }
     x -= imageOrigin;

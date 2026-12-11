@@ -1,0 +1,8 @@
+# Photobooth regular-male rifle walk. 192 px across 6.7 m, 30 degree view elevation.
+# camera pixels-per-unit, north yaw, elevation, anchor X/Y, yaw step per JA2 facing
+camera 28.656716 135.40665 30 0 0 -45
+# Fixed sun reference (Blender XYZ): 10, 5, -90 degrees.
+# Light travel in GLB axes: 0.173648, -0.981060, -0.085832.
+rig ANIMS\Gltf\Photobooth_Rig.glb
+body 0 ANIMS\Gltf\Photobooth_RGM.glb
+clip 0 ANIMS\Gltf\walk.glb "standing rifle walk" 24 0.041666667
