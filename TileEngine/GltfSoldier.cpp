@@ -80,6 +80,7 @@ struct Clip
     std::string name;
     float samplesPerSecond = 0;
     float startTime = 0;
+    std::optional<UINT16> surface;
 };
 
 struct Gear
@@ -187,8 +188,20 @@ struct Config
                     clip.samplesPerSecond > 0 && std::isfinite(clip.samplesPerSecond))
                 {
                     float startTime;
-                    if (row >> startTime && startTime >= 0 && std::isfinite(startTime))
+                    if (row >> startTime)
+                    {
+                        if (startTime < 0 || !std::isfinite(startTime))
+                            continue;
                         clip.startTime = startTime;
+                        row >> std::ws;
+                        if (!row.eof() && row.peek() != '#')
+                        {
+                            unsigned surface;
+                            if (!(row >> surface) || surface >= NUMANIMATIONSURFACETYPES)
+                                continue;
+                            clip.surface = static_cast<UINT16>(surface);
+                        }
+                    }
                     clips[state] = clip;
                 }
             }
@@ -689,7 +702,8 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto body = config.bodies.find(soldier.ubBodyType);
     const auto clipConfig = config.clips.find(soldier.usAnimState);
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
-    if (body == config.bodies.end() || clipConfig == config.clips.end() || !framesPerDirection)
+    if (body == config.bodies.end() || clipConfig == config.clips.end() || !framesPerDirection ||
+        (clipConfig->second.surface && *clipConfig->second.surface != surface))
         return false;
     const auto* model = config.Load(body->second);
     const auto* rig = config.rigPath.empty() ? model : config.Load(config.rigPath);
@@ -697,13 +711,21 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     if (!model || !model->nodes_count || !rig || !rig->nodes_count || !animations)
         return false;
     const cgltf_animation* animation = nullptr;
-    for (size_t i = 0; i < animations->animations_count; ++i)
-        if (animations->animations[i].name &&
-            clipConfig->second.name == animations->animations[i].name)
-        {
-            animation = &animations->animations[i];
-            break;
-        }
+    if (clipConfig->second.name == "*")
+    {
+        if (animations->animations_count == 1)
+            animation = &animations->animations[0];
+    }
+    else
+    {
+        for (size_t i = 0; i < animations->animations_count; ++i)
+            if (animations->animations[i].name &&
+                clipConfig->second.name == animations->animations[i].name)
+            {
+                animation = &animations->animations[i];
+                break;
+            }
+    }
     if (!animation)
         return false;
 
