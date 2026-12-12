@@ -1,6 +1,7 @@
 	#include <time.h>
 	#include "sgp.h"
 	#include "gameloop.h"
+	#include "GltfSoldier.h"
 	#include "Screens.h"
 	#include "Cursors.h"
 	#include "Init.h"
@@ -489,6 +490,10 @@ void GameLoop(void)
 		client_packet();
 		server_packet();
 	}
+	// Leave headroom for input and animation on busy tactical frames.
+	if (guiCurrentScreen == GAME_SCREEN && clock() - startTime < CLOCKS_PER_SEC * 12 / 1000)
+		FillGltfSoldierDirection();
+
 	//DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"GameLoop done");
 }
 

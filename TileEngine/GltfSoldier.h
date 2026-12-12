@@ -4,6 +4,9 @@
 
 class SOLDIERTYPE;
 
+// Process at most one queued view after presenting a tactical frame.
+void FillGltfSoldierDirection();
+
 // Returns false when the caller should use the existing sprite path.
 bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                      int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,

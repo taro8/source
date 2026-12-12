@@ -416,6 +416,12 @@ struct Config
                         directionStep = XMConvertToRadians(newDirectionStep);
                 }
             }
+            else if (kind == "render_all_directions")
+            {
+                int enabled;
+                if (row >> enabled && (enabled == 0 || enabled == 1))
+                    renderAllDirections = enabled != 0;
+            }
             else if (kind == "sprite_cache_mb")
             {
                 int megabytes;
@@ -596,6 +602,7 @@ struct Config
     float offsetX = 0;
     float offsetY = 0;
     int pixelSize = 1;
+    bool renderAllDirections = true;
     size_t spriteCacheBytes = 32 * 1024 * 1024;
     float outlineWidth = 1.f;
     float outlineStrength = 0;
@@ -829,7 +836,12 @@ struct SpriteKey
 
     bool operator==(const SpriteKey& other) const
     {
-        return model == other.model && animation == other.animation && direction == other.direction &&
+        return direction == other.direction && SamePose(other);
+    }
+
+    bool SamePose(const SpriteKey& other) const
+    {
+        return model == other.model && animation == other.animation &&
                time == other.time && colors == other.colors && pants == other.pants && equipment == other.equipment;
     }
 };
@@ -924,11 +936,19 @@ public:
         return &found->second.sprite;
     }
 
-    const RenderedSprite* Store(SpriteKey key, RenderedSprite sprite)
+    bool Contains(const SpriteKey& key) const
+    {
+        return entries.find(key) != entries.end();
+    }
+
+    const RenderedSprite* Store(SpriteKey key, RenderedSprite sprite, bool speculative = false)
     {
         // Charge for both containers' nodes and an allowance for hash buckets.
         const size_t bytes = sizeof(SpriteKey) + sizeof(Entry) + 12 * sizeof(void*) +
                              key.equipment.capacity() * sizeof(const Gear*) + sprite.Bytes();
+        // Speculative views never evict a demanded sprite.
+        if (speculative && used + bytes > budget)
+            return nullptr;
         if (bytes > budget)
             return &uncached.emplace(std::move(sprite));
 
@@ -940,8 +960,8 @@ public:
             entries.erase(oldest);
         }
         auto inserted = entries.emplace(std::move(key), Entry{std::move(sprite), recency.end(), bytes}).first;
-        recency.push_front(&inserted->first);
-        inserted->second.position = recency.begin();
+        const auto position = speculative ? recency.end() : recency.begin();
+        inserted->second.position = recency.insert(position, &inserted->first);
         used += bytes;
         return &inserted->second.sprite;
     }
@@ -1224,30 +1244,42 @@ UINT16 GroundShadowColor(UINT16 base, float darkness, float opacity)
     return BlendShadowColor(base, target, opacity);
 }
 
-bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes,
-              const std::vector<cgltf_node>& bodyPose, const cgltf_node* socket,
-              Config& config, unsigned direction, const BodyColors* bodyColors = nullptr,
-              const PaletteRamp* pantsRamp = nullptr, ShadowMask* shadow = nullptr)
+// Keep model-space geometry only while other views of this frame are pending.
+struct PosedPart
 {
-    const auto rotation = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
-                          XMMatrixRotationX(config.elevation);
-    // The Photobooth angles are given in the rear-view reference orientation.
-    const auto lightView = XMMatrixRotationY(config.yaw + NORTHWEST * config.directionStep) *
-                           XMMatrixRotationX(config.elevation);
-    std::vector<DirectionalLight> viewLights = config.lights;
-    for (auto& light : viewLights)
-        XMStoreFloat3(&light.towardLight, XMVector3TransformNormal(XMLoadFloat3(&light.towardLight), lightView));
+    std::vector<XMFLOAT3> positions, normals;
+    std::vector<XMFLOAT2> uvs;
+    std::vector<float> alphas;
+    std::vector<Rgb> colors;
+    std::vector<size_t> indices;
+    const Texture* texture = nullptr;
+    const cgltf_sampler* sampler = nullptr;
+    float alphaCutoff = 0;
+    float skinBrightness = 1;
+    UINT16 color = 0;
+    bool pants = false;
+};
 
-    // The first directional light is the fixed Photobooth sun. Project the posed geometry onto y = 0.
-    const bool projectShadow = shadow && !viewLights.empty() && config.lights.front().towardLight.y > 0.001f;
-    XMFLOAT2 shadowOffset{};
-    if (projectShadow)
+struct PosedFrame
+{
+    std::vector<PosedPart> parts;
+    std::optional<PaletteRamp> pantsRamp;
+
+    size_t Bytes() const
     {
-        const auto& sun = viewLights.front().towardLight;
-        const float pixelsPerHeight = config.scale / config.lights.front().towardLight.y;
-        shadowOffset = {-sun.x * pixelsPerHeight, sun.y * pixelsPerHeight};
+        size_t bytes = sizeof(*this) + parts.capacity() * sizeof(PosedPart);
+        for (const auto& part : parts)
+            bytes += (part.positions.capacity() + part.normals.capacity()) * sizeof(XMFLOAT3) +
+                     part.uvs.capacity() * sizeof(XMFLOAT2) + part.alphas.capacity() * sizeof(float) +
+                     part.colors.capacity() * sizeof(Rgb) + part.indices.capacity() * sizeof(size_t);
+        return bytes;
     }
+};
 
+bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
+                 const std::vector<cgltf_node>& bodyPose, const cgltf_node* socket,
+                 Config& config, const BodyColors* bodyColors = nullptr)
+{
     bool hasMesh = false;
     for (size_t meshIndex = 0; meshIndex < asset.nodes_count; ++meshIndex)
     {
@@ -1260,7 +1292,7 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
         std::vector<XMMATRIX> joints;
         std::vector<XMMATRIX> jointNormals;
         const auto rigidTransform = socket ? WorldMatrix(node) * WorldMatrix(*socket) : XMMatrixIdentity();
-        const auto rigidNormal = socket && !viewLights.empty()
+        const auto rigidNormal = socket && !config.lights.empty()
             ? XMMatrixTranspose(XMMatrixInverse(nullptr, rigidTransform)) : XMMatrixIdentity();
         for (size_t i = 0; node.skin && i < node.skin->joints_count; ++i)
         {
@@ -1275,7 +1307,7 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
             if (!joint)
                 return false;
             joints.push_back(XMLoadFloat4x4(&inverseBind) * WorldMatrix(*joint));
-            if (!viewLights.empty())
+            if (!config.lights.empty())
                 jointNormals.push_back(XMMatrixTranspose(XMMatrixInverse(nullptr, joints.back())));
         }
 
@@ -1289,12 +1321,12 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                 (node.skin && (!jointIndices || !weights)) || primitive.targets_count ||
                 positions->count > 65536)
                 return false;
-            std::vector<XMFLOAT3> vertices(positions->count);
-            std::vector<XMFLOAT3> shadowVertices(projectShadow ? positions->count : 0);
-            const auto* normals = viewLights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
-            std::vector<float> illumination;
+            auto& part = frame.parts.emplace_back();
+            auto& vertices = part.positions;
+            vertices.resize(positions->count);
+            const auto* normals = config.lights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
             if (normals)
-                illumination.resize(vertices.size());
+                part.normals.resize(vertices.size());
             for (size_t v = 0; v < vertices.size(); ++v)
             {
                 float position[3], weight[4];
@@ -1338,32 +1370,9 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                         return false;
                     result = XMVectorScale(result, 1.f / total);
                 }
+                XMStoreFloat3(&vertices[v], result);
                 if (normals)
-                {
-                    float incoming = 0;
-                    const float lengthSquared = XMVectorGetX(XMVector3LengthSq(skinnedNormal));
-                    if (std::isfinite(lengthSquared) && lengthSquared > 1.e-8f)
-                    {
-                        const auto viewNormal = XMVector3Normalize(XMVector3TransformNormal(skinnedNormal, rotation));
-                        for (const auto& light : viewLights)
-                            incoming += light.strength * (std::max)(0.f, XMVectorGetX(
-                                XMVector3Dot(viewNormal, XMLoadFloat3(&light.towardLight))));
-                    }
-                    const float linear = config.lightingTone.Evaluate(incoming);
-                    illumination[v] = std::pow(linear, 1.f / 2.2f);
-                }
-                XMStoreFloat3(&vertices[v], XMVector3TransformNormal(result, rotation));
-                vertices[v].x = imageOrigin + config.offsetX + vertices[v].x * config.scale;
-                vertices[v].y = imageOrigin + config.offsetY - vertices[v].y * config.scale;
-                if (!std::isfinite(vertices[v].x) || !std::isfinite(vertices[v].y) ||
-                    !std::isfinite(vertices[v].z))
-                    return false;
-                if (projectShadow)
-                {
-                    const float height = XMVectorGetY(result);
-                    shadowVertices[v] = {vertices[v].x + shadowOffset.x * height,
-                                         vertices[v].y + shadowOffset.y * height, 0.f};
-                }
+                    XMStoreFloat3(&part.normals[v], skinnedNormal);
             }
 
             const float fallback[4]{0.6f, 0.6f, 0.6f, 1.f};
@@ -1377,8 +1386,8 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                 textureView->has_transform && textureView->transform.has_texcoord
                     ? textureView->transform.texcoord : textureView->texcoord) : nullptr;
             const auto* texture = uvAccessor ? config.LoadTexture(textureInfo->image) : nullptr;
-            std::vector<XMFLOAT2> uvs;
-            std::vector<float> alphas;
+            auto& uvs = part.uvs;
+            auto& alphas = part.alphas;
             if (texture)
             {
                 uvs.resize(vertices.size());
@@ -1408,11 +1417,11 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                                                                : config.materialColors.end();
             const bool hasColorOverride = configured != config.materialColors.end();
             const auto bodyColor = texture ? std::nullopt : BodyMaterialColor(material, bodyColors);
-            const auto* paletteRamp = !texture && !hasColorOverride && pantsRamp && material && material->name &&
-                _stricmp(material->name, "pants") == 0 ? pantsRamp : nullptr;
+            part.pants = !texture && !hasColorOverride && bodyColors && frame.pantsRamp && material && material->name &&
+                _stricmp(material->name, "pants") == 0;
             const UINT16 color = hasColorOverride ? Get16BPPColor(configured->second)
                                                  : bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
-            std::vector<Rgb> vertexColors;
+            auto& vertexColors = part.colors;
             const auto* colors = hasColorOverride || bodyColor ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
             const float skinBrightness = bodyColors && IsSkinMaterial(primitive.material) ? config.skinBrightness : 1.f;
             if (texture || colors || normals || skinBrightness != 1.f)
@@ -1438,18 +1447,23 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                         if (texture && colors->type == cgltf_type_vec4)
                             alphas[v] *= vertexColor[3];
                     }
-                    const float brightness = skinBrightness * (normals ? illumination[v] : 1.f);
-                    const float multiplier = texture ? std::pow(brightness, 2.2f) : brightness;
-                    for (auto& component : vertexColors[v])
-                        component *= multiplier;
                 }
+            }
+            part.color = color;
+            part.skinBrightness = skinBrightness;
+            part.texture = texture;
+            if (texture)
+            {
+                part.sampler = textureInfo->sampler;
+                part.alphaCutoff = material->alpha_mode == cgltf_alpha_mode_mask ? material->alpha_cutoff : 0.f;
             }
             const size_t count = primitive.indices ? primitive.indices->count : vertices.size();
             if (count > 393216 || count % 3)
                 return false;
+            part.indices.resize(count);
             for (size_t t = 0; t < count; t += 3)
             {
-                size_t triangle[3];
+                auto* triangle = part.indices.data() + t;
                 for (size_t corner = 0; corner < 3; ++corner)
                 {
                     triangle[corner] = primitive.indices ? cgltf_accessor_read_index(primitive.indices, t + corner)
@@ -1457,32 +1471,230 @@ bool DrawMesh(Image& image, const cgltf_data& asset, const cgltf_node* meshNodes
                     if (triangle[corner] >= vertices.size())
                         return false;
                 }
-                Rgb colors[3];
-                if (!vertexColors.empty())
-                    for (size_t corner = 0; corner < 3; ++corner)
-                        colors[corner] = vertexColors[triangle[corner]];
-                TriangleTexture mapped;
-                if (texture)
-                {
-                    mapped.image = texture;
-                    mapped.sampler = textureInfo->sampler;
-                    mapped.alphaCutoff = material->alpha_mode == cgltf_alpha_mode_mask ? material->alpha_cutoff : 0.f;
-                    for (size_t corner = 0; corner < 3; ++corner)
-                    {
-                        mapped.uv[corner] = uvs[triangle[corner]];
-                        mapped.alpha[corner] = alphas[triangle[corner]];
-                    }
-                }
-                RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
-                               color, vertexColors.empty() ? nullptr : colors, paletteRamp, texture ? &mapped : nullptr);
-                if (projectShadow)
-                    RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
-                                 shadowVertices[triangle[2]], texture ? &mapped : nullptr);
             }
         }
     }
     return hasMesh;
 }
+
+bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
+                const Config& config, unsigned direction)
+{
+    const auto rotation = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
+                          XMMatrixRotationX(config.elevation);
+    // The Photobooth angles are given in the rear-view reference orientation.
+    const auto lightView = XMMatrixRotationY(config.yaw + NORTHWEST * config.directionStep) *
+                           XMMatrixRotationX(config.elevation);
+    std::vector<DirectionalLight> viewLights = config.lights;
+    for (auto& light : viewLights)
+        XMStoreFloat3(&light.towardLight, XMVector3TransformNormal(XMLoadFloat3(&light.towardLight), lightView));
+
+    // The first directional light is the fixed Photobooth sun. Project the posed geometry onto y = 0.
+    const bool projectShadow = shadow && !viewLights.empty() && config.lights.front().towardLight.y > 0.001f;
+    XMFLOAT2 shadowOffset{};
+    if (projectShadow)
+    {
+        const auto& sun = viewLights.front().towardLight;
+        const float pixelsPerHeight = config.scale / config.lights.front().towardLight.y;
+        shadowOffset = {-sun.x * pixelsPerHeight, sun.y * pixelsPerHeight};
+    }
+
+    for (const auto& part : frame.parts)
+    {
+        const auto* texture = part.texture;
+        const auto* paletteRamp = part.pants ? &*frame.pantsRamp : nullptr;
+        std::vector<XMFLOAT3> vertices(part.positions.size());
+        std::vector<XMFLOAT3> shadowVertices(projectShadow ? vertices.size() : 0);
+        auto vertexColors = part.colors;
+        for (size_t v = 0; v < vertices.size(); ++v)
+        {
+            float illumination = 1.f;
+            if (!part.normals.empty())
+            {
+                const auto skinnedNormal = XMLoadFloat3(&part.normals[v]);
+                float incoming = 0;
+                const float lengthSquared = XMVectorGetX(XMVector3LengthSq(skinnedNormal));
+                if (std::isfinite(lengthSquared) && lengthSquared > 1.e-8f)
+                {
+                    const auto viewNormal = XMVector3Normalize(XMVector3TransformNormal(skinnedNormal, rotation));
+                    for (const auto& light : viewLights)
+                        incoming += light.strength * (std::max)(0.f, XMVectorGetX(
+                            XMVector3Dot(viewNormal, XMLoadFloat3(&light.towardLight))));
+                }
+                const float linear = config.lightingTone.Evaluate(incoming);
+                illumination = std::pow(linear, 1.f / 2.2f);
+            }
+            if (!vertexColors.empty())
+            {
+                const float brightness = part.skinBrightness * illumination;
+                const float multiplier = part.texture ? std::pow(brightness, 2.2f) : brightness;
+                for (auto& component : vertexColors[v])
+                    component *= multiplier;
+            }
+            const auto result = XMLoadFloat3(&part.positions[v]);
+            XMStoreFloat3(&vertices[v], XMVector3TransformNormal(result, rotation));
+            vertices[v].x = imageOrigin + config.offsetX + vertices[v].x * config.scale;
+            vertices[v].y = imageOrigin + config.offsetY - vertices[v].y * config.scale;
+            if (!std::isfinite(vertices[v].x) || !std::isfinite(vertices[v].y) ||
+                !std::isfinite(vertices[v].z))
+                return false;
+            if (projectShadow)
+            {
+                const float height = XMVectorGetY(result);
+                shadowVertices[v] = {vertices[v].x + shadowOffset.x * height,
+                                     vertices[v].y + shadowOffset.y * height, 0.f};
+            }
+        }
+
+        for (size_t t = 0; t < part.indices.size(); t += 3)
+        {
+            const auto* triangle = part.indices.data() + t;
+            Rgb colors[3];
+            if (!vertexColors.empty())
+                for (size_t corner = 0; corner < 3; ++corner)
+                    colors[corner] = vertexColors[triangle[corner]];
+            TriangleTexture mapped;
+            if (texture)
+            {
+                mapped.image = texture;
+                mapped.sampler = part.sampler;
+                mapped.alphaCutoff = part.alphaCutoff;
+                for (size_t corner = 0; corner < 3; ++corner)
+                {
+                    mapped.uv[corner] = part.uvs[triangle[corner]];
+                    mapped.alpha[corner] = part.alphas[triangle[corner]];
+                }
+            }
+            RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
+                           part.color, vertexColors.empty() ? nullptr : colors, paletteRamp, texture ? &mapped : nullptr);
+            if (projectShadow)
+                RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
+                             shadowVertices[triangle[2]], texture ? &mapped : nullptr);
+        }
+    }
+    return true;
+}
+
+struct PendingFrame
+{
+    SpriteKey key;
+    PosedFrame frame;
+    size_t bytes;
+    unsigned next = 1;
+};
+
+bool PrepareFrame(Config& config, const SpriteKey& key, PosedFrame& frame)
+{
+    std::vector<cgltf_node> pose;
+    if (key.pants)
+        frame.pantsRamp = MakePaletteRamp(*key.pants);
+    if (!MakePose(*key.model, *key.animation, key.time, pose) ||
+        !PrepareMesh(frame, *key.model, pose.data(), pose, nullptr, config, &key.colors))
+        return false;
+    for (const auto* gear : key.equipment)
+    {
+        const auto* asset = config.Load(gear->path);
+        const auto* socket = gear->socket == "-" ? nullptr : FindNode(pose, gear->socket.c_str());
+        if (!asset || (gear->socket != "-" && !socket) ||
+            !PrepareMesh(frame, *asset, asset->nodes, pose, socket, config))
+            return false;
+    }
+    return true;
+}
+
+class FacingRenderer
+{
+    Config& config;
+    SpriteCache cache;
+    Image image;
+    ShadowMask shadow;
+    std::list<PendingFrame> pending;
+    size_t queuedBytes = 0;
+
+    const RenderedSprite* Render(const SpriteKey& key, const PosedFrame& frame, bool speculative)
+    {
+        image.pixels.fill(Pixel{});
+        shadow.Clear();
+        image.left = image.top = imageSize;
+        image.right = image.bottom = 0;
+        const bool shadows = config.shadowDarkness > 0 && config.shadowOpacity > 0;
+        if (!DrawFacing(image, shadows ? &shadow : nullptr, frame, config, key.direction) ||
+            image.left >= image.right)
+            return nullptr;
+        if (config.pixelSize > 1)
+            Pixelate(image, config.pixelSize);
+        if (config.outlineWidth > 0 && config.outlineStrength > 0)
+        {
+            const int wholePixels = static_cast<int>(config.outlineWidth);
+            const float fringe = config.outlineWidth - wholePixels;
+            static const auto fullRamp = MakeOutlineRamp(config.outlineStrength);
+            static const auto fringeRamp = MakeOutlineRamp(config.outlineStrength * fringe);
+            ApplyOutline(image, wholePixels, fullRamp, fringeRamp, fringe > 0);
+        }
+        return cache.Store(key, RenderedSprite(image, shadow), speculative);
+    }
+
+public:
+    explicit FacingRenderer(Config& settings) : config(settings), cache(settings.spriteCacheBytes) {}
+
+    const RenderedSprite* Demand(SpriteKey key, bool fillDirections)
+    {
+        if (const auto* hit = cache.Find(key))
+            return hit;
+        for (const auto& job : pending)
+            if (job.key.SamePose(key))
+                return Render(key, job.frame, false);
+
+        PosedFrame frame;
+        if (!PrepareFrame(config, key, frame))
+            return nullptr;
+        const auto* result = Render(key, frame, false);
+        if (result && fillDirections && config.renderAllDirections && config.spriteCacheBytes &&
+            pending.size() < 16)
+        {
+            // Cap temporary geometry independently of the finished sprites.
+            const size_t limit = (std::min)(config.spriteCacheBytes / 4, size_t{8 * 1024 * 1024});
+            const size_t bytes = frame.Bytes() + sizeof(SpriteKey) + key.equipment.capacity() * sizeof(const Gear*);
+            if (queuedBytes + bytes <= limit)
+            {
+                pending.push_back({std::move(key), std::move(frame), bytes});
+                queuedBytes += bytes;
+            }
+        }
+        return result;
+    }
+
+    void FillOneDirection()
+    {
+        // Nearest turns first. A view requested in the meantime is already cached.
+        constexpr unsigned offsets[] = {1, 7, 2, 6, 3, 5, 4};
+        while (!pending.empty())
+        {
+            auto& job = pending.front();
+            auto key = job.key;
+            key.direction = (key.direction + offsets[job.next - 1]) % 8;
+            const bool missing = !cache.Contains(key);
+            const bool full = missing && !Render(key, job.frame, true);
+            if (full || ++job.next == 8)
+            {
+                queuedBytes -= job.bytes;
+                pending.pop_front();
+            }
+            if (missing)
+                return;
+        }
+    }
+};
+
+// The tactical loop runs all rendering on the same thread. Avoid reading config
+// before the first soldier draw has initialized the VFS-backed assets.
+FacingRenderer* activeRenderer = nullptr;
+}
+
+void FillGltfSoldierDirection()
+{
+    if (activeRenderer)
+        activeRenderer->FillOneDirection();
 }
 
 bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
@@ -1525,11 +1737,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         if (gear.slot < inventory.size() && inventory[gear.slot].usItem == gear.item)
             equipment.push_back(&gear);
 
-    static Image image;
-    static ShadowMask shadow;
+    static FacingRenderer renderer(config);
+    activeRenderer = &renderer;
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
-    auto* shadowTarget = shadowsEnabled ? &shadow : nullptr;
-    static SpriteCache cache(config.spriteCacheBytes);
     const auto* pantsPalette = FindPaletteReplacement(soldier.PantsPal);
     const BodyColors bodyColors = {
         PaletteMidtone(pantsPalette), PaletteMidtone(FindPaletteReplacement(soldier.VestPal)),
@@ -1540,43 +1750,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const float start = clipConfig->startTime ? *clipConfig->startTime : config.FirstKey(*animation);
     const float time = start + poseFrame / clipConfig->samplesPerSecond;
     SpriteKey key{model, animation, direction, time, bodyColors, pantsPalette, std::move(equipment)};
-    const auto* sprite = cache.Find(key);
+    const auto* sprite = renderer.Demand(std::move(key), gAnimSurfaceDatabase[surface].uiNumDirections == 8);
     if (!sprite)
-    {
-        std::vector<cgltf_node> pose;
-        image.pixels.fill(Pixel{});
-        shadow.Clear();
-        image.left = image.top = imageSize;
-        image.right = image.bottom = 0;
-        std::optional<PaletteRamp> pantsRamp;
-        if (pantsPalette)
-            pantsRamp = MakePaletteRamp(*pantsPalette);
-        if (!MakePose(*model, *animation, time, pose) ||
-            !DrawMesh(image, *model, pose.data(), pose, nullptr,
-                      config, direction, &bodyColors, pantsRamp ? &*pantsRamp : nullptr, shadowTarget))
-            return false;
-        for (const auto* gear : key.equipment)
-        {
-            const auto* asset = config.Load(gear->path);
-            const auto* socket = gear->socket == "-" ? nullptr : FindNode(pose, gear->socket.c_str());
-            if (!asset || (gear->socket != "-" && !socket) ||
-                !DrawMesh(image, *asset, asset->nodes, pose, socket, config, direction, nullptr, nullptr, shadowTarget))
-                return false;
-        }
-        if (image.left >= image.right)
-            return false;
-        if (config.pixelSize > 1)
-            Pixelate(image, config.pixelSize);
-        if (config.outlineWidth > 0 && config.outlineStrength > 0)
-        {
-            const int wholePixels = static_cast<int>(config.outlineWidth);
-            const float fringe = config.outlineWidth - wholePixels;
-            static const auto fullRamp = MakeOutlineRamp(config.outlineStrength);
-            static const auto fringeRamp = MakeOutlineRamp(config.outlineStrength * fringe);
-            ApplyOutline(image, wholePixels, fullRamp, fringeRamp, fringe > 0);
-        }
-        sprite = cache.Store(std::move(key), RenderedSprite(image, shadow));
-    }
+        return false;
     const auto& bodyLayer = sprite->body;
     const auto& shadowLayer = sprite->shadow;
     x -= imageOrigin;
