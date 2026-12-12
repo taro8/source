@@ -3,6 +3,8 @@
 camera 28.656716 135.40665 30 0 0 -45
 # Character and gear pixelation: block size in native pixels; 1 keeps native detail.
 pixel_size 1
+# Shared rendered bodies and ground masks in MiB (0 disables reuse, maximum 256).
+sprite_cache_mb 32
 # Photobooth contour: width in native pixels, then Darken blend strength (0 to 1).
 outline 1 0.75
 # Tone curve: shadow, midtone, highlight multipliers in linear light (1 = base color).

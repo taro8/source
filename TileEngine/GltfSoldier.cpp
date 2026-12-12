@@ -8,6 +8,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <list>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -415,6 +416,12 @@ struct Config
                         directionStep = XMConvertToRadians(newDirectionStep);
                 }
             }
+            else if (kind == "sprite_cache_mb")
+            {
+                int megabytes;
+                if (row >> megabytes && megabytes >= 0 && megabytes <= 256)
+                    spriteCacheBytes = static_cast<size_t>(megabytes) * 1024 * 1024;
+            }
             else if (kind == "pixel_size")
             {
                 int size;
@@ -589,6 +596,7 @@ struct Config
     float offsetX = 0;
     float offsetY = 0;
     int pixelSize = 1;
+    size_t spriteCacheBytes = 32 * 1024 * 1024;
     float outlineWidth = 1.f;
     float outlineStrength = 0;
     LightingTone lightingTone;
@@ -806,6 +814,138 @@ struct ShadowMask
 using Rgb = std::array<float, 3>;
 using BodyColors = std::array<std::optional<UINT16>, 4>;
 using PaletteRamp = std::array<UINT16, 256>;
+
+// Assets and gear definitions live for the lifetime of the renderer.
+// Screen position, terrain, occlusion and roof level are applied at blit time.
+struct SpriteKey
+{
+    const cgltf_data* model;
+    const cgltf_animation* animation;
+    unsigned direction;
+    float time;
+    BodyColors colors;
+    const PaletteReplacementType* pants;
+    std::vector<const Gear*> equipment;
+
+    bool operator==(const SpriteKey& other) const
+    {
+        return model == other.model && animation == other.animation && direction == other.direction &&
+               time == other.time && colors == other.colors && pants == other.pants && equipment == other.equipment;
+    }
+};
+
+struct SpriteHash
+{
+    size_t operator()(const SpriteKey& key) const
+    {
+        size_t hash = 0;
+        const auto mix = [&hash](auto value) {
+            hash ^= std::hash<decltype(value)>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
+        };
+        mix(key.model);
+        mix(key.animation);
+        mix(key.direction);
+        mix(key.time);
+        for (const auto& color : key.colors)
+            mix(color);
+        mix(key.pants);
+        for (const auto* gear : key.equipment)
+            mix(gear);
+        return hash;
+    }
+};
+
+template<typename T>
+struct CroppedLayer
+{
+    int left, top, right, bottom;
+    std::vector<T> pixels;
+
+    template<typename Source, typename Convert>
+    CroppedLayer(const Source& source, Convert convert)
+        : left(source.left), top(source.top), right(source.right), bottom(source.bottom)
+    {
+        if (left >= right || top >= bottom)
+            return;
+        pixels.reserve((right - left) * (bottom - top));
+        for (int y = top; y < bottom; ++y)
+            for (int x = left; x < right; ++x)
+                pixels.push_back(convert(source.pixels[y * imageSize + x]));
+    }
+
+    T At(int x, int y) const
+    {
+        return pixels[(y - top) * (right - left) + x - left];
+    }
+};
+
+struct RenderedSprite
+{
+    // All 65536 packed colors are valid, including black. Keep coverage separately from RGB.
+    static constexpr UINT32 transparent = 0x10000;
+    CroppedLayer<UINT32> body;
+    CroppedLayer<UINT8> shadow;
+
+    RenderedSprite(const Image& image, const ShadowMask& mask)
+        : body(image, [](const Pixel& p) { return std::isfinite(p.depth) ? p.color : transparent; }),
+          shadow(mask, [](UINT8 value) { return value; }) {}
+
+    size_t Bytes() const
+    {
+        return body.pixels.capacity() * sizeof(UINT32) + shadow.pixels.capacity();
+    }
+};
+
+class SpriteCache
+{
+    using Recency = std::list<const SpriteKey*>;
+    struct Entry
+    {
+        RenderedSprite sprite;
+        Recency::iterator position;
+        size_t bytes;
+    };
+    // unordered_map keeps key addresses stable across rehashes.
+    std::unordered_map<SpriteKey, Entry, SpriteHash> entries;
+    Recency recency;
+    size_t used = 0;
+    const size_t budget;
+    std::optional<RenderedSprite> uncached;
+
+public:
+    explicit SpriteCache(size_t bytes) : budget(bytes) {}
+
+    const RenderedSprite* Find(const SpriteKey& key)
+    {
+        const auto found = entries.find(key);
+        if (found == entries.end())
+            return nullptr;
+        recency.splice(recency.begin(), recency, found->second.position);
+        return &found->second.sprite;
+    }
+
+    const RenderedSprite* Store(SpriteKey key, RenderedSprite sprite)
+    {
+        // Charge for both containers' nodes and an allowance for hash buckets.
+        const size_t bytes = sizeof(SpriteKey) + sizeof(Entry) + 12 * sizeof(void*) +
+                             key.equipment.capacity() * sizeof(const Gear*) + sprite.Bytes();
+        if (bytes > budget)
+            return &uncached.emplace(std::move(sprite));
+
+        while (used + bytes > budget)
+        {
+            const auto oldest = entries.find(*recency.back());
+            used -= oldest->second.bytes;
+            recency.pop_back();
+            entries.erase(oldest);
+        }
+        auto inserted = entries.emplace(std::move(key), Entry{std::move(sprite), recency.end(), bytes}).first;
+        recency.push_front(&inserted->first);
+        inserted->second.position = recency.begin();
+        used += bytes;
+        return &inserted->second.sprite;
+    }
+};
 
 const PaletteReplacementType* FindPaletteReplacement(const PaletteRepID& id)
 {
@@ -1389,13 +1529,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     static ShadowMask shadow;
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
     auto* shadowTarget = shadowsEnabled ? &shadow : nullptr;
-    static const cgltf_data* previousModel = nullptr;
-    static const cgltf_animation* previousAnimation = nullptr;
-    static unsigned previousDirection = 0;
-    static float previousTime = 0;
-    static std::vector<const Gear*> previousEquipment;
-    static BodyColors previousBodyColors;
-    static const PaletteReplacementType* previousPantsPalette = nullptr;
+    static SpriteCache cache(config.spriteCacheBytes);
     const auto* pantsPalette = FindPaletteReplacement(soldier.PantsPal);
     const BodyColors bodyColors = {
         PaletteMidtone(pantsPalette), PaletteMidtone(FindPaletteReplacement(soldier.VestPal)),
@@ -1405,11 +1539,10 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const unsigned direction = soldier.ubDirection;
     const float start = clipConfig->startTime ? *clipConfig->startTime : config.FirstKey(*animation);
     const float time = start + poseFrame / clipConfig->samplesPerSecond;
-    if (previousModel != model || previousAnimation != animation ||
-        previousTime != time || previousDirection != direction ||
-        previousEquipment != equipment || previousBodyColors != bodyColors || previousPantsPalette != pantsPalette)
+    SpriteKey key{model, animation, direction, time, bodyColors, pantsPalette, std::move(equipment)};
+    const auto* sprite = cache.Find(key);
+    if (!sprite)
     {
-        previousModel = nullptr;
         std::vector<cgltf_node> pose;
         image.pixels.fill(Pixel{});
         shadow.Clear();
@@ -1422,7 +1555,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             !DrawMesh(image, *model, pose.data(), pose, nullptr,
                       config, direction, &bodyColors, pantsRamp ? &*pantsRamp : nullptr, shadowTarget))
             return false;
-        for (const auto* gear : equipment)
+        for (const auto* gear : key.equipment)
         {
             const auto* asset = config.Load(gear->path);
             const auto* socket = gear->socket == "-" ? nullptr : FindNode(pose, gear->socket.c_str());
@@ -1442,29 +1575,25 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             static const auto fringeRamp = MakeOutlineRamp(config.outlineStrength * fringe);
             ApplyOutline(image, wholePixels, fullRamp, fringeRamp, fringe > 0);
         }
-        previousModel = model;
-        previousAnimation = animation;
-        previousDirection = direction;
-        previousTime = time;
-        previousEquipment = std::move(equipment);
-        previousBodyColors = bodyColors;
-        previousPantsPalette = pantsPalette;
+        sprite = cache.Store(std::move(key), RenderedSprite(image, shadow));
     }
+    const auto& bodyLayer = sprite->body;
+    const auto& shadowLayer = sprite->shadow;
     x -= imageOrigin;
     y -= imageOrigin;
-    bounds = {(std::max)(x + image.left, static_cast<int>(clip.iLeft)),
-              (std::max)(y + image.top, static_cast<int>(clip.iTop)),
-              (std::min)(x + image.right, static_cast<int>(clip.iRight)),
-              (std::min)(y + image.bottom, static_cast<int>(clip.iBottom))};
+    bounds = {(std::max)(x + bodyLayer.left, static_cast<int>(clip.iLeft)),
+              (std::max)(y + bodyLayer.top, static_cast<int>(clip.iTop)),
+              (std::min)(x + bodyLayer.right, static_cast<int>(clip.iRight)),
+              (std::min)(y + bodyLayer.bottom, static_cast<int>(clip.iBottom))};
     const SGPRect bodyBounds = bounds;
-    const bool drawGroundShadow = shadowsEnabled && soldier.pathing.bLevel == 0 && shadow.left < shadow.right;
+    const bool drawGroundShadow = shadowsEnabled && soldier.pathing.bLevel == 0 && shadowLayer.left < shadowLayer.right;
     SGPRect shadowBounds{};
     if (drawGroundShadow)
     {
-        shadowBounds = {(std::max)(x + shadow.left, static_cast<int>(clip.iLeft)),
-                        (std::max)(y + shadow.top, static_cast<int>(clip.iTop)),
-                        (std::min)(x + shadow.right, static_cast<int>(clip.iRight)),
-                        (std::min)(y + shadow.bottom, static_cast<int>(clip.iBottom))};
+        shadowBounds = {(std::max)(x + shadowLayer.left, static_cast<int>(clip.iLeft)),
+                        (std::max)(y + shadowLayer.top, static_cast<int>(clip.iTop)),
+                        (std::min)(x + shadowLayer.right, static_cast<int>(clip.iRight)),
+                        (std::min)(y + shadowLayer.bottom, static_cast<int>(clip.iBottom))};
         if (shadowBounds.iLeft < shadowBounds.iRight && shadowBounds.iTop < shadowBounds.iBottom)
         {
             bounds = {(std::min)(bounds.iLeft, shadowBounds.iLeft), (std::min)(bounds.iTop, shadowBounds.iTop),
@@ -1481,24 +1610,24 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             for (int px = shadowBounds.iLeft; px < shadowBounds.iRight; ++px)
             {
                 const auto offset = py * stride + px;
-                if (shadow.pixels[(py - y) * imageSize + px - x] && (!testZ || depth[offset] < z))
+                if (shadowLayer.At(px - x, py - y) && (!testZ || depth[offset] < z))
                     color[offset] = GroundShadowColor(color[offset], config.shadowDarkness, config.shadowOpacity);
             }
     }
     for (int py = bodyBounds.iTop; py < bodyBounds.iBottom; ++py)
         for (int px = bodyBounds.iLeft; px < bodyBounds.iRight; ++px)
         {
-            const auto& pixel = image.pixels[(py - y) * imageSize + px - x];
-            if (!std::isfinite(pixel.depth))
+            const auto pixel = bodyLayer.At(px - x, py - y);
+            if (pixel == RenderedSprite::transparent)
                 continue;
             const auto offset = py * stride + px;
             if (testZ && depth[offset] > z)
             {
                 if (obscured && ((px + py) & 1) == 0)
-                    color[offset] = pixel.color;
+                    color[offset] = static_cast<UINT16>(pixel);
                 continue;
             }
-            color[offset] = pixel.color;
+            color[offset] = static_cast<UINT16>(pixel);
             if (testZ && writeZ)
                 depth[offset] = z;
         }
