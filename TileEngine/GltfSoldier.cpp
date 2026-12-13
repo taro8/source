@@ -343,7 +343,7 @@ const char* XmlAttribute(const XML_Char** attributes, const char* key)
 }
 
 template<class Mapping>
-bool ReadMappingXml(const char* path, Mapping& mapping)
+bool ReadMappingXml(const char* path, Mapping& mapping, XML_CharacterDataHandler text = nullptr)
 {
     const auto bytes = ReadFile(path);
     if (bytes.empty())
@@ -353,6 +353,7 @@ bool ReadMappingXml(const char* path, Mapping& mapping)
         return false;
     XML_SetUserData(parser, &mapping);
     XML_SetElementHandler(parser, Mapping::Start, Mapping::End);
+    XML_SetCharacterDataHandler(parser, text);
     const auto parsed = XML_Parse(parser, reinterpret_cast<const char*>(bytes.data()),
                                   static_cast<int>(bytes.size()), XML_TRUE);
     XML_ParserFree(parser);
@@ -513,6 +514,8 @@ struct Gear
     std::string animationSet;
     std::string family;
     int armourClass = -1;
+    const Gear* base = nullptr;
+    std::string hideBody;
     std::string rigidFallback;
     std::string path;
     std::string socket;
@@ -520,10 +523,50 @@ struct Gear
 
 using Families = std::unordered_map<std::string, Gear>;
 
+std::string VisualNameKey(const char* name)
+{
+    std::string key(name);
+    const auto first = key.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return {};
+    key.erase(key.find_last_not_of(" \t\r\n") + 1);
+    key.erase(0, first);
+    for (char& c : key)
+        if (c >= 'A' && c <= 'Z')
+            c += 'a' - 'A';
+    return key;
+}
+
+std::string TrimXmlText(const std::string& value)
+{
+    const auto first = value.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos)
+        return {};
+    return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+}
+
 struct AssignmentXml
 {
     std::unordered_map<unsigned, std::string> items;
+    std::unordered_map<std::string, std::string> names;
     std::string group;
+    std::string list;
+    bool readingList = false;
+
+    void Assign(const std::string& number)
+    {
+        std::istringstream input(number);
+        int id;
+        if ((input >> id) && (input >> std::ws).eof() && id > 0 && id < MAXITEMS)
+            items[id] = group;
+    }
+
+    static void XMLCALL Text(void* data, const XML_Char* value, int length)
+    {
+        auto& table = *static_cast<AssignmentXml*>(data);
+        if (table.readingList && table.depth == 3)
+            table.list.append(value, length);
+    }
     unsigned depth = 0;
     bool validRoot = false;
 
@@ -535,21 +578,208 @@ struct AssignmentXml
             table.validRoot = std::strcmp(name, "Assignments") == 0;
         if (table.depth == 2 && std::strcmp(name, "Group") == 0)
             table.group = XmlAttribute(attributes, "family");
+        if (table.depth == 3 && !table.group.empty() && std::strcmp(name, "Items") == 0)
+        {
+            table.readingList = true;
+            table.list.clear();
+        }
         if (table.depth == 3 && !table.group.empty() && std::strcmp(name, "Item") == 0)
         {
-            std::istringstream input(XmlAttribute(attributes, "id"));
-            unsigned id;
-            if ((input >> id) && (input >> std::ws).eof() && id && id < MAXITEMS)
-                table.items[id] = table.group;
+            const char* number = XmlAttribute(attributes, "id");
+            const char* weapon = XmlAttribute(attributes, "szWeaponName");
+            if (*weapon)
+            {
+                const auto key = VisualNameKey(weapon);
+                if (!*number && !key.empty())
+                    table.names[key] = table.group;
+                return;
+            }
+            table.Assign(number);
         }
     }
 
     static void XMLCALL End(void* data, const XML_Char*)
     {
         auto& table = *static_cast<AssignmentXml*>(data);
+        if (table.depth == 3 && table.readingList)
+        {
+            std::istringstream ids(table.list);
+            std::string number;
+            while (std::getline(ids, number, ','))
+                table.Assign(number);
+            table.readingList = false;
+        }
         if (table.depth == 2)
             table.group.clear();
         --table.depth;
+    }
+};
+
+// Compile named conditions once. Both preload and live draws evaluate the same
+// dependency order against the original equipment before applying any variants.
+struct EquipmentFilters
+{
+    enum class Op { All, Any, Not, Family, Ref, Invalid };
+    struct Node
+    {
+        Op op = Op::Invalid;
+        std::vector<size_t> children;
+        std::string text, slot;
+        const Gear* family = nullptr;
+        bool visited = false, valid = false, result = false;
+    };
+    struct Variant
+    {
+        std::string filter, family;
+        size_t root = 0;
+        Gear visual{}, extra{};
+    };
+    std::unordered_map<std::string, size_t> roots;
+    std::vector<Node> nodes;
+    std::vector<size_t> stack, order;
+    std::vector<Variant> variants;
+
+    void Start(const char* name, const XML_Char** attributes)
+    {
+        const size_t index = nodes.size();
+        auto& node = nodes.emplace_back();
+        if (stack.empty())
+        {
+            node.op = Op::All;
+            const char* id = XmlAttribute(attributes, "name");
+            if (*id)
+                roots[id] = index;
+        }
+        else
+        {
+            nodes[stack.back()].children.push_back(index);
+            if (std::strcmp(name, "AND") == 0)
+                node.op = Op::All;
+            else if (std::strcmp(name, "OR") == 0)
+                node.op = Op::Any;
+            else if (std::strcmp(name, "NOT") == 0)
+                node.op = Op::Not;
+            else if (std::strcmp(name, "EquipmentFamily") == 0)
+            {
+                node.op = Op::Family;
+                node.slot = XmlAttribute(attributes, "slot");
+            }
+            else if (std::strcmp(name, "FilterRef") == 0)
+            {
+                node.op = Op::Ref;
+                node.text = XmlAttribute(attributes, "name");
+            }
+        }
+        stack.push_back(index);
+    }
+
+    static bool SlotMatches(const std::string& slot, unsigned expected)
+    {
+        if (slot.empty())
+            return true;
+        static const std::unordered_map<std::string, unsigned> names{
+            {"helmet", HELMETPOS}, {"vest", VESTPOS}, {"legs", LEGPOS},
+            {"hand", HANDPOS}, {"offhand", SECONDHANDPOS}, {"backpack", BPACKPOCKPOS}
+        };
+        const auto found = names.find(VisualNameKey(slot.c_str()));
+        return found != names.end() ? found->second == expected : slot == std::to_string(expected);
+    }
+
+    bool Bind(size_t index, const Families& families, unsigned depth = 0)
+    {
+        auto& node = nodes[index];
+        // An in-progress node is visited but not valid. Reject cycles and unknown
+        // predicates even under NOT, rather than accidentally enabling a variant.
+        if (node.visited)
+            return node.valid;
+        if (depth >= 64)
+            return false;
+        node.visited = true;
+        if (node.op == Op::Invalid)
+            return false;
+        if (node.op == Op::Family || node.op == Op::Ref)
+        {
+            if (!node.children.empty())
+                return false;
+            const auto key = TrimXmlText(node.text);
+            if (node.op == Op::Family)
+            {
+                const auto family = families.find(key);
+                if (family == families.end() || !SlotMatches(node.slot, family->second.slot))
+                    return false;
+                node.family = &family->second;
+            }
+            else
+            {
+                const auto target = roots.find(key);
+                if (target == roots.end())
+                    return false;
+                node.children.push_back(target->second);
+            }
+        }
+        else if (node.children.empty() || (node.op == Op::Not && node.children.size() != 1))
+            return false;
+        for (auto child : node.children)
+            if (!Bind(child, families, depth + 1))
+                return false;
+        node.valid = true;
+        order.push_back(index);
+        return true;
+    }
+
+    void Compile(const Families& families, const std::unordered_map<std::string, std::string>& meshes)
+    {
+        for (auto& variant : variants)
+        {
+            const auto root = roots.find(variant.filter);
+            const auto target = families.find(variant.family);
+            if (target == families.end() || root == roots.end() || !Bind(root->second, families))
+                continue;
+            auto& gear = variant.visual;
+            if (gear.path.empty() && gear.animationSet.empty() && gear.hideBody.empty() && variant.extra.path.empty())
+                continue;
+            const auto& base = target->second;
+            if (!gear.path.empty())
+            {
+                const auto mesh = meshes.find(gear.path);
+                if (mesh == meshes.end())
+                    continue;
+                gear.path = mesh->second;
+            }
+            else
+                gear.path = base.path;
+            if (!variant.extra.path.empty())
+            {
+                const auto mesh = meshes.find(variant.extra.path);
+                if (mesh == meshes.end())
+                    continue;
+                variant.extra.path = mesh->second;
+                variant.extra.slot = base.slot;
+            }
+            gear.base = &base;
+            gear.slot = base.slot;
+            gear.socket = base.socket;
+            gear.rigidFallback = base.rigidFallback;
+            variant.root = root->second;
+        }
+    }
+
+    void Evaluate(const std::vector<const Gear*>& worn)
+    {
+        const auto matched = [&](size_t i) { return nodes[i].result; };
+        for (auto index : order)
+        {
+            auto& node = nodes[index];
+            const auto& children = node.children;
+            if (node.family)
+                node.result = std::find(worn.begin(), worn.end(), node.family) != worn.end();
+            else if (node.op == Op::Not)
+                node.result = !matched(children.front());
+            else if (node.op == Op::Any)
+                node.result = std::any_of(children.begin(), children.end(), matched);
+            else
+                node.result = std::all_of(children.begin(), children.end(), matched);
+        }
     }
 };
 
@@ -560,7 +790,19 @@ struct MeshXml
     std::unordered_map<std::string, std::string> materialTextures;
     std::vector<Gear> gear;
     Families families;
+    EquipmentFilters filters;
     bool equipmentFile = false;
+
+    static void XMLCALL Text(void* data, const XML_Char* value, int length)
+    {
+        auto& filters = static_cast<MeshXml*>(data)->filters;
+        if (!filters.stack.empty())
+        {
+            auto& node = filters.nodes[filters.stack.back()];
+            if (node.op == EquipmentFilters::Op::Family)
+                node.text.append(value, length);
+        }
+    }
     unsigned depth = 0;
     bool validRoot = false;
 
@@ -570,10 +812,29 @@ struct MeshXml
         ++table.depth;
         if (table.depth == 1)
             table.validRoot = std::strcmp(name, table.equipmentFile ? "CharacterEquipment" : "CharacterMeshes") == 0;
+        if (table.equipmentFile && (!table.filters.stack.empty() ||
+            (table.depth == 2 && std::strcmp(name, "Filter") == 0)))
+        {
+            table.filters.Start(name, attributes);
+            return;
+        }
         if (!table.validRoot || table.depth != 2)
             return;
         const auto attribute = [attributes](const char* key) { return XmlAttribute(attributes, key); };
-        if (std::strcmp(name, "Mesh") == 0)
+        if (table.equipmentFile && std::strcmp(name, "Variant") == 0)
+        {
+            auto& variant = table.filters.variants.emplace_back();
+            variant.filter = attribute("filter");
+            variant.family = attribute("family");
+            variant.visual.path = attribute("mesh");
+            variant.visual.animationSet = attribute("animationSet");
+            variant.visual.hideBody = attribute("hideBody");
+            variant.extra.path = attribute("extraMesh");
+            variant.extra.socket = attribute("extraSocket");
+            if (variant.extra.socket.empty())
+                variant.extra.socket = "-";
+        }
+        else if (std::strcmp(name, "Mesh") == 0)
         {
             const char* id = attribute("id");
             const char* file = attribute("file");
@@ -666,12 +927,15 @@ struct MeshXml
 
     static void XMLCALL End(void* data, const XML_Char*)
     {
-        --static_cast<MeshXml*>(data)->depth;
+        auto& table = *static_cast<MeshXml*>(data);
+        if (!table.filters.stack.empty())
+            table.filters.stack.pop_back();
+        --table.depth;
     }
 };
 
 void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::vector<Gear>& equipment, Families& families,
-                      std::unordered_map<std::string, std::string>& materialTextures)
+                      std::unordered_map<std::string, std::string>& materialTextures, EquipmentFilters& filters)
 {
     MeshXml table;
     if (!ReadMappingXml("TableData\\CharacterMeshes.xml", table))
@@ -679,7 +943,7 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
 
     MeshXml definitions;
     definitions.equipmentFile = true;
-    if (ReadMappingXml("TableData\\CharacterEquipment.xml", definitions))
+    if (ReadMappingXml("TableData\\CharacterEquipment.xml", definitions, MeshXml::Text))
     {
         for (auto& pair : definitions.families)
         {
@@ -690,6 +954,8 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
             family.path = mesh->second;
             families.emplace(pair.first, std::move(family));
         }
+        filters = std::move(definitions.filters);
+        filters.Compile(families, table.meshes);
         for (auto& rule : definitions.gear)
             if (families.count(rule.family))
                 equipment.push_back(std::move(rule));
@@ -901,7 +1167,7 @@ struct Config
             }
         }
         LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
-        LoadMeshMappings(bodies, equipment, families, materialTextures);
+        LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
         IndexEquipment();
     }
 
@@ -912,8 +1178,8 @@ struct Config
             return a.weaponNamePrefix.size() > b.weaponNamePrefix.size();
         });
         AssignmentXml assignments;
-        if (!ReadMappingXml("TableData\\CharacterEquipmentAssignments.xml", assignments))
-            assignments.items.clear();
+        if (!ReadMappingXml("TableData\\CharacterEquipmentAssignments.xml", assignments, AssignmentXml::Text))
+            assignments = AssignmentXml{};
 
         const auto add = [&](unsigned id, const Gear& gear) {
             auto& options = bySlot[gear.slot][id];
@@ -938,6 +1204,19 @@ struct Config
         for (const auto& rule : equipment)
             if (rule.item && !rule.family.empty())
                 addFamily(rule.item, rule.family);
+        // Exact names sit below numeric overrides and above prefix/class rules.
+        // Match every item sharing a name, once during initialization.
+        if (!assignments.names.empty())
+        {
+            for (unsigned id = 1; id < MAXITEMS; ++id)
+            {
+                if (Item[id].usItemClass != IC_GUN)
+                    continue;
+                const auto match = assignments.names.find(VisualNameKey(VisualWeaponName(id)));
+                if (match != assignments.names.end())
+                    addFamily(id, match->second);
+            }
+        }
         for (const auto& rule : equipment)
         {
             if (rule.item)
@@ -980,6 +1259,25 @@ struct Config
                     break;
                 }
         }
+        if (!filters.variants.empty())
+        {
+            filters.Evaluate(result);
+            for (const auto& variant : filters.variants)
+            {
+                const auto& gear = variant.visual;
+                if (!gear.base || !filters.nodes[variant.root].result ||
+                    (!gear.animationSet.empty() && !sets.count(gear.animationSet)))
+                    continue;
+                // Replacing the base pointer makes the first viable variant win.
+                const auto target = std::find(result.begin(), result.end(), gear.base);
+                if (target == result.end() || !Load(gear.path) ||
+                    (!variant.extra.path.empty() && !Load(variant.extra.path)))
+                    continue;
+                *target = &gear;
+                if (!variant.extra.path.empty())
+                    result.push_back(&variant.extra);
+            }
+        }
         return result;
     }
 
@@ -1004,23 +1302,30 @@ struct Config
                 it = map.find(ClipKey(state, std::nullopt));
             return it == map.end() ? nullptr : &it->second;
         };
-        // Main hand controls full-body actions first. Other slots can supply missing states.
-        for (bool hand : {true, false})
-            for (const auto* gear : worn)
+        const auto findSet = [&](const Gear* gear) -> const Clip* {
+            if (gear->animationSet.empty())
+                return nullptr;
+            auto set = sets.find(gear->animationSet);
+            for (size_t depth = 0; set != sets.end() && depth < sets.size(); ++depth)
             {
-                if ((gear->slot == HANDPOS) != hand || gear->animationSet.empty())
-                    continue;
-                auto set = sets.find(gear->animationSet);
-                // Bound inheritance even for circular mod definitions.
-                for (size_t depth = 0; set != sets.end() && depth < sets.size(); ++depth)
-                {
-                    if (const auto* clip = find(set->second.clips))
-                        return clip;
-                    if (set->second.parent.empty())
-                        break;
-                    set = sets.find(set->second.parent);
-                }
+                if (const auto* clip = find(set->second.clips))
+                    return clip;
+                if (set->second.parent.empty())
+                    break;
+                set = sets.find(set->second.parent);
             }
+            return nullptr;
+        };
+        // Conditional sets override only the states they define. Main hand wins ties.
+        for (bool variant : {true, false})
+            for (bool hand : {true, false})
+                for (const auto* gear : worn)
+                {
+                    if ((gear->slot == HANDPOS) != hand || (variant && !gear->base))
+                        continue;
+                    if (const auto* clip = findSet(!variant && gear->base ? gear->base : gear))
+                        return clip;
+                }
         return find(clips);
     }
 
@@ -1128,6 +1433,7 @@ struct Config
     ClipMap clips;
     AnimationSets sets;
     Families families;
+    EquipmentFilters filters;
     std::vector<Gear> equipment;
     std::map<unsigned, std::unordered_map<unsigned, std::vector<const Gear*>>> bySlot;
     std::unordered_map<std::string, std::unique_ptr<Asset>> assets;
@@ -2149,8 +2455,15 @@ bool PrepareFrame(Config& config, const SpriteKey& key, PosedFrame& frame)
     PoseNodes named;
     if (key.pants)
         frame.pantsRamp = MakePaletteRamp(*key.pants);
-    if (!MakePose(*key.model, *key.animation, key.time, pose, named) ||
-        !PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, &key.colors))
+    if (!MakePose(*key.model, *key.animation, key.time, pose, named))
+        return false;
+    // Only the copied body nodes change. The shared GLB and skeleton stay intact.
+    for (const auto* gear : key.equipment)
+        if (!gear->hideBody.empty())
+            for (auto& node : pose)
+                if (node.mesh && node.name && gear->hideBody == node.name)
+                    node.mesh = nullptr;
+    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, &key.colors))
         return false;
     for (const auto* gear : key.equipment)
     {

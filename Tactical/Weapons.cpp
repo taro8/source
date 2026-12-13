@@ -4,6 +4,9 @@
 	#include "Overhead.h"
 	#include "Event Pump.h"
 	#include "Weapons.h"
+	#include "ItemVisualFamily.h"
+	#include <unordered_map>
+	#include <string>
 	#include "Animation Control.h"
 	#include "Handle UI.h"
 	#include "Isometric Utils.h"
@@ -368,6 +371,7 @@ struct
 	WEP_PARSE_STAGE	curElement;
 
 	CHAR8			szCharData[MAX_CHAR_DATA_LENGTH+1];
+	CHAR8           longVisualName[MAX_CHAR_DATA_LENGTH+1];
 	WEAPONTYPE		curWeapon;
 	WEAPONTYPE *	curWeaponList;
 	UINT32			maxWeapons;
@@ -376,6 +380,14 @@ struct
 	UINT32			maxReadDepth;
 }
 typedef weaponParseData;
+
+static std::unordered_map<unsigned, std::string> longVisualNames;
+
+const char* VisualWeaponName(unsigned id)
+{
+    const auto it = longVisualNames.find(id);
+    return it == longVisualNames.end() ? Weapon[id].szWeaponName : it->second.c_str();
+}
 
 // for compliation reasons, this may not be a part of weaponParseData
 std::vector<UINT8> barrelconfigurationvector;
@@ -391,6 +403,7 @@ weaponStartElementHandle(void *userData, const XML_Char *name, const XML_Char **
 		{
 			pData->curElement = WEAPON_ELEMENT_WEAPONLIST;
 
+			longVisualNames.clear();
 			memset(pData->curWeaponList,0,sizeof(WEAPONTYPE)*pData->maxWeapons);
 
 			pData->maxReadDepth++; //we are not skipping this element
@@ -399,6 +412,7 @@ weaponStartElementHandle(void *userData, const XML_Char *name, const XML_Char **
 		{
 			pData->curElement = WEAPON_ELEMENT_WEAPON;
 
+			pData->longVisualName[0] = 0;
 			memset(&pData->curWeapon,0,sizeof(WEAPONTYPE));
 
 			pData->maxReadDepth++; //we are not skipping this element
@@ -498,6 +512,10 @@ weaponEndElementHandle(void *userData, const XML_Char *name)
 			if(pData->curWeapon.uiIndex < pData->maxWeapons)
 			{
 				pData->curWeaponList[pData->curWeapon.uiIndex] = pData->curWeapon; //write the weapon into the table
+				if (pData->longVisualName[0])
+					longVisualNames[pData->curWeapon.uiIndex] = pData->longVisualName;
+				else
+					longVisualNames.erase(pData->curWeapon.uiIndex);
 
 				if ( !barrelconfigurationvector.empty() )
 				{
@@ -524,10 +542,12 @@ weaponEndElementHandle(void *userData, const XML_Char *name)
 		{
 			pData->curElement = WEAPON_ELEMENT_WEAPON;
 
+			pData->longVisualName[0] = 0;
 			if(MAX_WEAPON_NAME_LENGTH >= strlen(pData->szCharData))
 				strcpy(pData->curWeapon.szWeaponName,pData->szCharData);
 			else
 			{
+				strcpy_s(pData->longVisualName, pData->szCharData);
 				strncpy(pData->curWeapon.szWeaponName,pData->szCharData,MAX_WEAPON_NAME_LENGTH);
 				pData->curWeapon.szWeaponName[MAX_WEAPON_NAME_LENGTH] = '\0';
 			}
