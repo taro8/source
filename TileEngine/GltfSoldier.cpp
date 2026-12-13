@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <limits>
 #include <list>
+#include <map>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -24,6 +25,7 @@
 #pragma pop_macro("CINTERFACE")
 
 #include "GltfSoldier.h"
+#include "ItemVisualFamily.h"
 #include "Animation Control.h"
 #include "Animation Data.h"
 #include "FileMan.h"
@@ -357,10 +359,19 @@ bool ReadMappingXml(const char* path, Mapping& mapping)
     return parsed == XML_STATUS_OK && mapping.validRoot;
 }
 
+struct AnimationSet
+{
+    std::string parent;
+    ClipMap clips;
+};
+using AnimationSets = std::unordered_map<std::string, AnimationSet>;
+
 struct AnimationXml
 {
     ClipMap clips;
     float yaw, directionStep, elevation;
+    AnimationSets sets;
+    AnimationSet* current = nullptr;
     unsigned depth = 0;
     bool validRoot = false;
 
@@ -370,7 +381,19 @@ struct AnimationXml
         ++table.depth;
         if (table.depth == 1)
             table.validRoot = std::strcmp(name, "CharacterAnimations") == 0;
-        if (!table.validRoot || table.depth != 2 || std::strcmp(name, "Animation") != 0)
+        if (!table.validRoot)
+            return;
+        if (table.depth == 2 && std::strcmp(name, "AnimationSet") == 0)
+        {
+            const char* id = XmlAttribute(attributes, "id");
+            if (*id)
+            {
+                table.current = &table.sets[id];
+                table.current->parent = XmlAttribute(attributes, "inherits");
+            }
+            return;
+        }
+        if (table.depth != (table.current ? 3u : 2u) || std::strcmp(name, "Animation") != 0)
             return;
 
         const auto attribute = [attributes](const char* key) {
@@ -455,23 +478,30 @@ struct AnimationXml
                 clip.shiftY[d] = static_cast<int>(std::lround((forward * cosine + right * sine) * tilt));
             }
         }
-        table.clips[ClipKey(state, clip.surface)] = std::move(clip);
+        auto& mappings = table.current ? table.current->clips : table.clips;
+        mappings[ClipKey(state, clip.surface)] = std::move(clip);
     }
 
     static void XMLCALL End(void* data, const XML_Char*)
     {
-        --static_cast<AnimationXml*>(data)->depth;
+        auto& table = *static_cast<AnimationXml*>(data);
+        if (table.depth == 2)
+            table.current = nullptr;
+        --table.depth;
     }
 };
 
-void LoadAnimationMappings(ClipMap& clips, float yaw, float directionStep, float elevation)
+void LoadAnimationMappings(ClipMap& clips, AnimationSets& sets, float yaw, float directionStep, float elevation)
 {
     // Construction registers enum names even when Logical Body Types aren't enabled.
     LogicalBodyTypes::BodyTypeDB::Instance();
     AnimationXml table{{}, yaw, directionStep, elevation};
     if (ReadMappingXml("TableData\\CharacterAnimations.xml", table))
+    {
+        sets = std::move(table.sets);
         for (auto& entry : table.clips)
             clips[entry.first] = std::move(entry.second);
+    }
 }
 
 struct Gear
@@ -479,10 +509,48 @@ struct Gear
     unsigned slot;
     unsigned item;
     int weaponClass = NOGUNCLASS;
+    std::string weaponNamePrefix;
+    std::string animationSet;
+    std::string family;
     int armourClass = -1;
     std::string rigidFallback;
     std::string path;
     std::string socket;
+};
+
+using Families = std::unordered_map<std::string, Gear>;
+
+struct AssignmentXml
+{
+    std::unordered_map<unsigned, std::string> items;
+    std::string group;
+    unsigned depth = 0;
+    bool validRoot = false;
+
+    static void XMLCALL Start(void* data, const XML_Char* name, const XML_Char** attributes)
+    {
+        auto& table = *static_cast<AssignmentXml*>(data);
+        ++table.depth;
+        if (table.depth == 1)
+            table.validRoot = std::strcmp(name, "Assignments") == 0;
+        if (table.depth == 2 && std::strcmp(name, "Group") == 0)
+            table.group = XmlAttribute(attributes, "family");
+        if (table.depth == 3 && !table.group.empty() && std::strcmp(name, "Item") == 0)
+        {
+            std::istringstream input(XmlAttribute(attributes, "id"));
+            unsigned id;
+            if ((input >> id) && (input >> std::ws).eof() && id && id < MAXITEMS)
+                table.items[id] = table.group;
+        }
+    }
+
+    static void XMLCALL End(void* data, const XML_Char*)
+    {
+        auto& table = *static_cast<AssignmentXml*>(data);
+        if (table.depth == 2)
+            table.group.clear();
+        --table.depth;
+    }
 };
 
 struct MeshXml
@@ -491,6 +559,8 @@ struct MeshXml
     std::unordered_map<unsigned, std::string> bodies;
     std::unordered_map<std::string, std::string> materialTextures;
     std::vector<Gear> gear;
+    Families families;
+    bool equipmentFile = false;
     unsigned depth = 0;
     bool validRoot = false;
 
@@ -499,7 +569,7 @@ struct MeshXml
         auto& table = *static_cast<MeshXml*>(data);
         ++table.depth;
         if (table.depth == 1)
-            table.validRoot = std::strcmp(name, "CharacterMeshes") == 0;
+            table.validRoot = std::strcmp(name, table.equipmentFile ? "CharacterEquipment" : "CharacterMeshes") == 0;
         if (!table.validRoot || table.depth != 2)
             return;
         const auto attribute = [attributes](const char* key) { return XmlAttribute(attributes, key); };
@@ -528,18 +598,46 @@ struct MeshXml
             if (body != names.end() && *mesh)
                 table.bodies[static_cast<unsigned>(body - names.begin())] = mesh;
         }
-        else if (std::strcmp(name, "Gear") == 0)
+        else if (std::strcmp(name, "Gear") == 0 || std::strcmp(name, "Family") == 0 ||
+                 std::strcmp(name, "Rule") == 0)
         {
             Gear entry{};
             std::istringstream slot(attribute("slot")), item(attribute("item"));
             entry.path = attribute("mesh");
             entry.socket = attribute("socket");
             entry.rigidFallback = attribute("rigidFallback");
-            if (!(slot >> entry.slot) || !(slot >> std::ws).eof() || entry.path.empty() || entry.socket.empty())
-                return;
+            entry.animationSet = attribute("animationSet");
+            if (std::strcmp(name, "Rule") == 0)
+            {
+                entry.family = attribute("family");
+                if (entry.family.empty())
+                    return;
+            }
+            else
+            {
+                if (!(slot >> entry.slot) || !(slot >> std::ws).eof() || entry.path.empty())
+                    return;
+                if (entry.socket.empty())
+                    entry.socket = "-";
+                if (std::strcmp(name, "Family") == 0)
+                {
+                    if (*attribute("id"))
+                        table.families[attribute("id")] = std::move(entry);
+                    return;
+                }
+            }
             const char* className = attribute("weaponClass");
             const char* armour = attribute("armourClass");
-            if (*armour)
+            entry.weaponNamePrefix = attribute("weaponNamePrefix");
+            if (entry.weaponNamePrefix.empty())
+                entry.weaponNamePrefix = attribute("namePrefix");
+            if (!entry.weaponNamePrefix.empty())
+            {
+                if (*attribute("item") || *className || *armour ||
+                    entry.weaponNamePrefix.size() > MAX_WEAPON_NAME_LENGTH)
+                    return;
+            }
+            else if (*armour)
             {
                 if (*attribute("item") || *className)
                     return;
@@ -572,13 +670,30 @@ struct MeshXml
     }
 };
 
-void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::vector<Gear>& equipment,
+void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::vector<Gear>& equipment, Families& families,
                       std::unordered_map<std::string, std::string>& materialTextures)
 {
     MeshXml table;
     if (!ReadMappingXml("TableData\\CharacterMeshes.xml", table))
         return;
 
+    MeshXml definitions;
+    definitions.equipmentFile = true;
+    if (ReadMappingXml("TableData\\CharacterEquipment.xml", definitions))
+    {
+        for (auto& pair : definitions.families)
+        {
+            auto& family = pair.second;
+            const auto mesh = table.meshes.find(family.path);
+            if (mesh == table.meshes.end())
+                continue;
+            family.path = mesh->second;
+            families.emplace(pair.first, std::move(family));
+        }
+        for (auto& rule : definitions.gear)
+            if (families.count(rule.family))
+                equipment.push_back(std::move(rule));
+    }
     materialTextures = std::move(table.materialTextures);
     for (const auto& entry : table.bodies)
         if (const auto mesh = table.meshes.find(entry.second); mesh != table.meshes.end())
@@ -589,8 +704,9 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
         {
             entry.path = mesh->second;
             const auto old = std::find_if(equipment.begin(), equipment.end(), [&entry](const Gear& other) {
-                return other.item == entry.item && other.slot == entry.slot &&
-                       other.weaponClass == entry.weaponClass && other.armourClass == entry.armourClass;
+                return other.family.empty() && other.item == entry.item && other.slot == entry.slot &&
+                       other.weaponClass == entry.weaponClass && other.armourClass == entry.armourClass &&
+                       _stricmp(other.weaponNamePrefix.c_str(), entry.weaponNamePrefix.c_str()) == 0;
             });
             if (old == equipment.end())
                 equipment.push_back(std::move(entry));
@@ -784,16 +900,128 @@ struct Config
                     equipment.push_back(std::move(gear));
             }
         }
-        LoadAnimationMappings(clips, yaw, directionStep, elevation);
-        LoadMeshMappings(bodies, equipment, materialTextures);
+        LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
+        LoadMeshMappings(bodies, equipment, families, materialTextures);
+        IndexEquipment();
     }
 
-    const Clip* FindClip(unsigned state, UINT16 surface) const
+    void IndexEquipment()
     {
-        auto clip = clips.find(ClipKey(state, surface));
-        if (clip == clips.end())
-            clip = clips.find(ClipKey(state, std::nullopt));
-        return clip == clips.end() ? nullptr : &clip->second;
+        // Pointers to the same family allow different item IDs to share one sprite.
+        std::stable_sort(equipment.begin(), equipment.end(), [](const Gear& a, const Gear& b) {
+            return a.weaponNamePrefix.size() > b.weaponNamePrefix.size();
+        });
+        AssignmentXml assignments;
+        if (!ReadMappingXml("TableData\\CharacterEquipmentAssignments.xml", assignments))
+            assignments.items.clear();
+
+        const auto add = [&](unsigned id, const Gear& gear) {
+            auto& options = bySlot[gear.slot][id];
+            if (std::find(options.begin(), options.end(), &gear) == options.end())
+                options.push_back(&gear);
+        };
+        const auto addFamily = [&](unsigned id, const std::string& name) {
+            if (const auto family = families.find(name); family != families.end())
+                add(id, family->second);
+        };
+        // Direct legacy overrides, inline family, mod assignments, prefixes, then class.
+        for (const auto& gear : equipment)
+            if (gear.item && gear.family.empty())
+                add(gear.item, gear);
+        for (unsigned id = 1; id < MAXITEMS; ++id)
+        {
+            if (const auto* name = ItemVisualFamily(id))
+                addFamily(id, name);
+        }
+        for (const auto& pair : assignments.items)
+            addFamily(pair.first, pair.second);
+        for (const auto& rule : equipment)
+            if (rule.item && !rule.family.empty())
+                addFamily(rule.item, rule.family);
+        for (const auto& rule : equipment)
+        {
+            if (rule.item)
+                continue;
+            const Gear& visual = rule.family.empty() ? rule : families.at(rule.family);
+            for (unsigned id = 1; id < MAXITEMS; ++id)
+            {
+                if (rule.armourClass >= 0)
+                {
+                    if (Item[id].usItemClass == IC_ARMOUR && Item[id].ubClassIndex < MAXITEMS &&
+                        Armour[Item[id].ubClassIndex].ubArmourClass == rule.armourClass)
+                        add(id, visual);
+                }
+                else if (Item[id].usItemClass == IC_GUN)
+                {
+                    if (!rule.weaponNamePrefix.empty()
+                        ? _strnicmp(Weapon[id].szWeaponName, rule.weaponNamePrefix.c_str(), rule.weaponNamePrefix.size()) == 0
+                        : rule.weaponClass != NOGUNCLASS && Weapon[id].ubWeaponClass == rule.weaponClass)
+                        add(id, visual);
+                }
+            }
+        }
+    }
+
+    std::vector<const Gear*> Equipped(const SOLDIERTYPE& soldier)
+    {
+        std::vector<const Gear*> result;
+        const auto& inventory = soldier.inv.get();
+        for (const auto& slot : bySlot)
+        {
+            if (slot.first >= inventory.size())
+                continue;
+            const auto found = slot.second.find(inventory[slot.first].usItem);
+            if (found == slot.second.end())
+                continue;
+            for (const auto* visual : found->second)
+                if (Load(visual->path))
+                {
+                    result.push_back(visual);
+                    break;
+                }
+        }
+        return result;
+    }
+
+    bool HasState(unsigned state) const
+    {
+        const auto contains = [state](const ClipMap& map) {
+            return std::any_of(map.begin(), map.end(), [state](const auto& row) { return (row.first >> 16) == state; });
+        };
+        if (contains(clips))
+            return true;
+        for (const auto& set : sets)
+            if (contains(set.second.clips))
+                return true;
+        return false;
+    }
+
+    const Clip* FindClip(unsigned state, UINT16 surface, const std::vector<const Gear*>& worn) const
+    {
+        const auto find = [&](const ClipMap& map) -> const Clip* {
+            auto it = map.find(ClipKey(state, surface));
+            if (it == map.end())
+                it = map.find(ClipKey(state, std::nullopt));
+            return it == map.end() ? nullptr : &it->second;
+        };
+        // Main hand controls full-body actions first. Other slots can supply missing states.
+        for (bool hand : {true, false})
+            for (const auto* gear : worn)
+            {
+                if ((gear->slot == HANDPOS) != hand || gear->animationSet.empty())
+                    continue;
+                auto set = sets.find(gear->animationSet);
+                // Bound inheritance even for circular mod definitions.
+                for (size_t depth = 0; set != sets.end() && depth < sets.size(); ++depth)
+                {
+                    if (const auto* clip = find(set->second.clips))
+                        return clip;
+                    if (set->second.parent.empty())
+                        break;
+                    set = sets.find(set->second.parent);
+                }
+            }
+        return find(clips);
     }
 
     const cgltf_data* Load(const std::string& path)
@@ -898,7 +1126,10 @@ struct Config
     std::unordered_map<std::string, UINT32> materialColors;
     std::unordered_map<unsigned, std::string> bodies;
     ClipMap clips;
+    AnimationSets sets;
+    Families families;
     std::vector<Gear> equipment;
+    std::map<unsigned, std::unordered_map<unsigned, std::vector<const Gear*>>> bySlot;
     std::unordered_map<std::string, std::unique_ptr<Asset>> assets;
     std::unordered_map<const cgltf_animation*, ClipRange> ranges;
     std::unordered_map<std::string, std::string> materialTextures;
@@ -2161,7 +2392,8 @@ FacingRenderer& SoldierRenderer()
     return renderer;
 }
 
-std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldier, const Clip& clip)
+std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldier, const Clip& clip,
+                                       std::vector<const Gear*> equipment)
 {
     const auto body = config.bodies.find(soldier.ubBodyType);
     if (body == config.bodies.end() || soldier.ubDirection >= 8)
@@ -2188,38 +2420,6 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
     }
     if (!animation)
         return std::nullopt;
-
-    std::vector<const Gear*> equipment;
-    const auto& inventory = soldier.inv.get();
-    // Exact mappings win regardless of XML order. Load() caches file failures too.
-    for (const auto& gear : config.equipment)
-        if (gear.item && gear.slot < inventory.size() && inventory[gear.slot].usItem == gear.item)
-            equipment.push_back(&gear);
-
-    for (const auto& gear : config.equipment)
-    {
-        if (gear.item || gear.slot >= inventory.size())
-            continue;
-        const auto id = inventory[gear.slot].usItem;
-        if (!id || id >= MAXITEMS)
-            continue;
-        if (gear.armourClass >= 0)
-        {
-            if (Item[id].usItemClass != IC_ARMOUR || Item[id].ubClassIndex >= MAXITEMS ||
-                Armour[Item[id].ubClassIndex].ubArmourClass != gear.armourClass)
-                continue;
-        }
-        else if (gear.weaponClass == NOGUNCLASS || Item[id].usItemClass != IC_GUN ||
-                 Weapon[id].ubWeaponClass != gear.weaponClass)
-            continue;
-        const auto specific = std::find_if(equipment.begin(), equipment.end(), [&gear](const Gear* entry) {
-            return entry->slot == gear.slot;
-        });
-        if (specific == equipment.end())
-            equipment.push_back(&gear);
-        else if (!config.Load((*specific)->path))
-            *specific = &gear;
-    }
 
     const auto* pantsPalette = FindPaletteReplacement(soldier.PantsPal);
     const BodyColors bodyColors = {
@@ -2265,9 +2465,7 @@ void PreloadGltfMovement(const char* source)
     const auto until = std::chrono::steady_clock::now() + config.preloadBudget;
     for (const UINT16 state : {WALKING, RUNNING, CRAWLING})
     {
-        if (std::none_of(config.clips.begin(), config.clips.end(), [state](const auto& entry) {
-                return (entry.first >> 16) == state;
-            }))
+        if (!config.HasState(state))
             continue;
         for (UINT32 i = 0; i < guiNumMercSlots; ++i)
         {
@@ -2278,10 +2476,11 @@ void PreloadGltfMovement(const char* source)
             const auto surface = DetermineSoldierAnimationSurface(soldier, state);
             if (surface >= NUMANIMATIONSURFACETYPES)
                 continue;
-            const auto* clip = config.FindClip(state, surface);
+            auto equipment = config.Equipped(*soldier);
+            const auto* clip = config.FindClip(state, surface, equipment);
             if (!clip)
                 continue;
-            if (auto key = MakeSpriteKey(config, *soldier, *clip))
+            if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
                 renderer.QueueMovement(std::move(*key), *clip, MovementFrames(state, surface),
                                        gAnimSurfaceDatabase[surface].uiNumDirections == 8);
         }
@@ -2303,7 +2502,10 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                      bool measureOnly, SGPRect& bounds)
 {
     auto& config = SoldierConfig();
-    const auto* clipConfig = config.FindClip(soldier.usAnimState, surface);
+    if (!config.bodies.count(soldier.ubBodyType))
+        return false;
+    auto equipment = config.Equipped(soldier);
+    const auto* clipConfig = config.FindClip(soldier.usAnimState, surface, equipment);
     // Bounds measurement and drawing must see the same clock, even across a timer tick.
     static UINT32 cycle = guiGameCycleCounter;
     static UINT32 now = GetJA2Clock();
@@ -2321,7 +2523,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
     if (!clipConfig || !framesPerDirection)
         return false;
-    auto key = MakeSpriteKey(config, soldier, *clipConfig);
+    auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment));
     if (!key)
         return false;
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;

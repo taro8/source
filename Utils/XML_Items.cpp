@@ -37,11 +37,24 @@
 // Flugente: in order not to loop over MAXITEMS items if we only have a few thousand, remember the actual number of items in the xml
 UINT32 gMAXITEMS_READ = 0;
 
+#include "ItemVisualFamily.h"
+#include <unordered_map>
+#include <string>
+
+static std::unordered_map<unsigned, std::string> visualFamilies;
+
+const char* ItemVisualFamily(unsigned id)
+{
+    const auto found = visualFamilies.find(id);
+    return found == visualFamilies.end() ? nullptr : found->second.c_str();
+}
+
 struct
 {
 	PARSE_STAGE	curElement;
 
 	CHAR8		szCharData[MAX_CHAR_DATA_LENGTH+1];
+	CHAR8		visualFamily[MAX_CHAR_DATA_LENGTH+1];
 	INVTYPE		curItem;
 	INVTYPE *	curArray;
 	UINT32			maxArraySize;
@@ -70,7 +83,10 @@ itemStartElementHandle(void *userData, const XML_Char *name, const XML_Char **at
 			pData->curElement = ELEMENT_LIST;
 
 			if ( !localizedTextOnly )
+			{
+				visualFamilies.clear();
 				memset(pData->curArray,0,sizeof(INVTYPE)*pData->maxArraySize);
+			}
 
 			pData->maxReadDepth++; //we are not skipping this element
 		}
@@ -82,6 +98,7 @@ itemStartElementHandle(void *userData, const XML_Char *name, const XML_Char **at
 				memset(&pData->curItem,0,sizeof(INVTYPE));
 
 			// Flugente: default value
+			pData->visualFamily[0] = 0;
 			pData->curItem.usPortionSize = 100;
 
 			// HEADROCK HAM 4: With the new stance-based variables, it is necessary to set vars to have an impossible
@@ -109,6 +126,7 @@ itemStartElementHandle(void *userData, const XML_Char *name, const XML_Char **at
 		}
 		else if(pData->curElement == ELEMENT &&
 				(strcmp(name, "uiIndex") == 0 ||
+				strcmp(name, "VisualFamily") == 0 ||
 				strcmp(name, "szItemName") == 0 ||
 				strcmp(name, "szLongItemName") == 0 ||
 				strcmp(name, "szItemDesc") == 0 ||
@@ -435,6 +453,8 @@ itemEndElementHandle(void *userData, const XML_Char *name)
 
 					// Flugente: new item -> read items increase
 					gMAXITEMS_READ = pData->curItem.uiIndex;
+					if (!localizedTextOnly && pData->visualFamily[0])
+						visualFamilies[pData->curItem.uiIndex] = pData->visualFamily;
 				}
 				else if ( sizeof(pData->curItem.szItemName)>0 && localizedTextOnly )
 				{
@@ -450,6 +470,11 @@ itemEndElementHandle(void *userData, const XML_Char *name)
 		{
 			pData->curElement = ELEMENT;
 			pData->curItem.uiIndex = atol(pData->szCharData);
+		}
+		else if(strcmp(name, "VisualFamily") == 0)
+		{
+			pData->curElement = ELEMENT;
+			strcpy_s(pData->visualFamily, pData->szCharData);
 		}
 		else if(strcmp(name, "szItemName") == 0)
 		{
