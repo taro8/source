@@ -1,6 +1,6 @@
 # Regular male calibrated to vanilla rifle idle and walk. Photobooth reference scale 28.656716.
 # camera pixels-per-unit, north yaw, elevation, anchor X/Y, yaw step per JA2 facing
-camera 26.55 135.40665 30 1.6 1.8 -45
+camera 28.656716 135.40665 30 1.6 1.8 -45
 # Character and gear pixelation in native pixels (1 to 256). Try 1 for native detail, 1.2 for subtle or 2 for chunky.
 pixel_size 1
 # Shared rendered bodies and ground masks in MiB (0 disables reuse, maximum 256).

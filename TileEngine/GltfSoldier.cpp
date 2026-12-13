@@ -474,6 +474,8 @@ struct Gear
     unsigned slot;
     unsigned item;
     int weaponClass = NOGUNCLASS;
+    int armourClass = -1;
+    std::string rigidFallback;
     std::string path;
     std::string socket;
 };
@@ -527,10 +529,25 @@ struct MeshXml
             std::istringstream slot(attribute("slot")), item(attribute("item"));
             entry.path = attribute("mesh");
             entry.socket = attribute("socket");
+            entry.rigidFallback = attribute("rigidFallback");
             if (!(slot >> entry.slot) || !(slot >> std::ws).eof() || entry.path.empty() || entry.socket.empty())
                 return;
             const char* className = attribute("weaponClass");
-            if (*className)
+            const char* armour = attribute("armourClass");
+            if (*armour)
+            {
+                if (*attribute("item") || *className)
+                    return;
+                if (std::strcmp(armour, "ARMOURCLASS_VEST") == 0)
+                    entry.armourClass = ARMOURCLASS_VEST;
+                else if (std::strcmp(armour, "ARMOURCLASS_HELMET") == 0)
+                    entry.armourClass = ARMOURCLASS_HELMET;
+                else if (std::strcmp(armour, "ARMOURCLASS_LEGGINGS") == 0)
+                    entry.armourClass = ARMOURCLASS_LEGGINGS;
+                else
+                    return;
+            }
+            else if (*className)
             {
                 auto& enums = LogicalBodyTypes::EnumeratorDB::Instance();
                 if (*attribute("item") || !enums.GetEnumeratorByStr("WEAPON_CLASS", className, entry.weaponClass) ||
@@ -567,7 +584,8 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
         {
             entry.path = mesh->second;
             const auto old = std::find_if(equipment.begin(), equipment.end(), [&entry](const Gear& other) {
-                return other.item == entry.item && other.slot == entry.slot && other.weaponClass == entry.weaponClass;
+                return other.item == entry.item && other.slot == entry.slot &&
+                       other.weaponClass == entry.weaponClass && other.armourClass == entry.armourClass;
             });
             if (old == equipment.end())
                 equipment.push_back(std::move(entry));
@@ -1544,10 +1562,14 @@ struct PosedFrame
 };
 
 bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
-                 const PoseNodes* bodyJoints, const cgltf_node* socket,
+                 const PoseNodes* bodyJoints, const XMMATRIX* socket,
                  Config& config, const BodyColors* bodyColors = nullptr)
 {
     bool hasMesh = false;
+    // Body parts often share the same skin. Resolve each weighted joint once per pose.
+    const cgltf_skin* activeSkin = nullptr;
+    std::vector<XMMATRIX> joints, jointNormals;
+    std::vector<UINT8> ready;
     for (size_t meshIndex = 0; meshIndex < asset.nodes_count; ++meshIndex)
     {
         const auto& node = meshNodes[meshIndex];
@@ -1556,27 +1578,33 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
         if ((node.skin != nullptr) == (socket != nullptr))
             continue;
         hasMesh = true;
-        std::vector<XMMATRIX> joints;
-        std::vector<XMMATRIX> jointNormals;
-        const auto rigidTransform = socket ? WorldMatrix(node) * WorldMatrix(*socket) : XMMatrixIdentity();
+        const auto rigidTransform = socket ? WorldMatrix(node) * *socket : XMMatrixIdentity();
         const auto rigidNormal = socket && !config.lights.empty()
             ? XMMatrixTranspose(XMMatrixInverse(nullptr, rigidTransform)) : XMMatrixIdentity();
-        for (size_t i = 0; node.skin && i < node.skin->joints_count; ++i)
+        if (node.skin && node.skin != activeSkin)
         {
+            activeSkin = node.skin;
+            ready.assign(activeSkin->joints_count, 0);
+            joints.resize(activeSkin->joints_count);
+            if (!config.lights.empty())
+                jointNormals.resize(activeSkin->joints_count);
+        }
+        const auto resolveJoint = [&](size_t index) {
             XMFLOAT4X4 inverseBind;
             XMStoreFloat4x4(&inverseBind, XMMatrixIdentity());
             if (node.skin->inverse_bind_matrices &&
-                !cgltf_accessor_read_float(node.skin->inverse_bind_matrices, i, &inverseBind.m[0][0], 16))
+                !cgltf_accessor_read_float(node.skin->inverse_bind_matrices, index, &inverseBind.m[0][0], 16))
                 return false;
-            const auto* joint = !bodyJoints
-                ? &meshNodes[node.skin->joints[i] - asset.nodes]
-                : FindNode(*bodyJoints, node.skin->joints[i]->name);
+            const auto* source = node.skin->joints[index];
+            const auto* joint = bodyJoints ? FindNode(*bodyJoints, source->name) : &meshNodes[source - asset.nodes];
             if (!joint)
                 return false;
-            joints.push_back(XMLoadFloat4x4(&inverseBind) * WorldMatrix(*joint));
+            joints[index] = XMLoadFloat4x4(&inverseBind) * WorldMatrix(*joint);
             if (!config.lights.empty())
-                jointNormals.push_back(XMMatrixTranspose(XMMatrixInverse(nullptr, joints.back())));
-        }
+                jointNormals[index] = XMMatrixTranspose(XMMatrixInverse(nullptr, joints[index]));
+            ready[index] = 1;
+            return true;
+        };
 
         for (size_t i = 0; i < node.mesh->primitives_count; ++i)
         {
@@ -1622,13 +1650,18 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                     float total = 0;
                     for (size_t influence = 0; influence < 4; ++influence)
                     {
-                        if (joint[influence] >= joints.size() || !std::isfinite(weight[influence]))
+                        const auto index = joint[influence];
+                        if (index >= joints.size() || !std::isfinite(weight[influence]))
+                            return false;
+                        if (weight[influence] == 0.f)
+                            continue;
+                        if (!ready[index] && !resolveJoint(index))
                             return false;
                         result = XMVectorAdd(result, XMVectorScale(
-                            XMVector3TransformCoord(point, joints[joint[influence]]), weight[influence]));
-                        if (normals && weight[influence] != 0)
+                            XMVector3TransformCoord(point, joints[index]), weight[influence]));
+                        if (normals)
                         {
-                            const auto transformed = XMVector3TransformNormal(normal, jointNormals[joint[influence]]);
+                            const auto transformed = XMVector3TransformNormal(normal, jointNormals[index]);
                             skinnedNormal = XMVectorAdd(skinnedNormal, XMVectorScale(transformed, weight[influence]));
                         }
                         total += weight[influence];
@@ -1875,9 +1908,27 @@ bool PrepareFrame(Config& config, const SpriteKey& key, PosedFrame& frame)
     for (const auto* gear : key.equipment)
     {
         const auto* asset = config.Load(gear->path);
-        const auto* socket = gear->socket == "-" ? nullptr : FindNode(named, gear->socket.c_str());
-        if (!asset || (gear->socket != "-" && !socket) ||
-            !PrepareMesh(frame, *asset, asset->nodes, &named, socket, config))
+        if (!asset)
+            return false;
+        // An unweighted mesh exported in body space already includes its rest offset.
+        // Move it by the bone's pose delta. A skinned re-export uses its weights instead.
+        const bool rigid = gear->socket == "-" && !gear->rigidFallback.empty() && !asset->skins_count;
+        XMMATRIX transform;
+        const XMMATRIX* socket = nullptr;
+        if (rigid || gear->socket != "-")
+        {
+            const auto* bone = FindNode(named, (rigid ? gear->rigidFallback : gear->socket).c_str());
+            if (!bone)
+                return false;
+            transform = WorldMatrix(*bone);
+            if (rigid)
+            {
+                const auto& rest = key.model->nodes[bone - pose.data()];
+                transform = XMMatrixInverse(nullptr, WorldMatrix(rest)) * transform;
+            }
+            socket = &transform;
+        }
+        if (!PrepareMesh(frame, *asset, asset->nodes, &named, socket, config))
             return false;
     }
     return true;
@@ -1967,9 +2018,24 @@ public:
     }
 };
 
-// The tactical loop runs all rendering on the same thread. Avoid reading config
-// before the first soldier draw has initialized the VFS-backed assets.
+Config& SoldierConfig()
+{
+    static Config config;
+    return config;
+}
+
 FacingRenderer* activeRenderer = nullptr;
+}
+
+void PreloadGltfWalking()
+{
+    // Use the same VFS asset cache as DrawGltfSoldier. Leave unrelated actions lazy.
+    auto& config = SoldierConfig();
+    if (config.bodies.empty())
+        return;
+    for (const auto& entry : config.clips)
+        if ((entry.first >> 16) == WALKING)
+            config.Load(entry.second.path);
 }
 
 void FillGltfSoldierDirection()
@@ -1983,7 +2049,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                      UINT32 pitch, UINT16 z, bool testZ, bool writeZ, bool obscured,
                      bool measureOnly, SGPRect& bounds)
 {
-    static Config config;
+    auto& config = SoldierConfig();
     const auto body = config.bodies.find(soldier.ubBodyType);
     const auto* clipConfig = config.FindClip(soldier.usAnimState, surface);
     // Bounds measurement and drawing must see the same clock, even across a timer tick.
@@ -2035,10 +2101,19 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
 
     for (const auto& gear : config.equipment)
     {
-        if (gear.weaponClass == NOGUNCLASS || gear.slot >= inventory.size())
+        if (gear.item || gear.slot >= inventory.size())
             continue;
         const auto id = inventory[gear.slot].usItem;
-        if (!id || id >= MAXITEMS || Item[id].usItemClass != IC_GUN || Weapon[id].ubWeaponClass != gear.weaponClass)
+        if (!id || id >= MAXITEMS)
+            continue;
+        if (gear.armourClass >= 0)
+        {
+            if (Item[id].usItemClass != IC_ARMOUR || Item[id].ubClassIndex >= MAXITEMS ||
+                Armour[Item[id].ubClassIndex].ubArmourClass != gear.armourClass)
+                continue;
+        }
+        else if (gear.weaponClass == NOGUNCLASS || Item[id].usItemClass != IC_GUN ||
+                 Weapon[id].ubWeaponClass != gear.weaponClass)
             continue;
         const auto specific = std::find_if(equipment.begin(), equipment.end(), [&gear](const Gear* entry) {
             return entry->slot == gear.slot;
