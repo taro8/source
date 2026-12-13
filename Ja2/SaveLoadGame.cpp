@@ -17,6 +17,7 @@
 #include "Game Clock.h"
 #include "Soldier Create.h"
 #include "worlddef.h"
+#include "GltfSoldier.h"
 #include "LaptopSave.h"
 #include "Queen Command.h"
 #include "SaveLoadGame.h"
@@ -8115,6 +8116,8 @@ BOOLEAN LoadSavedGame( int ubSavedGameID )
 
 	gfLoadedGame = TRUE;
 
+	if (gfWorldLoaded)
+		PreloadGltfMovement("Save load");
 	ReportLoadProgress( L"Done!", 100, TRUE );
 
 	RemoveLoadingScreenProgressBar();

@@ -4,7 +4,7 @@
 
 class SOLDIERTYPE;
 
-void PreloadGltfWalking();
+void PreloadGltfMovement(const char* source);
 
 // Process at most one queued view after presenting a tactical frame.
 void FillGltfSoldierDirection();

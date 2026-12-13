@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <chrono>
+#include <fstream>
 #include <iomanip>
 #include <limits>
 #include <list>
@@ -28,6 +30,9 @@
 #include "LogicalBodyTypes/BodyTypeDB.h"
 #include "LogicalBodyTypes/EnumeratorDB.h"
 #include "Soldier Control.h"
+#include "Overhead.h"
+#include "strategicmap.h"
+#include "Isometric Utils.h"
 #include "Weapons.h"
 #include "Sys Globals.h"
 #include "Timer Control.h"
@@ -650,6 +655,12 @@ struct Config
                 if (row >> enabled && (enabled == 0 || enabled == 1))
                     renderAllDirections = enabled != 0;
             }
+            else if (kind == "preload_budget_ms")
+            {
+                int ms;
+                if (row >> ms && ms >= 0 && ((row >> std::ws).eof() || row.peek() == '#'))
+                    preloadBudget = std::chrono::milliseconds(ms);
+            }
             else if (kind == "sprite_cache_mb")
             {
                 int megabytes;
@@ -874,6 +885,7 @@ struct Config
     float offsetX = 0;
     float offsetY = 0;
     float pixelSize = 1.f;
+    std::chrono::milliseconds preloadBudget{500};
     bool renderAllDirections = true;
     size_t spriteCacheBytes = 32 * 1024 * 1024;
     float outlineWidth = 1.f;
@@ -1211,6 +1223,10 @@ class SpriteCache
 
 public:
     explicit SpriteCache(size_t bytes) : budget(bytes) {}
+
+    size_t Count() const { return entries.size(); }
+    size_t UsedBytes() const { return used; }
+    size_t BudgetBytes() const { return budget; }
 
     const RenderedSprite* Find(const SpriteKey& key)
     {
@@ -1941,6 +1957,16 @@ class FacingRenderer
     Image image;
     ShadowMask shadow;
     std::list<PendingFrame> pending;
+    struct MovementJob
+    {
+        SpriteKey key;
+        const Clip* clip;
+        ClipRange range;
+        unsigned count;
+        bool fillDirections;
+        unsigned next = 0;
+    };
+    std::list<MovementJob> movement;
     size_t queuedBytes = 0;
 
     const RenderedSprite* Render(const SpriteKey& key, const PosedFrame& frame, bool speculative)
@@ -1966,6 +1992,22 @@ class FacingRenderer
         return cache.Store(key, RenderedSprite(image, shadow), speculative);
     }
 
+    void QueueDirections(SpriteKey key, PosedFrame&& frame)
+    {
+        if (config.renderAllDirections && config.spriteCacheBytes &&
+            pending.size() < 16)
+        {
+            // Cap temporary geometry independently of the finished sprites.
+            const size_t limit = (std::min)(config.spriteCacheBytes / 4, size_t{8 * 1024 * 1024});
+            const size_t bytes = frame.Bytes() + sizeof(SpriteKey) + key.equipment.capacity() * sizeof(const Gear*);
+            if (queuedBytes + bytes <= limit)
+            {
+                pending.push_back({std::move(key), std::move(frame), bytes});
+                queuedBytes += bytes;
+            }
+        }
+    }
+
 public:
     explicit FacingRenderer(Config& settings) : config(settings), cache(settings.spriteCacheBytes) {}
 
@@ -1981,19 +2023,104 @@ public:
         if (!PrepareFrame(config, key, frame))
             return nullptr;
         const auto* result = Render(key, frame, false);
-        if (result && fillDirections && config.renderAllDirections && config.spriteCacheBytes &&
-            pending.size() < 16)
-        {
-            // Cap temporary geometry independently of the finished sprites.
-            const size_t limit = (std::min)(config.spriteCacheBytes / 4, size_t{8 * 1024 * 1024});
-            const size_t bytes = frame.Bytes() + sizeof(SpriteKey) + key.equipment.capacity() * sizeof(const Gear*);
-            if (queuedBytes + bytes <= limit)
-            {
-                pending.push_back({std::move(key), std::move(frame), bytes});
-                queuedBytes += bytes;
-            }
-        }
+        if (result && fillDirections)
+            QueueDirections(std::move(key), std::move(frame));
         return result;
+    }
+
+    size_t CachedSprites() const { return cache.Count(); }
+
+    void LogPreload(const char* source, std::chrono::steady_clock::time_point start, size_t before) const
+    {
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
+        wchar_t exe[MAX_PATH];
+        const DWORD length = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        if (!length || length >= MAX_PATH)
+            return;
+        std::wstring path(exe, length);
+        path.resize(path.find_last_of(L"\\/") + 1);
+        path += L"GltfPreload.log";
+        std::ofstream log(path.c_str(), std::ios::app);
+        if (!log)
+            return;
+
+        SYSTEMTIME stamp{};
+        GetLocalTime(&stamp);
+        constexpr double mib = 1024.0 * 1024.0;
+        const double percent = cache.BudgetBytes() ? 100.0 * cache.UsedBytes() / cache.BudgetBytes() : 0.0;
+        // Speculative stores never evict existing entries during this synchronous pass.
+        log << std::setfill('0') << stamp.wYear << '-' << std::setw(2) << stamp.wMonth << '-'
+            << std::setw(2) << stamp.wDay << ' ' << std::setw(2) << stamp.wHour << ':'
+            << std::setw(2) << stamp.wMinute << ':' << std::setw(2) << stamp.wSecond
+            << " | " << source << " " << static_cast<char>('A' + gWorldSectorY - 1) << gWorldSectorX
+            << " level=" << static_cast<int>(gbWorldSectorZ)
+            << std::fixed << std::setprecision(1) << " | elapsed=" << elapsed.count()
+            << " ms budget=" << config.preloadBudget.count() << " ms"
+            << " | sprites added=" << cache.Count() - before << " total=" << cache.Count()
+            << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
+            << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
+            << " | pending movement jobs=" << movement.size() << " turn jobs=" << pending.size() << '\n';
+    }
+
+    void ResetSector()
+    {
+        pending.clear();
+        queuedBytes = 0;
+        movement.clear();
+    }
+
+    void QueueMovement(SpriteKey key, const Clip& clip, unsigned count, bool fillDirections)
+    {
+        if (!config.spriteCacheBytes || !count)
+            return;
+        const auto range = config.Range(*key.animation);
+        movement.push_back({std::move(key), &clip, range, count, fillDirections});
+    }
+
+    // Round-robin so everyone gets a first step before anyone gets a second.
+    // Keep only sprite keys here, never soldier pointers or live playback clocks.
+    bool WarmOne()
+    {
+        if (movement.empty())
+            return false;
+        auto& job = movement.front();
+        auto& key = job.key;
+        key.time = SampleTime(*job.clip, job.range, job.next, job.count, 0);
+        if (!cache.Contains(key))
+        {
+            PosedFrame frame;
+            if (!PrepareFrame(config, key, frame))
+            {
+                movement.pop_front();
+                return true;
+            }
+            if (!Render(key, frame, true))
+            {
+                movement.clear();
+                return false;
+            }
+            // A movement order often turns the soldier before the first step.
+            if (!job.next && job.fillDirections)
+                QueueDirections(key, std::move(frame));
+        }
+        if (++job.next == job.count || job.clip->playback == Playback::Independent)
+            movement.pop_front();
+        else
+            movement.splice(movement.end(), movement, movement.begin());
+        return true;
+    }
+
+    void WarmUntil(std::chrono::steady_clock::time_point deadline)
+    {
+        // Finish current facings first, then spend spare loading time on queued turns.
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (WarmOne())
+                continue;
+            if (pending.empty())
+                break;
+            FillOneDirection();
+        }
     }
 
     void FillOneDirection()
@@ -2015,6 +2142,7 @@ public:
             if (missing)
                 return;
         }
+        WarmOne();
     }
 };
 
@@ -2025,56 +2153,25 @@ Config& SoldierConfig()
 }
 
 FacingRenderer* activeRenderer = nullptr;
+
+FacingRenderer& SoldierRenderer()
+{
+    static FacingRenderer renderer(SoldierConfig());
+    activeRenderer = &renderer;
+    return renderer;
 }
 
-void PreloadGltfWalking()
+std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldier, const Clip& clip)
 {
-    // Use the same VFS asset cache as DrawGltfSoldier. Leave unrelated actions lazy.
-    auto& config = SoldierConfig();
-    if (config.bodies.empty())
-        return;
-    for (const auto& entry : config.clips)
-        if ((entry.first >> 16) == WALKING)
-            config.Load(entry.second.path);
-}
-
-void FillGltfSoldierDirection()
-{
-    if (activeRenderer)
-        activeRenderer->FillOneDirection();
-}
-
-bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
-                     int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,
-                     UINT32 pitch, UINT16 z, bool testZ, bool writeZ, bool obscured,
-                     bool measureOnly, SGPRect& bounds)
-{
-    auto& config = SoldierConfig();
     const auto body = config.bodies.find(soldier.ubBodyType);
-    const auto* clipConfig = config.FindClip(soldier.usAnimState, surface);
-    // Bounds measurement and drawing must see the same clock, even across a timer tick.
-    static UINT32 cycle = guiGameCycleCounter;
-    static UINT32 now = GetJA2Clock();
-    if (cycle != guiGameCycleCounter)
-    {
-        cycle = guiGameCycleCounter;
-        now = GetJA2Clock();
-    }
-    static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
-    UINT32 elapsed = 0;
-    const UINT16 slot = soldier.ubID;
-    if (slot < clocks.size())
-        elapsed = clocks[slot].Update(clipConfig, soldier.uiUniqueSoldierIdValue, now,
-                                              soldier.flags.fPauseAllAnimation != 0);
-    const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
-    if (body == config.bodies.end() || !clipConfig || !framesPerDirection)
-        return false;
+    if (body == config.bodies.end() || soldier.ubDirection >= 8)
+        return std::nullopt;
     const auto* model = config.Load(body->second);
-    const auto* animations = config.Load(clipConfig->path);
+    const auto* animations = config.Load(clip.path);
     if (!model || !model->nodes_count || !animations)
-        return false;
+        return std::nullopt;
     const cgltf_animation* animation = nullptr;
-    if (clipConfig->name == "*")
+    if (clip.name == "*")
     {
         if (animations->animations_count == 1)
             animation = &animations->animations[0];
@@ -2083,14 +2180,14 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     {
         for (size_t i = 0; i < animations->animations_count; ++i)
             if (animations->animations[i].name &&
-                clipConfig->name == animations->animations[i].name)
+                clip.name == animations->animations[i].name)
             {
                 animation = &animations->animations[i];
                 break;
             }
     }
     if (!animation)
-        return false;
+        return std::nullopt;
 
     std::vector<const Gear*> equipment;
     const auto& inventory = soldier.inv.get();
@@ -2124,23 +2221,118 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             *specific = &gear;
     }
 
-    static FacingRenderer renderer(config);
-    activeRenderer = &renderer;
-    const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
     const auto* pantsPalette = FindPaletteReplacement(soldier.PantsPal);
     const BodyColors bodyColors = {
         PaletteMidtone(pantsPalette), PaletteMidtone(FindPaletteReplacement(soldier.VestPal)),
         PaletteMidtone(FindPaletteReplacement(soldier.SkinPal)), PaletteMidtone(FindPaletteReplacement(soldier.HeadPal))
     };
+    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f,
+                     bodyColors, pantsPalette, std::move(equipment)};
+}
+
+// The vanilla STI may still be unloaded. Its movement script already lists
+// the one-based sprite frames, interspersed with event and loop instructions.
+unsigned MovementFrames(UINT16 state, UINT16 surface)
+{
+    const auto count = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
+    if (count)
+        return count;
+    unsigned frames = 0;
+    for (const auto code : gusAnimInst[state])
+    {
+        if (!code || code == 999)
+            break;
+        if (code < 399 && code > frames)
+            frames = code;
+    }
+    return frames;
+}
+}
+
+void PreloadGltfMovement(const char* source)
+{
+    const auto start = std::chrono::steady_clock::now();
+    auto& config = SoldierConfig();
+    auto& renderer = SoldierRenderer();
+    const auto before = renderer.CachedSprites();
+    renderer.ResetSector();
+    if (config.bodies.empty() || !config.spriteCacheBytes)
+    {
+        renderer.LogPreload(source, start, before);
+        return;
+    }
+
+    const auto until = std::chrono::steady_clock::now() + config.preloadBudget;
+    for (const UINT16 state : {WALKING, RUNNING, CRAWLING})
+    {
+        if (std::none_of(config.clips.begin(), config.clips.end(), [state](const auto& entry) {
+                return (entry.first >> 16) == state;
+            }))
+            continue;
+        for (UINT32 i = 0; i < guiNumMercSlots; ++i)
+        {
+            auto* soldier = MercSlots[i];
+            if (!soldier || !soldier->bActive || !soldier->bInSector || !soldier->stats.bLife ||
+                TileIsOutOfBounds(soldier->sGridNo) || !config.bodies.count(soldier->ubBodyType))
+                continue;
+            const auto surface = DetermineSoldierAnimationSurface(soldier, state);
+            if (surface >= NUMANIMATIONSURFACETYPES)
+                continue;
+            const auto* clip = config.FindClip(state, surface);
+            if (!clip)
+                continue;
+            if (auto key = MakeSpriteKey(config, *soldier, *clip))
+                renderer.QueueMovement(std::move(*key), *clip, MovementFrames(state, surface),
+                                       gAnimSurfaceDatabase[surface].uiNumDirections == 8);
+        }
+    }
+    // Soft loading budget. Remaining work runs one pose at a time on light tactical frames.
+    renderer.WarmUntil(until);
+    renderer.LogPreload(source, start, before);
+}
+
+void FillGltfSoldierDirection()
+{
+    if (activeRenderer)
+        activeRenderer->FillOneDirection();
+}
+
+bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
+                     int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,
+                     UINT32 pitch, UINT16 z, bool testZ, bool writeZ, bool obscured,
+                     bool measureOnly, SGPRect& bounds)
+{
+    auto& config = SoldierConfig();
+    const auto* clipConfig = config.FindClip(soldier.usAnimState, surface);
+    // Bounds measurement and drawing must see the same clock, even across a timer tick.
+    static UINT32 cycle = guiGameCycleCounter;
+    static UINT32 now = GetJA2Clock();
+    if (cycle != guiGameCycleCounter)
+    {
+        cycle = guiGameCycleCounter;
+        now = GetJA2Clock();
+    }
+    static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
+    UINT32 elapsed = 0;
+    const UINT16 slot = soldier.ubID;
+    if (slot < clocks.size())
+        elapsed = clocks[slot].Update(clipConfig, soldier.uiUniqueSoldierIdValue, now,
+                                              soldier.flags.fPauseAllAnimation != 0);
+    const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
+    if (!clipConfig || !framesPerDirection)
+        return false;
+    auto key = MakeSpriteKey(config, soldier, *clipConfig);
+    if (!key)
+        return false;
+    const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
     unsigned poseFrame = frame % framesPerDirection;
     if (slot < clocks.size() && clipConfig->playback == Playback::Normalized && clipConfig->speed != 1.0)
         poseFrame = clocks[slot].PoseFrame(poseFrame, framesPerDirection);
     const unsigned direction = soldier.ubDirection;
     if (direction >= clipConfig->shiftX.size())
         return false;
-    const float time = SampleTime(*clipConfig, config.Range(*animation), poseFrame, framesPerDirection, elapsed);
-    SpriteKey key{model, animation, direction, time, bodyColors, pantsPalette, std::move(equipment)};
-    const auto* sprite = renderer.Demand(std::move(key), gAnimSurfaceDatabase[surface].uiNumDirections == 8);
+    key->time = SampleTime(*clipConfig, config.Range(*key->animation), poseFrame, framesPerDirection, elapsed);
+    const auto* sprite = SoldierRenderer().Demand(std::move(*key), gAnimSurfaceDatabase[surface].uiNumDirections == 8);
     if (!sprite)
         return false;
     const auto& bodyLayer = sprite->body;

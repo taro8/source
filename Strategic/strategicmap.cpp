@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include "jascreens.h"
 #include "worlddef.h"
+#include "GltfSoldier.h"
 #include "Soldier Control.h"
 #include "Overhead.h"
 #include "Interface Panels.h"
@@ -2648,6 +2649,8 @@ void PrepareLoadedSector( )
 		}
 	}
 
+	if (!(gTacticalStatus.uiFlags & LOADING_SAVED_GAME))
+		PreloadGltfMovement("Sector entry");
 	EndLoadScreen( );
 
 	if ( !(gTacticalStatus.uiFlags & LOADING_SAVED_GAME) )

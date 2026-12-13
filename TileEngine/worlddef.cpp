@@ -1,6 +1,5 @@
 
 	#include "worlddef.h"
-	#include "GltfSoldier.h"
 	#include "WorldDat.h"
 	#include "WCheck.h"
 	#include "DEBUG.H"
@@ -3284,8 +3283,6 @@ BOOLEAN LoadWorld(const STR8 puiFilename, FLOAT* pMajorMapVersion, UINT8* pMinor
 	// SAVE FILENAME
 	strcpy(gzLastLoadedFile, puiFilename);
 	LoadRadarScreenBitmap(puiFilename);
-	if (!gfEditMode && guiCurrentScreen != MAPUTILITY_SCREEN)
-		PreloadGltfWalking();
 	RenderProgressBar(0, 80);
 	sprintf(gubFilename, puiFilename);
 	gfWorldLoaded = TRUE;
