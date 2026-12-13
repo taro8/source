@@ -28,6 +28,9 @@
 #include "LogicalBodyTypes/BodyTypeDB.h"
 #include "LogicalBodyTypes/EnumeratorDB.h"
 #include "Soldier Control.h"
+#include "Weapons.h"
+#include "Sys Globals.h"
+#include "Timer Control.h"
 #include "himage.h"
 #include "shading.h"
 #include "vobject.h"
@@ -92,12 +95,9 @@ struct Texture
     }
 };
 
-Texture DecodeTexture(const cgltf_image& image)
+Texture DecodeTexture(const BYTE* encoded, size_t size)
 {
-    if (!image.buffer_view || !image.buffer_view->size)
-        return {};
-    const auto* encoded = cgltf_buffer_view_data(image.buffer_view);
-    if (!encoded)
+    if (!encoded || !size || size > maxFileSize)
         return {};
 
     struct ComInitialization
@@ -117,7 +117,7 @@ Texture DecodeTexture(const cgltf_image& image)
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                 IID_PPV_ARGS(factory.GetAddressOf()))) ||
         FAILED(factory->CreateStream(stream.GetAddressOf())) ||
-        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(encoded), static_cast<DWORD>(image.buffer_view->size))) ||
+        FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(encoded), static_cast<DWORD>(size))) ||
         FAILED(factory->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand,
                                                 decoder.GetAddressOf())))
         return {};
@@ -142,37 +142,182 @@ Texture DecodeTexture(const cgltf_image& image)
     return texture;
 }
 
+// Resolve local glTF URIs in JA2's virtual filesystem. Allow sibling folders
+// inside ANIMS\Gltf, but never let an exported reference escape the asset tree.
+std::string AssetPath(std::string path, const char* uri)
+{
+    if (!uri || !*uri)
+        return {};
+    std::string relative(uri);
+    relative.resize(cgltf_decode_uri(relative.data()));
+    if (relative.empty() || relative.find('\0') != std::string::npos ||
+        relative.find_first_of(":?*\"<>|") != std::string::npos)
+        return {};
+    std::replace(relative.begin(), relative.end(), '/', '\\');
+    std::replace(path.begin(), path.end(), '/', '\\');
+    if (relative.front() == '\\')
+        return {};
+    path.resize(path.find_last_of('\\') + 1);
+    const size_t root = _strnicmp(path.c_str(), "ANIMS\\Gltf\\", 11) == 0 ? 11 : path.size();
+    std::istringstream input(relative);
+    std::string part;
+    while (std::getline(input, part, '\\'))
+    {
+        if (part.empty() || part == ".")
+            continue;
+        if (part == "..")
+        {
+            if (path.size() <= root)
+                return {};
+            path.resize(path.find_last_of('\\', path.size() - 2) + 1);
+            continue;
+        }
+        if (part.back() == '.' || part.back() == ' ')
+            return {};
+        path += part + '\\';
+    }
+    if (path.size() <= root || path.size() >= MAX_PATH)
+        return {};
+    path.pop_back();
+    return path;
+}
+
 struct Asset
 {
     explicit Asset(const std::string& path) : bytes(ReadFile(path))
     {
         cgltf_options options{};
         cgltf_data* parsed = nullptr;
-        if (!bytes.empty() &&
-            cgltf_parse(&options, bytes.data(), bytes.size(), &parsed) == cgltf_result_success)
+        if (bytes.empty() || cgltf_parse(&options, bytes.data(), bytes.size(), &parsed) != cgltf_result_success)
+            return;
+        std::unique_ptr<cgltf_data, decltype(&cgltf_free)> candidate(parsed, cgltf_free);
+        if (parsed->buffers_count > 1 || parsed->extensions_required_count)
+            return;
+        if (parsed->buffers_count && parsed->buffers[0].uri)
         {
-            if (parsed->file_type == cgltf_file_type_glb && parsed->buffers_count <= 1 &&
-                (!parsed->buffers_count || !parsed->buffers[0].uri) &&
-                parsed->extensions_required_count == 0 &&
-                cgltf_load_buffers(&options, parsed, nullptr) == cgltf_result_success &&
-                cgltf_validate(parsed) == cgltf_result_success)
-                data.reset(parsed);
-            else
-                cgltf_free(parsed);
+            auto& buffer = parsed->buffers[0];
+            const auto bin = AssetPath(path, buffer.uri);
+            if (bin.empty() || !buffer.size)
+                return;
+            binary = ReadFile(bin);
+            if (binary.size() < buffer.size)
+                return;
+            buffer.data = binary.data();
+            buffer.data_free_method = cgltf_data_free_method_none;
         }
+        else if (parsed->file_type != cgltf_file_type_glb ||
+                 cgltf_load_buffers(&options, parsed, nullptr) != cgltf_result_success)
+            return;
+        if (cgltf_validate(parsed) == cgltf_result_success)
+            data = std::move(candidate);
     }
 
     std::vector<BYTE> bytes;
+    std::vector<BYTE> binary;
     std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data{nullptr, cgltf_free};
 };
+
+enum class Playback { Legacy, Normalized, Independent };
 
 struct Clip
 {
     std::string path;
     std::string name;
+    Playback playback = Playback::Legacy;
     float samplesPerSecond = 0;
+    double speed = 1.0;
+    bool loop = true;
     std::optional<float> startTime;
+    std::array<int, 8> shiftX{};
+    std::array<int, 8> shiftY{};
     std::optional<UINT16> surface;
+};
+
+struct ClipRange
+{
+    float first = 0.f;
+    float last = 0.f;
+};
+
+// Visual playback never advances the tactical instruction stream.
+float SampleTime(const Clip& clip, ClipRange range, unsigned frame, unsigned count, UINT32 elapsedMs)
+{
+    const float start = clip.startTime.value_or(range.first);
+    if (clip.playback == Playback::Legacy)
+        return start + frame / clip.samplesPerSecond;
+
+    const double duration = static_cast<double>(range.last) - start;
+    if (duration <= 0)
+        return start;
+    if (clip.playback == Playback::Normalized)
+    {
+        // Looping clips end with the first pose repeated. Sample [start, end).
+        const unsigned steps = clip.loop ? count : count - 1;
+        if (!steps)
+            return start;
+        if (clip.speed == 1.0)
+            return static_cast<float>(start + duration * frame / steps);
+
+        double position = frame * clip.speed;
+        if (clip.loop)
+        {
+            // Snap sub-millionth step noise so decimal speeds reuse the same cache keys.
+            position = std::round(std::fmod(position, steps) * 1e6) / 1e6;
+            if (position >= steps)
+                position = 0;
+        }
+        else
+            position = (std::min)(position, static_cast<double>(steps));
+        return static_cast<float>(start + duration * position / steps);
+    }
+
+    const double seconds = elapsedMs * 0.001 * clip.speed;
+    if (!clip.loop && seconds >= duration)
+        return range.last;
+    const double phase = clip.loop ? std::fmod(seconds, duration) : seconds;
+    // Quantize within the clip so repeated cycles reuse the same cached sprites.
+    const double sample = std::floor(phase * clip.samplesPerSecond);
+    return static_cast<float>(start + sample / clip.samplesPerSecond);
+}
+
+struct PlaybackClock
+{
+    const Clip* active = nullptr;
+    UINT32 owner = 0;
+    UINT32 previous = 0;
+    UINT32 elapsed = 0;
+
+    unsigned previousFrame = 0;
+    unsigned previousCount = 0;
+    unsigned cycleBase = 0;
+
+    // Unwrap the directional frame before scaling. Repeated bounds/draw passes
+    // and changes of facing must not advance the animation.
+    unsigned PoseFrame(unsigned frame, unsigned count)
+    {
+        if (previousCount != count)
+            cycleBase = 0;
+        else if (frame < previousFrame)
+            cycleBase += count;
+        previousCount = count;
+        previousFrame = frame;
+        return cycleBase + frame;
+    }
+
+    UINT32 Update(const Clip* clip, UINT32 id, UINT32 now, bool paused)
+    {
+        if (clip != active || owner != id || now < previous)
+        {
+            elapsed = 0;
+            previousCount = 0;
+        }
+        else if (!paused)
+            elapsed += now - previous;
+        active = clip;
+        owner = id;
+        previous = now;
+        return elapsed;
+    }
 };
 
 using ClipMap = std::unordered_map<UINT32, Clip>;
@@ -210,6 +355,7 @@ bool ReadMappingXml(const char* path, Mapping& mapping)
 struct AnimationXml
 {
     ClipMap clips;
+    float yaw, directionStep, elevation;
     unsigned depth = 0;
     bool validRoot = false;
 
@@ -245,13 +391,37 @@ struct AnimationXml
                 return;
             clip.surface = static_cast<UINT16>(surface);
         }
-        const auto readNumber = [](const char* value, float& result) {
+        const auto readNumber = [](const char* value, auto& result) {
             std::istringstream input(value);
             return (input >> result) && std::isfinite(result) && (input >> std::ws).eof();
         };
-        if (clip.path.empty() || !readNumber(attribute("fps"), clip.samplesPerSecond) ||
-            clip.samplesPerSecond <= 0)
+        const char* mode = attribute("playback");
+        if (std::strcmp(mode, "normalized") == 0)
+            clip.playback = Playback::Normalized;
+        else if (std::strcmp(mode, "independent") == 0)
+            clip.playback = Playback::Independent;
+        else if (*mode && std::strcmp(mode, "legacy") != 0)
             return;
+        const char* fps = attribute("fps");
+        if (clip.path.empty())
+            return;
+        if (*fps || clip.playback == Playback::Legacy)
+        {
+            if (!readNumber(fps, clip.samplesPerSecond) || clip.samplesPerSecond <= 0)
+                return;
+        }
+        else
+            clip.samplesPerSecond = 24.f;
+        if (const char* speed = attribute("speed"); *speed)
+            if (clip.playback == Playback::Legacy || !readNumber(speed, clip.speed) || clip.speed <= 0 || clip.speed > (std::numeric_limits<float>::max)())
+                return;
+        if (const char* loop = attribute("loop"); *loop)
+        {
+            if (std::strcmp(loop, "false") == 0)
+                clip.loop = false;
+            else if (std::strcmp(loop, "true") != 0)
+                return;
+        }
         if (const char* start = attribute("start"); *start)
         {
             float time;
@@ -260,6 +430,26 @@ struct AnimationXml
             clip.startTime = time;
         }
 
+        // Project both local axes together so fractional offsets round only once.
+        const auto readOffset = [&](const char* axis) {
+            float value;
+            const auto* text = attribute(axis);
+            return *text && readNumber(text, value) && std::abs(value) <= imageOrigin ? value : 0.f;
+        };
+        const float forward = readOffset("forward");
+        const float right = readOffset("right");
+        if (forward != 0.f || right != 0.f)
+        {
+            const float tilt = std::sin(table.elevation);
+            for (size_t d = 0; d < clip.shiftX.size(); ++d)
+            {
+                const float angle = table.yaw + d * table.directionStep;
+                const float sine = std::sin(angle);
+                const float cosine = std::cos(angle);
+                clip.shiftX[d] = static_cast<int>(std::lround(forward * sine - right * cosine));
+                clip.shiftY[d] = static_cast<int>(std::lround((forward * cosine + right * sine) * tilt));
+            }
+        }
         table.clips[ClipKey(state, clip.surface)] = std::move(clip);
     }
 
@@ -269,11 +459,11 @@ struct AnimationXml
     }
 };
 
-void LoadAnimationMappings(ClipMap& clips)
+void LoadAnimationMappings(ClipMap& clips, float yaw, float directionStep, float elevation)
 {
     // Construction registers enum names even when Logical Body Types aren't enabled.
     LogicalBodyTypes::BodyTypeDB::Instance();
-    AnimationXml table;
+    AnimationXml table{{}, yaw, directionStep, elevation};
     if (ReadMappingXml("TableData\\CharacterAnimations.xml", table))
         for (auto& entry : table.clips)
             clips[entry.first] = std::move(entry.second);
@@ -283,6 +473,7 @@ struct Gear
 {
     unsigned slot;
     unsigned item;
+    int weaponClass = NOGUNCLASS;
     std::string path;
     std::string socket;
 };
@@ -291,6 +482,7 @@ struct MeshXml
 {
     std::unordered_map<std::string, std::string> meshes;
     std::unordered_map<unsigned, std::string> bodies;
+    std::unordered_map<std::string, std::string> materialTextures;
     std::vector<Gear> gear;
     unsigned depth = 0;
     bool validRoot = false;
@@ -311,6 +503,13 @@ struct MeshXml
             if (*id && *file)
                 table.meshes[id] = file;
         }
+        else if (std::strcmp(name, "Texture") == 0)
+        {
+            const char* material = attribute("material");
+            const char* file = attribute("file");
+            if (*material && *file)
+                table.materialTextures[material] = file;
+        }
         else if (std::strcmp(name, "Body") == 0)
         {
             constexpr std::array<const char*, 4> names{"REGMALE", "BIGMALE", "STOCKYMALE", "REGFEMALE"};
@@ -328,11 +527,20 @@ struct MeshXml
             std::istringstream slot(attribute("slot")), item(attribute("item"));
             entry.path = attribute("mesh");
             entry.socket = attribute("socket");
-            if ((slot >> entry.slot) && (slot >> std::ws).eof() &&
-                (item >> entry.item) && (item >> std::ws).eof() &&
-                entry.item && entry.item <= (std::numeric_limits<UINT16>::max)() &&
-                !entry.path.empty() && !entry.socket.empty())
-                table.gear.push_back(std::move(entry));
+            if (!(slot >> entry.slot) || !(slot >> std::ws).eof() || entry.path.empty() || entry.socket.empty())
+                return;
+            const char* className = attribute("weaponClass");
+            if (*className)
+            {
+                auto& enums = LogicalBodyTypes::EnumeratorDB::Instance();
+                if (*attribute("item") || !enums.GetEnumeratorByStr("WEAPON_CLASS", className, entry.weaponClass) ||
+                    entry.weaponClass <= NOGUNCLASS || entry.weaponClass >= NUM_WEAPON_CLASSES)
+                    return;
+            }
+            else if (!(item >> entry.item) || !(item >> std::ws).eof() ||
+                     !entry.item || entry.item > (std::numeric_limits<UINT16>::max)())
+                return;
+            table.gear.push_back(std::move(entry));
         }
     }
 
@@ -342,12 +550,14 @@ struct MeshXml
     }
 };
 
-void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::vector<Gear>& equipment)
+void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::vector<Gear>& equipment,
+                      std::unordered_map<std::string, std::string>& materialTextures)
 {
     MeshXml table;
     if (!ReadMappingXml("TableData\\CharacterMeshes.xml", table))
         return;
 
+    materialTextures = std::move(table.materialTextures);
     for (const auto& entry : table.bodies)
         if (const auto mesh = table.meshes.find(entry.second); mesh != table.meshes.end())
             bodies[entry.first] = mesh->second;
@@ -357,7 +567,7 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
         {
             entry.path = mesh->second;
             const auto old = std::find_if(equipment.begin(), equipment.end(), [&entry](const Gear& other) {
-                return other.item == entry.item && other.slot == entry.slot;
+                return other.item == entry.item && other.slot == entry.slot && other.weaponClass == entry.weaponClass;
             });
             if (old == equipment.end())
                 equipment.push_back(std::move(entry));
@@ -430,8 +640,8 @@ struct Config
             }
             else if (kind == "pixel_size")
             {
-                int size;
-                if (row >> size && size >= 1 && size <= imageSize)
+                float size;
+                if (row >> size && std::isfinite(size) && size >= 1.f && size <= imageSize)
                     pixelSize = size;
             }
             else if (kind == "outline")
@@ -545,8 +755,8 @@ struct Config
                     equipment.push_back(std::move(gear));
             }
         }
-        LoadAnimationMappings(clips);
-        LoadMeshMappings(bodies, equipment);
+        LoadAnimationMappings(clips, yaw, directionStep, elevation);
+        LoadMeshMappings(bodies, equipment, materialTextures);
     }
 
     const Clip* FindClip(unsigned state, UINT16 surface) const
@@ -561,38 +771,82 @@ struct Config
     {
         auto found = assets.find(path);
         if (found == assets.end())
+        {
             found = assets.emplace(path, std::make_unique<Asset>(path)).first;
+            const auto* asset = found->second->data.get();
+            for (size_t i = 0; asset && i < asset->images_count; ++i)
+            {
+                const auto& image = asset->images[i];
+                if (image.uri && !image.buffer_view)
+                {
+                    auto file = AssetPath(path, image.uri);
+                    if (!file.empty())
+                        imageFiles.emplace(&image, std::move(file));
+                }
+            }
+        }
         return found->second->data.get();
+    }
+
+    const Texture* SharedTexture(const std::string& path)
+    {
+        auto key = path;
+        std::replace(key.begin(), key.end(), '/', '\\');
+        for (char& c : key)
+            if (c >= 'A' && c <= 'Z')
+                c += 'a' - 'A';
+        auto entry = shared.try_emplace(key);
+        if (entry.second)
+        {
+            auto bytes = ReadFile(path);
+            entry.first->second = DecodeTexture(bytes.data(), bytes.size());
+        }
+        return entry.first->second.pixels.empty() ? nullptr : &entry.first->second;
     }
 
     const Texture* LoadTexture(const cgltf_image* image)
     {
         if (!image)
             return nullptr;
-        auto found = textures.find(image);
-        if (found == textures.end())
-            found = textures.emplace(image, DecodeTexture(*image)).first;
-        return found->second.pixels.empty() ? nullptr : &found->second;
+        if (const auto it = textures.find(image); it != textures.end())
+            return it->second;
+        const Texture* result = nullptr;
+        if (const auto* view = image->buffer_view)
+        {
+            auto& texture = embedded[image];
+            texture = DecodeTexture(cgltf_buffer_view_data(view), view->size);
+            if (!texture.pixels.empty())
+                result = &texture;
+        }
+        else if (const auto file = imageFiles.find(image); file != imageFiles.end())
+            result = SharedTexture(file->second);
+        textures.emplace(image, result);
+        return result;
     }
 
-    float FirstKey(const cgltf_animation& animation)
+    ClipRange Range(const cgltf_animation& animation)
     {
-        const auto cached = firstKeys.find(&animation);
-        if (cached != firstKeys.end())
+        const auto cached = ranges.find(&animation);
+        if (cached != ranges.end())
             return cached->second;
 
-        float earliest = std::numeric_limits<float>::infinity();
+        ClipRange range{std::numeric_limits<float>::infinity(), 0.f};
         for (size_t i = 0; i < animation.channels_count; ++i)
         {
             const auto* sampler = animation.channels[i].sampler;
-            float time = 0.f;
-            if (sampler && sampler->input && sampler->input->count &&
-                cgltf_accessor_read_float(sampler->input, 0, &time, 1) && std::isfinite(time))
-                earliest = (std::min)(earliest, time);
+            const auto* input = sampler ? sampler->input : nullptr;
+            if (!input || !input->count)
+                continue;
+            float time;
+            if (cgltf_accessor_read_float(input, 0, &time, 1) && std::isfinite(time))
+                range.first = (std::min)(range.first, time);
+            if (cgltf_accessor_read_float(input, input->count - 1, &time, 1) && std::isfinite(time))
+                range.last = (std::max)(range.last, time);
         }
-        const float start = std::isfinite(earliest) ? earliest : 0.f;
-        firstKeys.emplace(&animation, start);
-        return start;
+        if (!std::isfinite(range.first))
+            range.first = 0.f;
+        ranges.emplace(&animation, range);
+        return range;
     }
 
     float scale = 40;
@@ -601,7 +855,7 @@ struct Config
     float directionStep = XM_PIDIV4;
     float offsetX = 0;
     float offsetY = 0;
-    int pixelSize = 1;
+    float pixelSize = 1.f;
     bool renderAllDirections = true;
     size_t spriteCacheBytes = 32 * 1024 * 1024;
     float outlineWidth = 1.f;
@@ -616,8 +870,12 @@ struct Config
     ClipMap clips;
     std::vector<Gear> equipment;
     std::unordered_map<std::string, std::unique_ptr<Asset>> assets;
-    std::unordered_map<const cgltf_animation*, float> firstKeys;
-    std::unordered_map<const cgltf_image*, Texture> textures;
+    std::unordered_map<const cgltf_animation*, ClipRange> ranges;
+    std::unordered_map<std::string, std::string> materialTextures;
+    std::unordered_map<const cgltf_image*, std::string> imageFiles;
+    std::unordered_map<const cgltf_image*, Texture> embedded;
+    std::unordered_map<std::string, Texture> shared;
+    std::unordered_map<const cgltf_image*, const Texture*> textures;
 };
 
 const cgltf_accessor* Attribute(const cgltf_primitive& primitive, cgltf_attribute_type type, int set = 0)
@@ -679,16 +937,19 @@ bool Sample(const cgltf_animation_sampler& sampler, float time, bool rotation, f
     return true;
 }
 
+using PoseNodes = std::unordered_map<std::string, cgltf_node*>;
+
 bool MakePose(const cgltf_data& model, const cgltf_animation& clip, float time,
-              std::vector<cgltf_node>& pose)
+              std::vector<cgltf_node>& pose, PoseNodes& named)
 {
     pose.assign(model.nodes, model.nodes + model.nodes_count);
-    std::unordered_map<std::string, cgltf_node*> named;
+    named.reserve(pose.size());
     for (auto& node : pose)
     {
         if (node.parent)
             node.parent = &pose[node.parent - model.nodes];
-        if (node.name && *node.name && !named.emplace(node.name, &node).second)
+        // Skinned objects can share a name with a bone (e.g. head).
+        if (!node.skin && node.name && *node.name && !named.emplace(node.name, &node).second)
             named[node.name] = nullptr;
     }
     bool animated = false;
@@ -730,19 +991,10 @@ XMMATRIX WorldMatrix(const cgltf_node& node)
     return XMLoadFloat4x4(&matrix);
 }
 
-const cgltf_node* FindNode(const std::vector<cgltf_node>& pose, const char* name)
+const cgltf_node* FindNode(const PoseNodes& named, const char* name)
 {
-    if (!name || !*name)
-        return nullptr;
-    const cgltf_node* result = nullptr;
-    for (const auto& node : pose)
-        if (node.name && std::strcmp(node.name, name) == 0)
-        {
-            if (result)
-                return nullptr;
-            result = &node;
-        }
-    return result;
+    const auto it = name ? named.find(name) : named.end();
+    return it == named.end() ? nullptr : it->second;
 }
 
 struct Pixel
@@ -757,49 +1009,64 @@ struct Image
     int left = imageSize, top = imageSize, right = 0, bottom = 0;
 };
 
-void Pixelate(Image& image, int size)
+void Pixelate(Image& image, float size)
 {
-    // Use the soldier origin, so the grid stays fixed even when pose bounds change.
-    const auto blockStart = [size](int coordinate) {
-        const int offset = (coordinate - imageOrigin) % size;
-        return coordinate - (offset < 0 ? offset + size : offset);
+    // Round absolute grid edges relative to the soldier, never the pose bounds.
+    // Fractional sizes mix adjacent block widths without accumulating drift.
+    struct Span { int first, end, sample; };
+    const auto spans = [size](int first, int end, std::array<Span, imageSize>& out) {
+        const auto edge = [size](int i) {
+            return imageOrigin + static_cast<int>(std::round(i * size));
+        };
+        int i = static_cast<int>(std::floor((first - imageOrigin) / size));
+        int left = edge(i);
+        int count = 0;
+        while (left < end)
+        {
+            const int right = edge(i + 1);
+            if (right > first)
+            {
+                const int center = imageOrigin + static_cast<int>(std::floor((i + 0.5f) * size));
+                const int lo = (std::max)(0, left);
+                const int hi = (std::min)(imageSize, right);
+                out[count++] = {lo, hi, std::clamp(center, lo, hi - 1)};
+            }
+            left = right;
+            ++i;
+        }
+        return count;
     };
-    const int firstX = blockStart(image.left);
-    const int firstY = blockStart(image.top);
-    const int lastX = image.right;
-    const int lastY = image.bottom;
-    const auto sample = [&image, size](int x, int y) {
-        const int px = std::clamp(x + size / 2, 0, imageSize - 1);
-        const int py = std::clamp(y + size / 2, 0, imageSize - 1);
-        return image.pixels[py * imageSize + px];
+    std::array<Span, imageSize> columns, rows;
+    const int width = spans(image.left, image.right, columns);
+    const int height = spans(image.top, image.bottom, rows);
+    const auto sample = [&](int x, int y) {
+        return image.pixels[rows[y].sample * imageSize + columns[x].sample];
     };
 
     // Keep a visible pose if every sample misses a very small silhouette.
     bool hasSample = false;
-    for (int y = firstY; y < lastY && !hasSample; y += size)
-        for (int x = firstX; x < lastX && !hasSample; x += size)
+    for (int y = 0; y < height && !hasSample; ++y)
+        for (int x = 0; x < width && !hasSample; ++x)
             hasSample = std::isfinite(sample(x, y).depth);
     if (!hasSample)
         return;
 
     image.left = image.top = imageSize;
     image.right = image.bottom = 0;
-    for (int y = firstY; y < lastY; y += size)
-        for (int x = firstX; x < lastX; x += size)
+    for (int y = 0; y < height; ++y)
+        for (int x = 0; x < width; ++x)
         {
             const auto pixel = sample(x, y);
-            const int left = (std::max)(0, x);
-            const int top = (std::max)(0, y);
-            const int right = (std::min)(imageSize, x + size);
-            const int bottom = (std::min)(imageSize, y + size);
-            for (int row = top; row < bottom; ++row)
-                std::fill_n(image.pixels.begin() + row * imageSize + left, right - left, pixel);
+            const auto& col = columns[x];
+            const auto& span = rows[y];
+            for (int row = span.first; row < span.end; ++row)
+                std::fill_n(image.pixels.begin() + row * imageSize + col.first, col.end - col.first, pixel);
             if (std::isfinite(pixel.depth))
             {
-                image.left = (std::min)(image.left, left);
-                image.top = (std::min)(image.top, top);
-                image.right = (std::max)(image.right, right);
-                image.bottom = (std::max)(image.bottom, bottom);
+                image.left = (std::min)(image.left, col.first);
+                image.top = (std::min)(image.top, span.first);
+                image.right = (std::max)(image.right, col.end);
+                image.bottom = (std::max)(image.bottom, span.end);
             }
         }
 }
@@ -1277,7 +1544,7 @@ struct PosedFrame
 };
 
 bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
-                 const std::vector<cgltf_node>& bodyPose, const cgltf_node* socket,
+                 const PoseNodes* bodyJoints, const cgltf_node* socket,
                  Config& config, const BodyColors* bodyColors = nullptr)
 {
     bool hasMesh = false;
@@ -1301,9 +1568,9 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
             if (node.skin->inverse_bind_matrices &&
                 !cgltf_accessor_read_float(node.skin->inverse_bind_matrices, i, &inverseBind.m[0][0], 16))
                 return false;
-            const auto* joint = meshNodes == bodyPose.data()
-                ? &bodyPose[node.skin->joints[i] - asset.nodes]
-                : FindNode(bodyPose, node.skin->joints[i]->name);
+            const auto* joint = !bodyJoints
+                ? &meshNodes[node.skin->joints[i] - asset.nodes]
+                : FindNode(*bodyJoints, node.skin->joints[i]->name);
             if (!joint)
                 return false;
             joints.push_back(XMLoadFloat4x4(&inverseBind) * WorldMatrix(*joint));
@@ -1382,10 +1649,23 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
             const auto* textureView = material && material->has_pbr_metallic_roughness
                 ? &material->pbr_metallic_roughness.base_color_texture : nullptr;
             const auto* textureInfo = textureView ? textureView->texture : nullptr;
-            const auto* uvAccessor = textureInfo ? Attribute(primitive, cgltf_attribute_type_texcoord,
-                textureView->has_transform && textureView->transform.has_texcoord
-                    ? textureView->transform.texcoord : textureView->texcoord) : nullptr;
-            const auto* texture = uvAccessor ? config.LoadTexture(textureInfo->image) : nullptr;
+            // Blender's Images=None keeps material names and UVs, without a texture slot.
+            const auto mapped = material && material->name ? config.materialTextures.find(material->name)
+                                                           : config.materialTextures.end();
+            const auto* uvAccessor = textureInfo || mapped != config.materialTextures.end()
+                ? Attribute(primitive, cgltf_attribute_type_texcoord, textureInfo
+                    ? (textureView->has_transform && textureView->transform.has_texcoord
+                        ? textureView->transform.texcoord : textureView->texcoord) : 0) : nullptr;
+            const Texture* texture = nullptr;
+            if (uvAccessor && mapped != config.materialTextures.end())
+                texture = config.SharedTexture(mapped->second);
+            if (texture)
+            {
+                static constexpr float white[4]{1.f, 1.f, 1.f, 1.f};
+                tint = white;
+            }
+            else if (uvAccessor && textureInfo)
+                texture = config.LoadTexture(textureInfo->image);
             auto& uvs = part.uvs;
             auto& alphas = part.alphas;
             if (texture)
@@ -1397,7 +1677,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                     float uv[2]{};
                     if (!cgltf_accessor_read_float(uvAccessor, v, uv, 2))
                         return false;
-                    if (textureView->has_transform)
+                    if (textureInfo && textureView->has_transform)
                     {
                         const auto& transform = textureView->transform;
                         const float x = uv[0] * transform.scale[0];
@@ -1454,7 +1734,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
             part.texture = texture;
             if (texture)
             {
-                part.sampler = textureInfo->sampler;
+                part.sampler = textureInfo ? textureInfo->sampler : nullptr;
                 part.alphaCutoff = material->alpha_mode == cgltf_alpha_mode_mask ? material->alpha_cutoff : 0.f;
             }
             const size_t count = primitive.indices ? primitive.indices->count : vertices.size();
@@ -1586,17 +1866,18 @@ struct PendingFrame
 bool PrepareFrame(Config& config, const SpriteKey& key, PosedFrame& frame)
 {
     std::vector<cgltf_node> pose;
+    PoseNodes named;
     if (key.pants)
         frame.pantsRamp = MakePaletteRamp(*key.pants);
-    if (!MakePose(*key.model, *key.animation, key.time, pose) ||
-        !PrepareMesh(frame, *key.model, pose.data(), pose, nullptr, config, &key.colors))
+    if (!MakePose(*key.model, *key.animation, key.time, pose, named) ||
+        !PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, &key.colors))
         return false;
     for (const auto* gear : key.equipment)
     {
         const auto* asset = config.Load(gear->path);
-        const auto* socket = gear->socket == "-" ? nullptr : FindNode(pose, gear->socket.c_str());
+        const auto* socket = gear->socket == "-" ? nullptr : FindNode(named, gear->socket.c_str());
         if (!asset || (gear->socket != "-" && !socket) ||
-            !PrepareMesh(frame, *asset, asset->nodes, pose, socket, config))
+            !PrepareMesh(frame, *asset, asset->nodes, &named, socket, config))
             return false;
     }
     return true;
@@ -1705,6 +1986,20 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     static Config config;
     const auto body = config.bodies.find(soldier.ubBodyType);
     const auto* clipConfig = config.FindClip(soldier.usAnimState, surface);
+    // Bounds measurement and drawing must see the same clock, even across a timer tick.
+    static UINT32 cycle = guiGameCycleCounter;
+    static UINT32 now = GetJA2Clock();
+    if (cycle != guiGameCycleCounter)
+    {
+        cycle = guiGameCycleCounter;
+        now = GetJA2Clock();
+    }
+    static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
+    UINT32 elapsed = 0;
+    const UINT16 slot = soldier.ubID;
+    if (slot < clocks.size())
+        elapsed = clocks[slot].Update(clipConfig, soldier.uiUniqueSoldierIdValue, now,
+                                              soldier.flags.fPauseAllAnimation != 0);
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
     if (body == config.bodies.end() || !clipConfig || !framesPerDirection)
         return false;
@@ -1733,9 +2028,26 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
 
     std::vector<const Gear*> equipment;
     const auto& inventory = soldier.inv.get();
+    // Exact mappings win regardless of XML order. Load() caches file failures too.
     for (const auto& gear : config.equipment)
-        if (gear.slot < inventory.size() && inventory[gear.slot].usItem == gear.item)
+        if (gear.item && gear.slot < inventory.size() && inventory[gear.slot].usItem == gear.item)
             equipment.push_back(&gear);
+
+    for (const auto& gear : config.equipment)
+    {
+        if (gear.weaponClass == NOGUNCLASS || gear.slot >= inventory.size())
+            continue;
+        const auto id = inventory[gear.slot].usItem;
+        if (!id || id >= MAXITEMS || Item[id].usItemClass != IC_GUN || Weapon[id].ubWeaponClass != gear.weaponClass)
+            continue;
+        const auto specific = std::find_if(equipment.begin(), equipment.end(), [&gear](const Gear* entry) {
+            return entry->slot == gear.slot;
+        });
+        if (specific == equipment.end())
+            equipment.push_back(&gear);
+        else if (!config.Load((*specific)->path))
+            *specific = &gear;
+    }
 
     static FacingRenderer renderer(config);
     activeRenderer = &renderer;
@@ -1745,18 +2057,22 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         PaletteMidtone(pantsPalette), PaletteMidtone(FindPaletteReplacement(soldier.VestPal)),
         PaletteMidtone(FindPaletteReplacement(soldier.SkinPal)), PaletteMidtone(FindPaletteReplacement(soldier.HeadPal))
     };
-    const unsigned poseFrame = frame % framesPerDirection;
+    unsigned poseFrame = frame % framesPerDirection;
+    if (slot < clocks.size() && clipConfig->playback == Playback::Normalized && clipConfig->speed != 1.0)
+        poseFrame = clocks[slot].PoseFrame(poseFrame, framesPerDirection);
     const unsigned direction = soldier.ubDirection;
-    const float start = clipConfig->startTime ? *clipConfig->startTime : config.FirstKey(*animation);
-    const float time = start + poseFrame / clipConfig->samplesPerSecond;
+    if (direction >= clipConfig->shiftX.size())
+        return false;
+    const float time = SampleTime(*clipConfig, config.Range(*animation), poseFrame, framesPerDirection, elapsed);
     SpriteKey key{model, animation, direction, time, bodyColors, pantsPalette, std::move(equipment)};
     const auto* sprite = renderer.Demand(std::move(key), gAnimSurfaceDatabase[surface].uiNumDirections == 8);
     if (!sprite)
         return false;
     const auto& bodyLayer = sprite->body;
     const auto& shadowLayer = sprite->shadow;
-    x -= imageOrigin;
-    y -= imageOrigin;
+    // Position both cached layers before computing clipping and dirty bounds.
+    x += clipConfig->shiftX[direction] - imageOrigin;
+    y += clipConfig->shiftY[direction] - imageOrigin;
     bounds = {(std::max)(x + bodyLayer.left, static_cast<int>(clip.iLeft)),
               (std::max)(y + bodyLayer.top, static_cast<int>(clip.iTop)),
               (std::min)(x + bodyLayer.right, static_cast<int>(clip.iRight)),
