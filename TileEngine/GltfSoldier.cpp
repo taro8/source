@@ -1024,6 +1024,8 @@ struct SpriteLighting
             float light = points[j] + (p - j) * (points[j + 1] - points[j]);
             if (light < points[3])
                 light = (std::max)(0.f, points[3] + shadowStrength * (light - points[3]));
+            // Add fill in linear light without shifting which tone points are sampled.
+            light += ambient;
             curve[i] = {light, std::pow(light, 1.f / 2.2f)};
         }
         grade = exposure != 0 || contrast != 1 || gamma != 1 || saturation != 1;
@@ -1037,7 +1039,7 @@ struct SpriteLighting
 
     XMFLOAT2 Evaluate(float incoming) const
     {
-        const float t = 1.f - 1.f / (1.f + incoming + ambient);
+        const float t = 1.f - 1.f / (1.f + incoming);
         return curve[static_cast<size_t>(std::clamp(t, 0.f, 1.f) * (curve.size() - 1) + 0.5f)];
     }
 };
