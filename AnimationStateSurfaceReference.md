@@ -1,0 +1,3035 @@
+# CharacterAnimations.xml | State and surface reference
+
+**29 bodies / 370 states / 496 surfaces / 1,889 body-state-surface combinations** · Source snapshot 14 December 2026
+
+[Search and copy XML offline](AnimationStateSurfaceReference.html) · [State index](#state-index) · [Surface index](#surface-index) · [Bodies](#bodies)
+
+## Using this reference
+
+Select the body, find the action, then copy both tokens from the same row. The same state can use several surfaces and several states can share a sheet. For example, put this walk inside the existing `rifle-standard` set in `CharacterAnimations.xml`.
+
+```xml
+<Animation state="WALKING" surface="RGMBASICWALKING" playback="normalized" loop="true"
+           file="ANIMS\Gltf\Animations\stand rifle walk.glb" />
+```
+
+For an idle, consider `playback="independent" fps="24"`. For a one-shot, check the JA2 frame range before choosing timing and set `loop="false"` when appropriate. Omitting the surface creates a state-wide fallback in that scope. Do not paste the whole inventory into the XML.
+
+- Use the exact case of the state and surface tokens. The body determines which table to consult. Do not put a body attribute on an Animation row. Equipment sets select different clips for the same pair.
+- Only REGMALE, BIGMALE, STOCKYMALE and REGFEMALE are accepted by the GLB body loader. The current pack binds REGMALE only. Other bodies are included for engine reference. A listed pair does not guarantee a GLB exists or that the game reaches the combination.
+- Base is the ordinary surface from the body table. Hand is the item substitution, which can include empty hands. Pistol run uses the RUNNING_W_PISTOL lookup under state RUNNING. Empty stand and Dual stand are specific standing substitutions.
+- Water 0 is the two-handed water branch. Water 1 is the other water branch. Injured R and Injured N are the unadjusted and hand-adjusted injured walks. Big male style depends on the pose flags. Later substitutions may replace an earlier choice.
+- Via marks a requested state redirected to another state for surface lookup. Base (redirected) preserves the raw table entry even when the resolver supersedes it. Direction covers the queen spit variants. CRIPPLECIV redirects KNEEL_UP and KNEEL_DOWN to END_COWER and START_COWER but lacks those surfaces.
+- NOTUSEDANIM1 has no body mapping. RUNNING_W_PISTOL is a helper. RGFPISTOLDRUNK and ICECREAMTRUCK_DIE are registered without a pairing in these tables. Preserve unusual spellings such as WKAEUP_FROM_SLEEP.
+- The sprite file is a reference for the source art. XML file points to your exported GLB. The engine indexes the sprite database by position. Use RGMNPUNCH, BGMCROUCHAIM and BGMTHROWKNIFE2 even though their database rows say RGMPUNCH, RGMCROUCHAIM and BGMTHROWKNIFE respectively.
+- This inventory covers tactical animation tables and their resolver substitutions. Corpse IDs, portraits and separate effects are outside the AnimationSurfaces registry. Verify the actual state and surface at DrawGltfSoldier when a runtime pose is uncertain.
+
+[XML mappings](gamedir/Data-1.13/TableData/CharacterAnimations.xml) · [Handoff guide](GltfSoldierGuide.md) · [Enum registry](Tactical/LogicalBodyTypes/BodyTypeDB.cpp) · [State enum](Tactical/Animation%20Control.h) · [Surface and body enums](Tactical/Animation%20Data.h) · [Body tables and resolver](Tactical/Animation%20Control.cpp) · [Sprite database](Tactical/Animation%20Data.cpp) · [GLB loader](TileEngine/GltfSoldier.cpp)
+
+## Bodies
+
+Counts include variant and redirected rows. Choose a body to jump to its mappings.
+
+| Body | GLB loader | States | Surfaces | Combinations |
+|---|---|---:|---:|---:|
+| [REGMALE](#regmale) | Mapped | 269 | 124 | 359 |
+| [BIGMALE](#bigmale) | Supported | 267 | 132 | 384 |
+| [STOCKYMALE](#stockymale) | Supported | 267 | 122 | 357 |
+| [REGFEMALE](#regfemale) | Supported | 260 | 120 | 350 |
+| [ADULTFEMALEMONSTER](#adultfemalemonster) | Reference | 20 | 12 | 22 |
+| [AM_MONSTER](#am_monster) | Reference | 20 | 12 | 22 |
+| [YAF_MONSTER](#yaf_monster) | Reference | 20 | 12 | 22 |
+| [YAM_MONSTER](#yam_monster) | Reference | 20 | 12 | 22 |
+| [LARVAE_MONSTER](#larvae_monster) | Reference | 10 | 5 | 10 |
+| [INFANT_MONSTER](#infant_monster) | Reference | 13 | 7 | 13 |
+| [QUEENMONSTER](#queenmonster) | Reference | 15 | 11 | 19 |
+| [FATCIV](#fatciv) | Reference | 32 | 11 | 32 |
+| [MANCIV](#manciv) | Reference | 37 | 12 | 37 |
+| [MINICIV](#miniciv) | Reference | 32 | 11 | 32 |
+| [DRESSCIV](#dressciv) | Reference | 31 | 10 | 31 |
+| [HATKIDCIV](#hatkidciv) | Reference | 36 | 13 | 36 |
+| [KIDCIV](#kidciv) | Reference | 36 | 13 | 36 |
+| [CRIPPLECIV](#crippleciv) | Reference | 19 | 9 | 19 |
+| [COW](#cow) | Reference | 8 | 6 | 8 |
+| [CROW](#crow) | Reference | 8 | 4 | 9 |
+| [BLOODCAT](#bloodcat) | Reference | 15 | 10 | 15 |
+| [ROBOTNOWEAPON](#robotnoweapon) | Reference | 12 | 7 | 13 |
+| [HUMVEE](#humvee) | Reference | 5 | 2 | 5 |
+| [TANK_NW](#tank_nw) | Reference | 7 | 3 | 7 |
+| [TANK_NE](#tank_ne) | Reference | 7 | 3 | 7 |
+| [ELDORADO](#eldorado) | Reference | 5 | 2 | 5 |
+| [ICECREAMTRUCK](#icecreamtruck) | Reference | 5 | 2 | 5 |
+| [JEEP](#jeep) | Reference | 5 | 2 | 5 |
+| [COMBAT_JEEP](#combat_jeep) | Reference | 7 | 3 | 7 |
+
+## REGMALE
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · GLB body type
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `RGMBASICWALKING` | Base |
+| `WALKING` | `RGMNOTHING_WALK` | Hand |
+| `WALKING` | `RGMWATER_R_WALK` | Water 0 |
+| `WALKING` | `RGMWATER_N_WALK` | Water 1 |
+| `WALKING` | `RGMHURTWALKINGN` | Injured N |
+| `WALKING` | `RGMHURTWALKINGR` | Injured R |
+| `STANDING` | `RGMSTANDING` | Base |
+| `STANDING` | `RGMNOTHING_STD` | Empty stand |
+| `STANDING` | `RGMWATER_R_STD` | Water 0 |
+| `STANDING` | `RGMWATER_N_STD` | Water 1 |
+| `STANDING` | `RGMPISTOLBREATH` | Hand |
+| `STANDING` | `RGMDBLBREATH` | Dual stand |
+| `KNEEL_DOWN` | `RGMCROUCHING` | Base |
+| `KNEEL_DOWN` | `RGMNOTHING_CROUCH` | Hand |
+| `CROUCHING` | `RGMCROUCHING` | Base |
+| `CROUCHING` | `RGMNOTHING_CROUCH` | Hand |
+| `KNEEL_UP` | `RGMCROUCHING` | Base |
+| `KNEEL_UP` | `RGMNOTHING_CROUCH` | Hand |
+| `SWATTING` | `RGMSNEAKING` | Base |
+| `SWATTING` | `RGMNOTHING_SWAT` | Hand |
+| `RUNNING` | `RGMRUNNING` | Base |
+| `RUNNING` | `RGMNOTHING_RUN` | Hand |
+| `RUNNING` | `RGMWATER_R_WALK` | Water 0 |
+| `RUNNING` | `RGMWATER_N_WALK` | Water 1 |
+| `RUNNING` | `RGMPISTOL_RUN` | Pistol run |
+| `PRONE_DOWN` | `RGMPRONE` | Base |
+| `PRONE_DOWN` | `RGMHANDGUN_PRONE` | Hand |
+| `CRAWLING` | `RGMPRONE` | Base |
+| `CRAWLING` | `RGMHANDGUN_PRONE` | Hand |
+| `PRONE_UP` | `RGMPRONE` | Base |
+| `PRONE_UP` | `RGMHANDGUN_PRONE` | Hand |
+| `PRONE` | `RGMPRONE` | Base |
+| `PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `READY_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `READY_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `READY_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `READY_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `AIM_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `AIM_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `AIM_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `AIM_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `SHOOT_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `SHOOT_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `SHOOT_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `SHOOT_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `END_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `END_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `END_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `END_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `START_SWAT` | `RGMSNEAKING` | Base |
+| `START_SWAT` | `RGMNOTHING_SWAT` | Hand |
+| `END_SWAT` | `RGMSNEAKING` | Base |
+| `END_SWAT` | `RGMNOTHING_SWAT` | Hand |
+| `FLYBACK_HIT` | `RGMHITHARD` | Base |
+| `READY_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `READY_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `AIM_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `AIM_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `SHOOT_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `SHOOT_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `END_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `END_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `FALLBACK_DEATHTWICH` | `RGMHITHARD` | Base |
+| `GENERIC_HIT_STAND` | `RGMHITSTAND` | Base |
+| `FLYBACK_HIT_BLOOD_STAND` | `RGMHITHARDBLOOD` | Base |
+| `FLYBACK_HIT_DEATH` | `RGMHITHARD` | Base |
+| `READY_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `READY_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `AIM_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `AIM_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `SHOOT_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `SHOOT_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `END_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `END_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `FALLBACK_HIT_STAND` | `RGMHITFALLBACK` | Base |
+| `ROLLOVER` | `RGMROLLOVER` | Base |
+| `CLIMBUPROOF` | `RGMCLIMBROOF` | Base |
+| `FALLOFF` | `RGMFALL` | Base |
+| `GETUP_FROM_ROLLOVER` | `RGMPRONE` | Base |
+| `GETUP_FROM_ROLLOVER` | `RGMHANDGUN_PRONE` | Hand |
+| `CLIMBDOWNROOF` | `RGMCLIMBROOF` | Base |
+| `FALLFORWARD_ROOF` | `RGMFALLF` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `RGMHITSTAND` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `RGMHITSTAND` | Base |
+| `FALLBACK_HIT_DEATHTWITCHNB` | `RGMHITFALLBACK` | Base |
+| `FALLBACK_HIT_DEATHTWITCHB` | `RGMHITFALLBACK` | Base |
+| `GENERIC_HIT_DEATH` | `RGMHITSTAND` | Base |
+| `FALLBACK_HIT_DEATH` | `RGMHITFALLBACK` | Base |
+| `GENERIC_HIT_CROUCH` | `RGMHITCROUCH` | Base |
+| `STANDING_BURST` | `RGMSTANDAIM` | Base |
+| `STANDING_BURST` | `RGMHANDGUN_S_SHOT` | Hand |
+| `STANDING_BURST` | `RGMWATER_N_AIM` | Water 1 |
+| `STANDING_BURST` | `RGMWATER_R_AIM` | Water 0 |
+| `STANDING_BURST_HIT` | `RGMHITHARD` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `RGMHITSTAND` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `RGMHITCROUCH` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `RGMHITSTAND` | Base |
+| `GENERIC_HIT_PRONE` | `RGMHITPRONE` | Base |
+| `PRONE_HIT_DEATH` | `RGMHITPRONE` | Base |
+| `PRONE_LAY_FROMHIT` | `RGMHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHNB` | `RGMHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHB` | `RGMHITPRONE` | Base |
+| `FLYBACK_HITDEATH_STOP` | `RGMHITHARD` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `RGMHITSTAND` | Base |
+| `FALLBACK_HITDEATH_STOP` | `RGMHITFALLBACK` | Base |
+| `PRONE_HITDEATH_STOP` | `RGMHITPRONE` | Base |
+| `FLYBACKHIT_STOP` | `RGMHITHARD` | Base |
+| `FALLBACKHIT_STOP` | `RGMHITFALLBACK` | Base |
+| `FALLOFF_STOP` | `RGMFALL` | Base |
+| `FALLOFF_FORWARD_STOP` | `RGMFALLF` | Base |
+| `STAND_FALLFORWARD_STOP` | `RGMHITSTAND` | Base |
+| `PRONE_LAYFROMHIT_STOP` | `RGMHITPRONE` | Base |
+| `HOPFENCE` | `RGMHOPFENCE` | Base |
+| `PUNCH_BREATH` | `RGMPUNCH` | Base |
+| `PUNCH` | `RGMPUNCH` | Base |
+| `NOTHING_STAND` | `RGMNOTHING_STD` | Base |
+| `JFK_HITDEATH` | `RGMDIE_JFK` | Base |
+| `JFK_HITDEATH_STOP` | `RGMDIE_JFK` | Base |
+| `JFK_HITDEATH_TWITCHB` | `RGMDIE_JFK` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `RGMSTANDAIM` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `RGMHANDGUN_S_SHOT` | Hand |
+| `FIRE_STAND_BURST_SPREAD` | `RGMWATER_N_AIM` | Water 1 |
+| `FIRE_STAND_BURST_SPREAD` | `RGMWATER_R_AIM` | Water 0 |
+| `FALLOFF_DEATH` | `RGMFALL` | Base |
+| `FALLOFF_DEATH_STOP` | `RGMFALL` | Base |
+| `FALLOFF_TWITCHB` | `RGMFALL` | Base |
+| `FALLOFF_TWITCHNB` | `RGMFALL` | Base |
+| `FALLOFF_FORWARD_DEATH` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_DEATH_STOP` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHB` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHNB` | `RGMFALLF` | Base |
+| `OPEN_DOOR` | `RGMOPEN` | Base |
+| `OPEN_STRUCT` | `RGMOPEN` | Base |
+| `PICKUP_ITEM` | `RGMPICKUP` | Base |
+| `DROP_ITEM` | `RGMPICKUP` | Base |
+| `SLICE` | `RGMSLICE` | Base |
+| `STAB` | `RGMSTAB` | Base |
+| `CROUCH_STAB` | `RGMCSTAB` | Base |
+| `START_AID` | `RGMMEDIC` | Base |
+| `GIVING_AID` | `RGMMEDIC` | Base |
+| `END_AID` | `RGMMEDIC` | Base |
+| `DODGE_ONE` | `RGMDODGE` | Base |
+| `READY_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `READY_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `AIM_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `AIM_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `SHOOT_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `SHOOT_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `END_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `END_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `RAISE_RIFLE` | `RGMRAISE` | Base |
+| `LOWER_RIFLE` | `RGMRAISE` | Base |
+| `BODYEXPLODING` | `BODYEXPLODE` | Base |
+| `THROW_ITEM` | `RGMTHROW` | Base |
+| `THROW_ITEM` | `RGMWATERTHROW` | Water 0 / Water 1 |
+| `LOB_ITEM` | `RGMLOB` | Base |
+| `LOB_ITEM` | `RGMWATERTHROW` | Water 0 / Water 1 |
+| `CROUCHED_BURST` | `RGMCROUCHAIM` | Base |
+| `CROUCHED_BURST` | `RGMHANDGUN_C_SHOT` | Hand |
+| `PRONE_BURST` | `RGMPRONE` | Base |
+| `PRONE_BURST` | `RGMHANDGUN_PRONE` | Hand |
+| `GIVE_ITEM` | `RGMOPEN` | Base |
+| `CLIMB_CLIFF` | `RGMMCLIMB` | Base |
+| `WATER_HIT` | `RGMWATER_DIE` | Base |
+| `WATER_DIE` | `RGMWATER_DIE` | Base |
+| `WATER_DIE_STOP` | `RGMWATER_DIE` | Base |
+| `HELIDROP` | `RGMHELIDROP` | Base |
+| `FEM_LOOK` | `RGM_LOOK` | Base |
+| `REG_SQUISH` | `RGM_SQUISH` | Base |
+| `REG_PULL` | `RGM_PULL` | Base |
+| `REG_SPIT` | `RGM_SPIT` | Base |
+| `NINJA_GOTOBREATH` | `RGMLOWKICK` | Base |
+| `NINJA_BREATH` | `RGMLOWKICK` | Base |
+| `NINJA_LOWKICK` | `RGMLOWKICK` | Base |
+| `NINJA_PUNCH` | `RGMNPUNCH` | Base |
+| `NINJA_SPINKICK` | `RGMSPINKICK` | Base |
+| `END_OPEN_DOOR` | `RGMOPEN` | Base |
+| `END_OPEN_LOCKED_DOOR` | `RGMOPEN` | Base |
+| `KICK_DOOR` | `RGMKICKDOOR` | Base |
+| `CLOSE_DOOR` | `RGMOPEN` | Base |
+| `RIFLE_STAND_HIT` | `RGMRHIT` | Base |
+| `DEEP_WATER_TRED` | `RGMDEEPWATER_TRED` | Base |
+| `DEEP_WATER_SWIM` | `RGMDEEPWATER_SWIM` | Base |
+| `DEEP_WATER_HIT` | `RGMDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE` | `RGMDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOPPING` | `RGMWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOP` | `RGMWATER_DIE` | Base |
+| `LOW_TO_DEEP_WATER` | `RGMWATER_TRANS` | Base |
+| `DEEP_TO_LOW_WATER` | `RGMWATER_TRANS` | Base |
+| `GOTO_SLEEP` | `RGMSLEEP` | Base |
+| `SLEEPING` | `RGMSLEEP` | Base |
+| `WKAEUP_FROM_SLEEP` | `RGMSLEEP` | Base |
+| `FIRE_LOW_STAND` | `RGMSHOOT_LOW` | Base |
+| `FIRE_LOW_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `FIRE_BURST_LOW_STAND` | `RGMSHOOT_LOW` | Base |
+| `FIRE_BURST_LOW_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `STANDING_SHOOT_UNJAM` | `RGMSTANDAIM` | Base |
+| `STANDING_SHOOT_UNJAM` | `RGMHANDGUN_S_SHOT` | Hand |
+| `STANDING_SHOOT_UNJAM` | `RGMWATER_N_AIM` | Water 1 |
+| `STANDING_SHOOT_UNJAM` | `RGMWATER_R_AIM` | Water 0 |
+| `CROUCH_SHOOT_UNJAM` | `RGMCROUCHAIM` | Base |
+| `CROUCH_SHOOT_UNJAM` | `RGMHANDGUN_C_SHOT` | Hand |
+| `PRONE_SHOOT_UNJAM` | `RGMPRONE` | Base |
+| `PRONE_SHOOT_UNJAM` | `RGMHANDGUN_PRONE` | Hand |
+| `STANDING_SHOOT_DWEL_UNJAM` | `RGMSTANDDWALAIM` | Base |
+| `STANDING_SHOOT_LOW_UNJAM` | `RGMSHOOT_LOW` | Base |
+| `READY_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `AIM_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `SHOOT_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `END_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `CROUCH_SHOOT_DWEL_UNJAM` | `RGMCDBLSHOT` | Base |
+| `ADJACENT_GET_ITEM` | `RGMOPEN` | Base |
+| `CUTTING_FENCE` | `RGMMEDIC` | Base |
+| `CRIPPLE_KICKOUT` | `CRIPCIVKICK` | Base |
+| `FROM_INJURED_TRANSITION` | `RGMHURTTRANS` | Base |
+| `THROW_KNIFE` | `RGMTHROWKNIFE` | Base |
+| `KNIFE_BREATH` | `RGMBREATHKNIFE` | Base |
+| `KNIFE_GOTOBREATH` | `RGMBREATHKNIFE` | Base |
+| `KNIFE_ENDBREATH` | `RGMBREATHKNIFE` | Base |
+| `CATCH_STANDING` | `RGMOPEN` | Base |
+| `CATCH_CROUCHED` | `RGMMEDIC` | Base |
+| `PLANT_BOMB` | `RGMPICKUP` | Base |
+| `USE_REMOTE` | `RGMUSEREMOTE` | Base |
+| `START_COWER` | `RGMCOWER` | Base |
+| `COWERING` | `RGMCOWER` | Base |
+| `END_COWER` | `RGMCOWER` | Base |
+| `STEAL_ITEM` | `RGMOPEN` | Base |
+| `SHOOT_ROCKET` | `RGMROCKET` | Base |
+| `SHOOT_MORTAR` | `RGMMORTAR` | Base |
+| `SIDE_STEP` | `RGMSIDESTEP` | Base |
+| `WALK_BACKWARDS` | `RGMBASICWALKING` | Base |
+| `WALK_BACKWARDS` | `RGMNOTHING_WALK` | Hand |
+| `BEGIN_OPENSTRUCT` | `RGMOPEN` | Base |
+| `END_OPENSTRUCT` | `RGMOPEN` | Base |
+| `END_OPENSTRUCT_LOCKED` | `RGMOPEN` | Base |
+| `PUNCH_LOW` | `RGMPUNCHLOW` | Base |
+| `PISTOL_SHOOT_LOW` | `RGMPISTOLSHOOTLOW` | Base |
+| `DECAPITATE` | `RGMCSTAB` | Base |
+| `GOTO_PATIENT` | `RGMHITPRONE` | Base |
+| `BEING_PATIENT` | `RGMHITPRONE` | Base |
+| `GOTO_DOCTOR` | `RGMMEDIC` | Base |
+| `BEING_DOCTOR` | `RGMMEDIC` | Base |
+| `END_DOCTOR` | `RGMMEDIC` | Base |
+| `GOTO_REPAIRMAN` | `RGMMEDIC` | Base |
+| `BEING_REPAIRMAN` | `RGMMEDIC` | Base |
+| `END_REPAIRMAN` | `RGMMEDIC` | Base |
+| `FALL_INTO_PIT` | `RGMFALL` | Base |
+| `RELOAD_ROBOT` | `RGMMEDIC` | Base |
+| `END_CATCH` | `RGMOPEN` | Base |
+| `END_CROUCH_CATCH` | `RGMMEDIC` | Base |
+| `AI_RADIO` | `RGMRADIO` | Base |
+| `AI_CR_RADIO` | `RGMCRRADIO` | Base |
+| `SLAP_HIT` | `RGMHITSTAND` | Base |
+| `TAKE_BLOOD_FROM_CORPSE` | `RGMMEDIC` | Base |
+| `CHARIOTS_OF_FIRE` | `RGMBURN` | Base |
+| `AI_PULL_SWITCH` | `RGMOPEN` | Base |
+| `MERC_HURT_IDLE_ANIM` | `RGMHURTSTANDINGR` | Base |
+| `MERC_HURT_IDLE_ANIM` | `RGMHURTSTANDINGN` | Hand |
+| `END_HURT_WALKING` | `RGMHURTSTANDINGR` | Base |
+| `END_HURT_WALKING` | `RGMHURTSTANDINGN` | Hand |
+| `PASS_OBJECT` | `RGMOPEN` | Base |
+| `DROP_ADJACENT_OBJECT` | `RGMOPEN` | Base |
+| `READY_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `AIM_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `SHOOT_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `END_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `PRONE_SHOOT_DWEL_UNJAM` | `RGMDWPRONE` | Base |
+| `PICK_LOCK` | `RGMOPEN` | Base |
+| `OPEN_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `BEGIN_OPENSTRUCT_CROUCHED` | `RGMMEDIC` | Base |
+| `CLOSE_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `OPEN_STRUCT_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPEN_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPENSTRUCT_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPEN_LOCKED_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPENSTRUCT_LOCKED_CROUCHED` | `RGMMEDIC` | Base |
+| `DRUNK_IDLE` | `RGMDRUNK` | Base |
+| `DRUNK_IDLE` | `RGMPISTOLDRUNK` | Hand |
+| `CROWBAR_ATTACK` | `RGMCROWBAR` | Base |
+| `ATTACH_CAN_TO_STRING` | `RGMMEDIC` | Base |
+| `SWAT_BACKWARDS` | `RGMSNEAKING` | Base |
+| `JUMP_OVER_BLOCKING_PERSON` | `RGMJUMPOVER` | Base |
+| `REFUEL_VEHICLE` | `RGMMEDIC` | Base |
+| `LOCKPICK_CROUCHED` | `RGMMEDIC` | Base |
+| `THROW_ITEM_CROUCHED` | `RGMCRTHROW` | Base |
+| `SHOOT_ROCKET_CROUCHED` | `RGMCRROCKET` | Base |
+| `SWATTING_WK` | `RGMSWKNIFE` | Base |
+| `SWAT_BACKWARDS_WK` | `RGMSWKNIFE` | Base |
+| `SWAT_BACKWARDS_NOTHING` | `RGMNOTHING_SWAT` | Base |
+| `THROW_GRENADE_STANCE` | `RGMSTHRG` | Base |
+| `LOB_GRENADE_STANCE` | `RGMSLOBG` | Base |
+| `ROLL_PRONE_R` | `RGMROLL_PR` | Base |
+| `ROLL_PRONE_L` | `RGMROLL_PR` | Base |
+| `JUMPUPWALL` | `RGMWALLJUMP` | Base |
+| `JUMPDOWNWALL` | `RGMWALLJUMP` | Base |
+| `JUMPWINDOWS` | `RGMJUMPWINDOWS` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `RGMSIDESTEP_R_RDY` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `RGMSIDESTEP_P_RDY` | Hand |
+| `SIDE_STEP_DUAL_RDY` | `RGMSIDESTEP_D_RDY` | Base |
+| `SIDE_STEP_CROUCH_RIFLE` | `RGMSIDESTEP_CROUCH_R_RDY` | Base |
+| `SIDE_STEP_CROUCH_PISTOL` | `RGMSIDESTEP_CROUCH_P_RDY` | Base |
+| `SIDE_STEP_CROUCH_DUAL` | `RGMSIDESTEP_CROUCH_D_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `RGMWALK_R_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `RGMWALK_P_RDY` | Hand |
+| `WALKING_DUAL_RDY` | `RGMWALK_D_RDY` | Base |
+| `CROUCHEDMOVE_RIFLE_READY` | `RGMCROUCH_R_RDY` | Base |
+| `CROUCHEDMOVE_PISTOL_READY` | `RGMCROUCH_P_RDY` | Base |
+| `CROUCHEDMOVE_DUAL_READY` | `RGMCROUCH_D_RDY` | Base |
+| `START_AID_PRN` | `RGMMEDICPRN` | Base |
+| `GIVING_AID_PRN` | `RGMMEDICPRN` | Base |
+| `END_AID_PRN` | `RGMMEDICPRN` | Base |
+| `ADJACENT_GET_ITEM_CROUCHED` | `RGMMEDIC` | Base |
+| `STEAL_ITEM_CROUCHED` | `RGMMEDIC` | Base |
+| `BURST_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `BURST_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `BURST_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `BURST_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `READY_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `READY_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `READY_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `AIM_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `AIM_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `AIM_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `SHOOT_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `SHOOT_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `SHOOT_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `BURST_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `BURST_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `BURST_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `RGM_HIP_LOW` | Base |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `LOW_BURST_ALTERNATIVE_STAND` | `RGM_HIP_LOW` | Base |
+| `LOW_BURST_ALTERNATIVE_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `UNREADY_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `UNREADY_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `UNREADY_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `UNJAM_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `UNJAM_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `UNJAM_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `RGM_HIP_LOW` | Base |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `WALKING_ALTERNATIVE_RDY` | `RGMBASICWALKING` | Base |
+| `WALKING_ALTERNATIVE_RDY` | `RGMWALK_P_RDY` | Hand |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `RGMSIDESTEP` | Base |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `RGMSIDESTEP_P_RDY` | Hand |
+| `START_COWER_CROUCHED` | `RGMCOWER` | Base |
+| `END_COWER_CROUCHED` | `RGMCOWER` | Base |
+| `START_COWER_PRONE` | `RGM_COWER_PRONE` | Base |
+| `COWERING_PRONE` | `RGM_COWER_PRONE` | Base |
+| `END_COWER_PRONE` | `RGM_COWER_PRONE` | Base |
+| `FOCUSED_PUNCH` | `RGMPUNCH` | Base |
+| `FOCUSED_STAB` | `RGMSTAB` | Base |
+| `HTH_KICK` | `RGMKICKDOOR` | Base |
+| `FOCUSED_HTH_KICK` | `RGMKICKDOOR` | Base |
+| `LONG_JUMP` | `RGMJUMPOVER` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+| `BAYONET_STAB_STANDING_VS_STANDING` | `RGMBAYONET_S_S` | Base |
+| `BAYONET_STAB_STANDING_VS_PRONE` | `RGMBAYONET_S_P` | Base |
+
+## BIGMALE
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · GLB body type
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `BGMWALKING` | Base |
+| `WALKING` | `BGMNOTHING_WALK` | Hand |
+| `WALKING` | `BGMWATER_R_WALK` | Water 0 |
+| `WALKING` | `BGMWATER_N_WALK` | Water 1 |
+| `WALKING` | `BGMHURTWALKINGN` | Injured N |
+| `WALKING` | `BGMHURTWALKINGR` | Injured R |
+| `WALKING` | `BGMWALK2` | Big male style |
+| `STANDING` | `BGMSTANDING` | Base |
+| `STANDING` | `BGMNOTHING_STD` | Empty stand |
+| `STANDING` | `BGMWATER_R_STD` | Water 0 |
+| `STANDING` | `BGMWATER_N_STD` | Water 1 |
+| `STANDING` | `BGMTHREATENSTAND` | Big male style |
+| `STANDING` | `BGMPISTOLBREATH` | Hand |
+| `STANDING` | `BGMDBLBREATH` | Dual stand |
+| `KNEEL_DOWN` | `BGMCROUCHING` | Base |
+| `KNEEL_DOWN` | `BGMNOTHING_CROUCH` | Hand |
+| `CROUCHING` | `BGMCROUCHING` | Base |
+| `CROUCHING` | `BGMNOTHING_CROUCH` | Hand |
+| `KNEEL_UP` | `BGMCROUCHING` | Base |
+| `KNEEL_UP` | `BGMNOTHING_CROUCH` | Hand |
+| `SWATTING` | `BGMSNEAKING` | Base |
+| `SWATTING` | `BGMNOTHING_SWAT` | Hand |
+| `RUNNING` | `BGMRUNNING` | Base |
+| `RUNNING` | `BGMNOTHING_RUN` | Hand |
+| `RUNNING` | `BGMWATER_R_WALK` | Water 0 |
+| `RUNNING` | `BGMWATER_N_WALK` | Water 1 |
+| `RUNNING` | `BGMRUN2` | Big male style |
+| `RUNNING` | `BGMPISTOL_RUN` | Pistol run |
+| `PRONE_DOWN` | `BGMPRONE` | Base |
+| `PRONE_DOWN` | `BGMHANDGUN_PRONE` | Hand |
+| `CRAWLING` | `BGMPRONE` | Base |
+| `CRAWLING` | `BGMHANDGUN_PRONE` | Hand |
+| `PRONE_UP` | `BGMPRONE` | Base |
+| `PRONE_UP` | `BGMHANDGUN_PRONE` | Hand |
+| `PRONE` | `BGMPRONE` | Base |
+| `PRONE` | `BGMHANDGUN_PRONE` | Hand |
+| `READY_RIFLE_STAND` | `BGMSTANDAIM2` | Base |
+| `READY_RIFLE_STAND` | `BGMSTANDAIM` | Big male style |
+| `READY_RIFLE_STAND` | `BGMHANDGUN_S_SHOT` | Hand |
+| `READY_RIFLE_STAND` | `BGMWATER_N_AIM` | Water 1 |
+| `READY_RIFLE_STAND` | `BGMWATER_R_AIM` | Water 0 |
+| `READY_RIFLE_STAND` | `BGMSRAIMALT` | Big male style |
+| `AIM_RIFLE_STAND` | `BGMSTANDAIM2` | Base |
+| `AIM_RIFLE_STAND` | `BGMSTANDAIM` | Big male style |
+| `AIM_RIFLE_STAND` | `BGMHANDGUN_S_SHOT` | Hand |
+| `AIM_RIFLE_STAND` | `BGMWATER_N_AIM` | Water 1 |
+| `AIM_RIFLE_STAND` | `BGMWATER_R_AIM` | Water 0 |
+| `AIM_RIFLE_STAND` | `BGMSRAIMALT` | Big male style |
+| `SHOOT_RIFLE_STAND` | `BGMSTANDAIM2` | Base |
+| `SHOOT_RIFLE_STAND` | `BGMSTANDAIM` | Big male style |
+| `SHOOT_RIFLE_STAND` | `BGMHANDGUN_S_SHOT` | Hand |
+| `SHOOT_RIFLE_STAND` | `BGMWATER_N_AIM` | Water 1 |
+| `SHOOT_RIFLE_STAND` | `BGMWATER_R_AIM` | Water 0 |
+| `SHOOT_RIFLE_STAND` | `BGMSRAIMALT` | Big male style |
+| `END_RIFLE_STAND` | `BGMSTANDAIM2` | Base |
+| `END_RIFLE_STAND` | `BGMSTANDAIM` | Big male style |
+| `END_RIFLE_STAND` | `BGMHANDGUN_S_SHOT` | Hand |
+| `END_RIFLE_STAND` | `BGMWATER_N_AIM` | Water 1 |
+| `END_RIFLE_STAND` | `BGMWATER_R_AIM` | Water 0 |
+| `END_RIFLE_STAND` | `BGMSRAIMALT` | Big male style |
+| `START_SWAT` | `BGMSNEAKING` | Base |
+| `START_SWAT` | `BGMNOTHING_SWAT` | Hand |
+| `END_SWAT` | `BGMSNEAKING` | Base |
+| `END_SWAT` | `BGMNOTHING_SWAT` | Hand |
+| `FLYBACK_HIT` | `BGMHITHARD` | Base |
+| `READY_RIFLE_PRONE` | `BGMPRONE` | Base |
+| `READY_RIFLE_PRONE` | `BGMHANDGUN_PRONE` | Hand |
+| `AIM_RIFLE_PRONE` | `BGMPRONE` | Base |
+| `AIM_RIFLE_PRONE` | `BGMHANDGUN_PRONE` | Hand |
+| `SHOOT_RIFLE_PRONE` | `BGMPRONE` | Base |
+| `SHOOT_RIFLE_PRONE` | `BGMHANDGUN_PRONE` | Hand |
+| `END_RIFLE_PRONE` | `BGMPRONE` | Base |
+| `END_RIFLE_PRONE` | `BGMHANDGUN_PRONE` | Hand |
+| `FALLBACK_DEATHTWICH` | `BGMHITHARD` | Base |
+| `GENERIC_HIT_STAND` | `BGMHITSTAND` | Base |
+| `FLYBACK_HIT_BLOOD_STAND` | `BGMHITHARDBLOOD` | Base |
+| `FLYBACK_HIT_DEATH` | `BGMHITHARD` | Base |
+| `READY_RIFLE_CROUCH` | `BGMCROUCHAIM` | Base |
+| `READY_RIFLE_CROUCH` | `BGMHANDGUN_C_SHOT` | Hand |
+| `AIM_RIFLE_CROUCH` | `BGMCROUCHAIM` | Base |
+| `AIM_RIFLE_CROUCH` | `BGMHANDGUN_C_SHOT` | Hand |
+| `SHOOT_RIFLE_CROUCH` | `BGMCROUCHAIM` | Base |
+| `SHOOT_RIFLE_CROUCH` | `BGMHANDGUN_C_SHOT` | Hand |
+| `END_RIFLE_CROUCH` | `BGMCROUCHAIM` | Base |
+| `END_RIFLE_CROUCH` | `BGMHANDGUN_C_SHOT` | Hand |
+| `FALLBACK_HIT_STAND` | `BGMHITFALLBACK` | Base |
+| `ROLLOVER` | `BGMROLLOVER` | Base |
+| `CLIMBUPROOF` | `BGMCLIMBROOF` | Base |
+| `FALLOFF` | `BGMFALL` | Base |
+| `GETUP_FROM_ROLLOVER` | `BGMPRONE` | Base |
+| `GETUP_FROM_ROLLOVER` | `BGMHANDGUN_PRONE` | Hand |
+| `CLIMBDOWNROOF` | `BGMCLIMBROOF` | Base |
+| `FALLFORWARD_ROOF` | `BGMFALLF` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `BGMHITSTAND` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `BGMHITSTAND` | Base |
+| `FALLBACK_HIT_DEATHTWITCHNB` | `BGMHITFALLBACK` | Base |
+| `FALLBACK_HIT_DEATHTWITCHB` | `BGMHITFALLBACK` | Base |
+| `GENERIC_HIT_DEATH` | `BGMHITSTAND` | Base |
+| `FALLBACK_HIT_DEATH` | `BGMHITFALLBACK` | Base |
+| `GENERIC_HIT_CROUCH` | `BGMHITCROUCH` | Base |
+| `STANDING_BURST` | `BGMSTANDAIM2` | Base |
+| `STANDING_BURST` | `BGMSTANDAIM` | Big male style |
+| `STANDING_BURST` | `BGMHANDGUN_S_SHOT` | Hand |
+| `STANDING_BURST` | `BGMWATER_N_AIM` | Water 1 |
+| `STANDING_BURST` | `BGMWATER_R_AIM` | Water 0 |
+| `STANDING_BURST` | `BGMSRAIMALT` | Big male style |
+| `STANDING_BURST_HIT` | `BGMHITHARD` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `BGMHITSTAND` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `BGMHITCROUCH` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `BGMHITSTAND` | Base |
+| `GENERIC_HIT_PRONE` | `BGMHITPRONE` | Base |
+| `PRONE_HIT_DEATH` | `BGMHITPRONE` | Base |
+| `PRONE_LAY_FROMHIT` | `BGMHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHNB` | `BGMHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHB` | `BGMHITPRONE` | Base |
+| `FLYBACK_HITDEATH_STOP` | `BGMHITHARD` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `BGMHITSTAND` | Base |
+| `FALLBACK_HITDEATH_STOP` | `BGMHITFALLBACK` | Base |
+| `PRONE_HITDEATH_STOP` | `BGMHITPRONE` | Base |
+| `FLYBACKHIT_STOP` | `BGMHITHARD` | Base |
+| `FALLBACKHIT_STOP` | `BGMHITFALLBACK` | Base |
+| `FALLOFF_STOP` | `BGMFALL` | Base |
+| `FALLOFF_FORWARD_STOP` | `BGMFALLF` | Base |
+| `STAND_FALLFORWARD_STOP` | `BGMHITSTAND` | Base |
+| `PRONE_LAYFROMHIT_STOP` | `BGMHITPRONE` | Base |
+| `HOPFENCE` | `BGMHOPFENCE` | Base |
+| `PUNCH_BREATH` | `BGMPUNCH` | Base |
+| `PUNCH` | `BGMPUNCH` | Base |
+| `NOTHING_STAND` | `BGMNOTHING_STD` | Base |
+| `JFK_HITDEATH` | `BGMDIE_JFK` | Base |
+| `JFK_HITDEATH_STOP` | `BGMDIE_JFK` | Base |
+| `JFK_HITDEATH_TWITCHB` | `BGMDIE_JFK` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `BGMSTANDAIM2` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `BGMSTANDAIM` | Big male style |
+| `FIRE_STAND_BURST_SPREAD` | `BGMHANDGUN_S_SHOT` | Hand |
+| `FIRE_STAND_BURST_SPREAD` | `BGMWATER_N_AIM` | Water 1 |
+| `FIRE_STAND_BURST_SPREAD` | `BGMWATER_R_AIM` | Water 0 |
+| `FIRE_STAND_BURST_SPREAD` | `BGMSRAIMALT` | Big male style |
+| `FALLOFF_DEATH` | `BGMFALL` | Base |
+| `FALLOFF_DEATH_STOP` | `BGMFALL` | Base |
+| `FALLOFF_TWITCHB` | `BGMFALL` | Base |
+| `FALLOFF_TWITCHNB` | `BGMFALL` | Base |
+| `FALLOFF_FORWARD_DEATH` | `BGMFALLF` | Base |
+| `FALLOFF_FORWARD_DEATH_STOP` | `BGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHB` | `BGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHNB` | `BGMFALLF` | Base |
+| `OPEN_DOOR` | `BGMOPEN` | Base |
+| `OPEN_STRUCT` | `BGMOPEN` | Base |
+| `PICKUP_ITEM` | `BGMPICKUP` | Base |
+| `DROP_ITEM` | `BGMPICKUP` | Base |
+| `SLICE` | `BGMSLICE` | Base |
+| `STAB` | `BGMSTAB` | Base |
+| `CROUCH_STAB` | `BGMCSTAB` | Base |
+| `START_AID` | `BGMMEDIC` | Base |
+| `GIVING_AID` | `BGMMEDIC` | Base |
+| `END_AID` | `BGMMEDIC` | Base |
+| `DODGE_ONE` | `BGMDODGE` | Base |
+| `READY_DUAL_STAND` | `BGMSTANDDWALAIM` | Base |
+| `READY_DUAL_STAND` | `BGMWATER_DBLSHT` | Water 1 |
+| `AIM_DUAL_STAND` | `BGMSTANDDWALAIM` | Base |
+| `AIM_DUAL_STAND` | `BGMWATER_DBLSHT` | Water 1 |
+| `SHOOT_DUAL_STAND` | `BGMSTANDDWALAIM` | Base |
+| `SHOOT_DUAL_STAND` | `BGMWATER_DBLSHT` | Water 1 |
+| `END_DUAL_STAND` | `BGMSTANDDWALAIM` | Base |
+| `END_DUAL_STAND` | `BGMWATER_DBLSHT` | Water 1 |
+| `RAISE_RIFLE` | `BGMRAISE` | Base |
+| `RAISE_RIFLE` | `BGMRAISE2` | Big male style |
+| `LOWER_RIFLE` | `BGMRAISE` | Base |
+| `LOWER_RIFLE` | `BGMRAISE2` | Big male style |
+| `BODYEXPLODING` | `BODYEXPLODE` | Base |
+| `THROW_ITEM` | `BGMTHROW` | Base |
+| `THROW_ITEM` | `BGMWATERTHROW` | Water 0 / Water 1 |
+| `LOB_ITEM` | `BGMLOB` | Base |
+| `LOB_ITEM` | `BGMWATERTHROW` | Water 0 / Water 1 |
+| `CROUCHED_BURST` | `BGMCROUCHAIM` | Base |
+| `CROUCHED_BURST` | `BGMHANDGUN_C_SHOT` | Hand |
+| `PRONE_BURST` | `BGMPRONE` | Base |
+| `PRONE_BURST` | `BGMHANDGUN_PRONE` | Hand |
+| `BIGBUY_FLEX` | `BGMFLEX` | Base |
+| `BIGBUY_STRECH` | `BGMSTRECH` | Base |
+| `BIGBUY_SHOEDUST` | `BGMSHOEDUST` | Base |
+| `BIGBUY_HEADTURN` | `BGMHEADTURN` | Base |
+| `GIVE_ITEM` | `BGMOPEN` | Base |
+| `WATER_HIT` | `BGMWATER_DIE` | Base |
+| `WATER_DIE` | `BGMWATER_DIE` | Base |
+| `WATER_DIE_STOP` | `BGMWATER_DIE` | Base |
+| `HELIDROP` | `BGMHELIDROP` | Base |
+| `END_OPEN_DOOR` | `BGMOPEN` | Base |
+| `END_OPEN_LOCKED_DOOR` | `BGMOPEN` | Base |
+| `KICK_DOOR` | `BGMKICKDOOR` | Base |
+| `CLOSE_DOOR` | `BGMOPEN` | Base |
+| `RIFLE_STAND_HIT` | `BGMRHIT` | Base |
+| `DEEP_WATER_TRED` | `BGMDEEPWATER_TRED` | Base |
+| `DEEP_WATER_SWIM` | `BGMDEEPWATER_SWIM` | Base |
+| `DEEP_WATER_HIT` | `BGMDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE` | `BGMDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOPPING` | `BGMWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOP` | `BGMWATER_DIE` | Base |
+| `LOW_TO_DEEP_WATER` | `BGMWATER_TRANS` | Base |
+| `DEEP_TO_LOW_WATER` | `BGMWATER_TRANS` | Base |
+| `GOTO_SLEEP` | `BGMSLEEP` | Base |
+| `SLEEPING` | `BGMSLEEP` | Base |
+| `WKAEUP_FROM_SLEEP` | `BGMSLEEP` | Base |
+| `FIRE_LOW_STAND` | `BGMSHOOT_LOW` | Base |
+| `FIRE_LOW_STAND` | `BGMPISTOLSHOOTLOW` | Hand |
+| `FIRE_BURST_LOW_STAND` | `BGMSHOOT_LOW` | Base |
+| `FIRE_BURST_LOW_STAND` | `BGMPISTOLSHOOTLOW` | Hand |
+| `STANDING_SHOOT_UNJAM` | `BGMSTANDAIM` | Base |
+| `STANDING_SHOOT_UNJAM` | `BGMHANDGUN_S_SHOT` | Hand |
+| `STANDING_SHOOT_UNJAM` | `BGMWATER_N_AIM` | Water 1 |
+| `STANDING_SHOOT_UNJAM` | `BGMWATER_R_AIM` | Water 0 |
+| `CROUCH_SHOOT_UNJAM` | `BGMCROUCHAIM` | Base |
+| `CROUCH_SHOOT_UNJAM` | `BGMHANDGUN_C_SHOT` | Hand |
+| `PRONE_SHOOT_UNJAM` | `BGMPRONE` | Base |
+| `PRONE_SHOOT_UNJAM` | `BGMHANDGUN_PRONE` | Hand |
+| `STANDING_SHOOT_DWEL_UNJAM` | `BGMSTANDDWALAIM` | Base |
+| `STANDING_SHOOT_LOW_UNJAM` | `BGMSHOOT_LOW` | Base |
+| `READY_DUAL_CROUCH` | `BGMCDBLSHOT` | Base |
+| `AIM_DUAL_CROUCH` | `BGMCDBLSHOT` | Base |
+| `SHOOT_DUAL_CROUCH` | `BGMCDBLSHOT` | Base |
+| `END_DUAL_CROUCH` | `BGMCDBLSHOT` | Base |
+| `CROUCH_SHOOT_DWEL_UNJAM` | `BGMCDBLSHOT` | Base |
+| `ADJACENT_GET_ITEM` | `BGMOPEN` | Base |
+| `CUTTING_FENCE` | `BGMMEDIC` | Base |
+| `FROM_INJURED_TRANSITION` | `BGMHURTTRANS` | Base |
+| `THROW_KNIFE` | `BGMTHROWKNIFE` | Base |
+| `KNIFE_BREATH` | `BGMBREATHKNIFE` | Base |
+| `KNIFE_GOTOBREATH` | `BGMBREATHKNIFE` | Base |
+| `KNIFE_ENDBREATH` | `BGMBREATHKNIFE` | Base |
+| `CATCH_STANDING` | `BGMOPEN` | Base |
+| `CATCH_CROUCHED` | `BGMMEDIC` | Base |
+| `PLANT_BOMB` | `BGMPICKUP` | Base |
+| `USE_REMOTE` | `BGMUSEREMOTE` | Base |
+| `START_COWER` | `BGMCOWER` | Base |
+| `COWERING` | `BGMCOWER` | Base |
+| `END_COWER` | `BGMCOWER` | Base |
+| `STEAL_ITEM` | `BGMOPEN` | Base |
+| `SHOOT_ROCKET` | `BGMROCKET` | Base |
+| `SHOOT_MORTAR` | `BGMMORTAR` | Base |
+| `SIDE_STEP` | `BGMSIDESTEP` | Base |
+| `WALK_BACKWARDS` | `BGMWALKING` | Base |
+| `WALK_BACKWARDS` | `BGMNOTHING_WALK` | Hand |
+| `WALK_BACKWARDS` | `BGMWALK2` | Big male style |
+| `BEGIN_OPENSTRUCT` | `BGMOPEN` | Base |
+| `END_OPENSTRUCT` | `BGMOPEN` | Base |
+| `END_OPENSTRUCT_LOCKED` | `BGMOPEN` | Base |
+| `PUNCH_LOW` | `BGMPUNCHLOW` | Base |
+| `PISTOL_SHOOT_LOW` | `BGMPISTOLSHOOTLOW` | Base |
+| `DECAPITATE` | `BGMCSTAB` | Base |
+| `BIGMERC_IDLE_NECK` | `BGMIDLENECK` | Base |
+| `BIGMERC_CROUCH_TRANS_INTO` | `BGMCROUCHTRANS` | Base |
+| `BIGMERC_CROUCH_TRANS_OUTOF` | `BGMCROUCHTRANS` | Base |
+| `GOTO_PATIENT` | `BGMHITPRONE` | Base |
+| `BEING_PATIENT` | `BGMHITPRONE` | Base |
+| `GOTO_DOCTOR` | `BGMMEDIC` | Base |
+| `BEING_DOCTOR` | `BGMMEDIC` | Base |
+| `END_DOCTOR` | `BGMMEDIC` | Base |
+| `GOTO_REPAIRMAN` | `BGMMEDIC` | Base |
+| `BEING_REPAIRMAN` | `BGMMEDIC` | Base |
+| `END_REPAIRMAN` | `BGMMEDIC` | Base |
+| `FALL_INTO_PIT` | `BGMFALL` | Base |
+| `RELOAD_ROBOT` | `BGMMEDIC` | Base |
+| `END_CATCH` | `BGMOPEN` | Base |
+| `END_CROUCH_CATCH` | `BGMMEDIC` | Base |
+| `AI_RADIO` | `BGMRADIO` | Base |
+| `AI_CR_RADIO` | `BGMCRRADIO` | Base |
+| `TAKE_BLOOD_FROM_CORPSE` | `BGMMEDIC` | Base |
+| `CHARIOTS_OF_FIRE` | `RGMBURN` | Base |
+| `AI_PULL_SWITCH` | `BGMOPEN` | Base |
+| `MERC_HURT_IDLE_ANIM` | `BGMHURTSTANDINGR` | Base |
+| `MERC_HURT_IDLE_ANIM` | `BGMHURTSTANDINGN` | Hand |
+| `END_HURT_WALKING` | `BGMHURTSTANDINGR` | Base |
+| `END_HURT_WALKING` | `BGMHURTSTANDINGN` | Hand |
+| `PASS_OBJECT` | `BGMOPEN` | Base |
+| `DROP_ADJACENT_OBJECT` | `BGMOPEN` | Base |
+| `READY_DUAL_PRONE` | `BGMDWPRONE` | Base |
+| `AIM_DUAL_PRONE` | `BGMDWPRONE` | Base |
+| `SHOOT_DUAL_PRONE` | `BGMDWPRONE` | Base |
+| `END_DUAL_PRONE` | `BGMDWPRONE` | Base |
+| `PRONE_SHOOT_DWEL_UNJAM` | `BGMDWPRONE` | Base |
+| `PICK_LOCK` | `BGMOPEN` | Base |
+| `OPEN_DOOR_CROUCHED` | `BGMMEDIC` | Base |
+| `BEGIN_OPENSTRUCT_CROUCHED` | `BGMMEDIC` | Base |
+| `CLOSE_DOOR_CROUCHED` | `BGMMEDIC` | Base |
+| `OPEN_STRUCT_CROUCHED` | `BGMMEDIC` | Base |
+| `END_OPEN_DOOR_CROUCHED` | `BGMMEDIC` | Base |
+| `END_OPENSTRUCT_CROUCHED` | `BGMMEDIC` | Base |
+| `END_OPEN_LOCKED_DOOR_CROUCHED` | `BGMMEDIC` | Base |
+| `END_OPENSTRUCT_LOCKED_CROUCHED` | `BGMMEDIC` | Base |
+| `DRUNK_IDLE` | `BGMDRUNK` | Base |
+| `DRUNK_IDLE` | `BGMPISTOLDRUNK` | Hand |
+| `CROWBAR_ATTACK` | `BGMCROWBAR` | Base |
+| `ATTACH_CAN_TO_STRING` | `BGMMEDIC` | Base |
+| `SWAT_BACKWARDS` | `BGMSNEAKING` | Base |
+| `JUMP_OVER_BLOCKING_PERSON` | `BGMJUMPOVER` | Base |
+| `REFUEL_VEHICLE` | `BGMMEDIC` | Base |
+| `LOCKPICK_CROUCHED` | `BGMMEDIC` | Base |
+| `THROW_ITEM_CROUCHED` | `BGMCRTHROW` | Base |
+| `BIGGUY_STONE` | `BGMWITHSTONE` | Base |
+| `SHOOT_ROCKET_CROUCHED` | `BGMCRROCKET` | Base |
+| `SWATTING_WK` | `BGMSWKNIFE` | Base |
+| `SWAT_BACKWARDS_WK` | `BGMSWKNIFE` | Base |
+| `SWAT_BACKWARDS_NOTHING` | `BGMNOTHING_SWAT` | Base |
+| `THROW_GRENADE_STANCE` | `BGMSTHRG` | Base |
+| `LOB_GRENADE_STANCE` | `BGMSLOBG` | Base |
+| `ROLL_PRONE_R` | `BGMROLL_PR` | Base |
+| `ROLL_PRONE_L` | `BGMROLL_PR` | Base |
+| `JUMPUPWALL` | `BGMWALLJUMP` | Base |
+| `JUMPDOWNWALL` | `BGMWALLJUMP` | Base |
+| `JUMPWINDOWS` | `BGMJUMPWINDOWS` | Base |
+| `THROW_KNIFE_SP_BM` | `BGMTHROWKNIFE2` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `BGMSIDESTEP_R_RDY` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `BGMSIDESTEP_P_RDY` | Hand |
+| `SIDE_STEP_WEAPON_RDY` | `BGMSIDESTEP_R_RDY2` | Big male style |
+| `SIDE_STEP_DUAL_RDY` | `BGMSIDESTEP_D_RDY` | Base |
+| `SIDE_STEP_CROUCH_RIFLE` | `BGMSIDESTEP_CROUCH_R_RDY` | Base |
+| `SIDE_STEP_CROUCH_PISTOL` | `BGMSIDESTEP_CROUCH_P_RDY` | Base |
+| `SIDE_STEP_CROUCH_DUAL` | `BGMSIDESTEP_CROUCH_D_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `BGMWALK_R_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `BGMWALK_P_RDY` | Hand |
+| `WALKING_WEAPON_RDY` | `BGMWALK_R_RDY2` | Big male style |
+| `WALKING_DUAL_RDY` | `BGMWALK_D_RDY` | Base |
+| `CROUCHEDMOVE_RIFLE_READY` | `BGMCROUCH_R_RDY` | Base |
+| `CROUCHEDMOVE_PISTOL_READY` | `BGMCROUCH_P_RDY` | Base |
+| `CROUCHEDMOVE_DUAL_READY` | `BGMCROUCH_D_RDY` | Base |
+| `START_AID_PRN` | `BGMMEDICPRN` | Base |
+| `GIVING_AID_PRN` | `BGMMEDICPRN` | Base |
+| `END_AID_PRN` | `BGMMEDICPRN` | Base |
+| `ADJACENT_GET_ITEM_CROUCHED` | `BGMMEDIC` | Base |
+| `STEAL_ITEM_CROUCHED` | `BGMMEDIC` | Base |
+| `BURST_DUAL_STAND` | `BGMSTANDDWALAIM` | Base |
+| `BURST_DUAL_STAND` | `BGMWATER_DBLSHT` | Water 1 |
+| `BURST_DUAL_CROUCH` | `BGMCDBLSHOT` | Base |
+| `BURST_DUAL_PRONE` | `BGMDWPRONE` | Base |
+| `READY_ALTERNATIVE_STAND` | `BGM_HIP_AIM` | Base |
+| `READY_ALTERNATIVE_STAND` | `BGM_WATER_HIP_AIM` | Water 0 |
+| `READY_ALTERNATIVE_STAND` | `BGMHIPAIMALT` | Big male style |
+| `READY_ALTERNATIVE_STAND` | `BGM_PFSHOT_AIM` | Hand |
+| `AIM_ALTERNATIVE_STAND` | `BGM_HIP_AIM` | Base |
+| `AIM_ALTERNATIVE_STAND` | `BGM_WATER_HIP_AIM` | Water 0 |
+| `AIM_ALTERNATIVE_STAND` | `BGMHIPAIMALT` | Big male style |
+| `AIM_ALTERNATIVE_STAND` | `BGM_PFSHOT_AIM` | Hand |
+| `SHOOT_ALTERNATIVE_STAND` | `BGM_HIP_AIM` | Base |
+| `SHOOT_ALTERNATIVE_STAND` | `BGM_WATER_HIP_AIM` | Water 0 |
+| `SHOOT_ALTERNATIVE_STAND` | `BGMHIPAIMALT` | Big male style |
+| `SHOOT_ALTERNATIVE_STAND` | `BGM_PFSHOT_AIM` | Hand |
+| `BURST_ALTERNATIVE_STAND` | `BGM_HIP_AIM` | Base |
+| `BURST_ALTERNATIVE_STAND` | `BGM_WATER_HIP_AIM` | Water 0 |
+| `BURST_ALTERNATIVE_STAND` | `BGMHIPAIMALT` | Big male style |
+| `BURST_ALTERNATIVE_STAND` | `BGM_PFSHOT_AIM` | Hand |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `BGMSHOOT_LOW` | Base |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `BGMPISTOLSHOOTLOW` | Hand |
+| `LOW_BURST_ALTERNATIVE_STAND` | `BGMSHOOT_LOW` | Base |
+| `LOW_BURST_ALTERNATIVE_STAND` | `BGMPISTOLSHOOTLOW` | Hand |
+| `UNREADY_ALTERNATIVE_STAND` | `BGM_HIP_AIM` | Base |
+| `UNREADY_ALTERNATIVE_STAND` | `BGM_WATER_HIP_AIM` | Water 0 |
+| `UNREADY_ALTERNATIVE_STAND` | `BGMHIPAIMALT` | Big male style |
+| `UNREADY_ALTERNATIVE_STAND` | `BGM_PFSHOT_AIM` | Hand |
+| `UNJAM_ALTERNATIVE_STAND` | `BGM_HIP_AIM` | Base |
+| `UNJAM_ALTERNATIVE_STAND` | `BGM_WATER_HIP_AIM` | Water 0 |
+| `UNJAM_ALTERNATIVE_STAND` | `BGMHIPAIMALT` | Big male style |
+| `UNJAM_ALTERNATIVE_STAND` | `BGM_PFSHOT_AIM` | Hand |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `BGMSHOOT_LOW` | Base |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `BGMPISTOLSHOOTLOW` | Hand |
+| `WALKING_ALTERNATIVE_RDY` | `BGMWALKING` | Base |
+| `WALKING_ALTERNATIVE_RDY` | `BGMWALK2` | Big male style |
+| `WALKING_ALTERNATIVE_RDY` | `BGMWALK_P_RDY` | Hand |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `BGMSIDESTEP` | Base |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `BGMSIDESTEP_P_RDY` | Hand |
+| `START_COWER_CROUCHED` | `BGMCOWER` | Base |
+| `END_COWER_CROUCHED` | `BGMCOWER` | Base |
+| `START_COWER_PRONE` | `BGM_COWER_PRONE` | Base |
+| `COWERING_PRONE` | `BGM_COWER_PRONE` | Base |
+| `END_COWER_PRONE` | `BGM_COWER_PRONE` | Base |
+| `BIGMERC_IDLE_NECK2` | `BGMIDLENECK2` | Base |
+| `FOCUSED_PUNCH` | `BGMPUNCH` | Base |
+| `FOCUSED_STAB` | `BGMSTAB` | Base |
+| `HTH_KICK` | `BGMKICKDOOR` | Base |
+| `FOCUSED_HTH_KICK` | `BGMKICKDOOR` | Base |
+| `LONG_JUMP` | `BGMJUMPOVER` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+| `BAYONET_STAB_STANDING_VS_STANDING` | `BGMBAYONET_S_S` | Base |
+| `BAYONET_STAB_STANDING_VS_PRONE` | `BGMBAYONET_S_P` | Base |
+
+## STOCKYMALE
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · GLB body type
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `RGMBASICWALKING` | Base |
+| `WALKING` | `RGMNOTHING_WALK` | Hand |
+| `WALKING` | `RGMWATER_R_WALK` | Water 0 |
+| `WALKING` | `RGMWATER_N_WALK` | Water 1 |
+| `WALKING` | `RGMHURTWALKINGN` | Injured N |
+| `WALKING` | `RGMHURTWALKINGR` | Injured R |
+| `STANDING` | `RGMSTANDING` | Base |
+| `STANDING` | `RGMNOTHING_STD` | Empty stand |
+| `STANDING` | `RGMWATER_R_STD` | Water 0 |
+| `STANDING` | `RGMWATER_N_STD` | Water 1 |
+| `STANDING` | `RGMPISTOLBREATH` | Hand |
+| `STANDING` | `RGMDBLBREATH` | Dual stand |
+| `KNEEL_DOWN` | `RGMCROUCHING` | Base |
+| `KNEEL_DOWN` | `RGMNOTHING_CROUCH` | Hand |
+| `CROUCHING` | `RGMCROUCHING` | Base |
+| `CROUCHING` | `RGMNOTHING_CROUCH` | Hand |
+| `KNEEL_UP` | `RGMCROUCHING` | Base |
+| `KNEEL_UP` | `RGMNOTHING_CROUCH` | Hand |
+| `SWATTING` | `RGMSNEAKING` | Base |
+| `SWATTING` | `RGMNOTHING_SWAT` | Hand |
+| `RUNNING` | `RGMRUNNING` | Base |
+| `RUNNING` | `RGMNOTHING_RUN` | Hand |
+| `RUNNING` | `RGMWATER_R_WALK` | Water 0 |
+| `RUNNING` | `RGMWATER_N_WALK` | Water 1 |
+| `RUNNING` | `RGMPISTOL_RUN` | Pistol run |
+| `PRONE_DOWN` | `RGMPRONE` | Base |
+| `PRONE_DOWN` | `RGMHANDGUN_PRONE` | Hand |
+| `CRAWLING` | `RGMPRONE` | Base |
+| `CRAWLING` | `RGMHANDGUN_PRONE` | Hand |
+| `PRONE_UP` | `RGMPRONE` | Base |
+| `PRONE_UP` | `RGMHANDGUN_PRONE` | Hand |
+| `PRONE` | `RGMPRONE` | Base |
+| `PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `READY_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `READY_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `READY_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `READY_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `AIM_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `AIM_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `AIM_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `AIM_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `SHOOT_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `SHOOT_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `SHOOT_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `SHOOT_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `END_RIFLE_STAND` | `RGMSTANDAIM` | Base |
+| `END_RIFLE_STAND` | `RGMHANDGUN_S_SHOT` | Hand |
+| `END_RIFLE_STAND` | `RGMWATER_N_AIM` | Water 1 |
+| `END_RIFLE_STAND` | `RGMWATER_R_AIM` | Water 0 |
+| `START_SWAT` | `RGMSNEAKING` | Base |
+| `START_SWAT` | `RGMNOTHING_SWAT` | Hand |
+| `END_SWAT` | `RGMSNEAKING` | Base |
+| `END_SWAT` | `RGMNOTHING_SWAT` | Hand |
+| `FLYBACK_HIT` | `RGMHITHARD` | Base |
+| `READY_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `READY_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `AIM_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `AIM_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `SHOOT_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `SHOOT_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `END_RIFLE_PRONE` | `RGMPRONE` | Base |
+| `END_RIFLE_PRONE` | `RGMHANDGUN_PRONE` | Hand |
+| `FALLBACK_DEATHTWICH` | `RGMHITHARD` | Base |
+| `GENERIC_HIT_STAND` | `RGMHITSTAND` | Base |
+| `FLYBACK_HIT_BLOOD_STAND` | `RGMHITHARDBLOOD` | Base |
+| `FLYBACK_HIT_DEATH` | `RGMHITHARD` | Base |
+| `READY_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `READY_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `AIM_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `AIM_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `SHOOT_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `SHOOT_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `END_RIFLE_CROUCH` | `RGMCROUCHAIM` | Base |
+| `END_RIFLE_CROUCH` | `RGMHANDGUN_C_SHOT` | Hand |
+| `FALLBACK_HIT_STAND` | `RGMHITFALLBACK` | Base |
+| `ROLLOVER` | `RGMROLLOVER` | Base |
+| `CLIMBUPROOF` | `RGMCLIMBROOF` | Base |
+| `FALLOFF` | `RGMFALL` | Base |
+| `GETUP_FROM_ROLLOVER` | `RGMPRONE` | Base |
+| `GETUP_FROM_ROLLOVER` | `RGMHANDGUN_PRONE` | Hand |
+| `CLIMBDOWNROOF` | `RGMCLIMBROOF` | Base |
+| `FALLFORWARD_ROOF` | `RGMFALLF` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `RGMHITSTAND` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `RGMHITSTAND` | Base |
+| `FALLBACK_HIT_DEATHTWITCHNB` | `RGMHITFALLBACK` | Base |
+| `FALLBACK_HIT_DEATHTWITCHB` | `RGMHITFALLBACK` | Base |
+| `GENERIC_HIT_DEATH` | `RGMHITSTAND` | Base |
+| `FALLBACK_HIT_DEATH` | `RGMHITFALLBACK` | Base |
+| `GENERIC_HIT_CROUCH` | `RGMHITCROUCH` | Base |
+| `STANDING_BURST` | `RGMSTANDAIM` | Base |
+| `STANDING_BURST` | `RGMHANDGUN_S_SHOT` | Hand |
+| `STANDING_BURST` | `RGMWATER_N_AIM` | Water 1 |
+| `STANDING_BURST` | `RGMWATER_R_AIM` | Water 0 |
+| `STANDING_BURST_HIT` | `RGMHITHARD` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `RGMHITSTAND` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `RGMHITCROUCH` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `RGMHITSTAND` | Base |
+| `GENERIC_HIT_PRONE` | `RGMHITPRONE` | Base |
+| `PRONE_HIT_DEATH` | `RGMHITPRONE` | Base |
+| `PRONE_LAY_FROMHIT` | `RGMHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHNB` | `RGMHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHB` | `RGMHITPRONE` | Base |
+| `FLYBACK_HITDEATH_STOP` | `RGMHITHARD` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `RGMHITSTAND` | Base |
+| `FALLBACK_HITDEATH_STOP` | `RGMHITFALLBACK` | Base |
+| `PRONE_HITDEATH_STOP` | `RGMHITPRONE` | Base |
+| `FLYBACKHIT_STOP` | `RGMHITHARD` | Base |
+| `FALLBACKHIT_STOP` | `RGMHITFALLBACK` | Base |
+| `FALLOFF_STOP` | `RGMFALL` | Base |
+| `FALLOFF_FORWARD_STOP` | `RGMFALLF` | Base |
+| `STAND_FALLFORWARD_STOP` | `RGMHITSTAND` | Base |
+| `PRONE_LAYFROMHIT_STOP` | `RGMHITPRONE` | Base |
+| `HOPFENCE` | `RGMHOPFENCE` | Base |
+| `PUNCH_BREATH` | `RGMPUNCH` | Base |
+| `PUNCH` | `RGMPUNCH` | Base |
+| `NOTHING_STAND` | `RGMNOTHING_STD` | Base |
+| `JFK_HITDEATH` | `RGMDIE_JFK` | Base |
+| `JFK_HITDEATH_STOP` | `RGMDIE_JFK` | Base |
+| `JFK_HITDEATH_TWITCHB` | `RGMDIE_JFK` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `RGMSTANDAIM` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `RGMHANDGUN_S_SHOT` | Hand |
+| `FIRE_STAND_BURST_SPREAD` | `RGMWATER_N_AIM` | Water 1 |
+| `FIRE_STAND_BURST_SPREAD` | `RGMWATER_R_AIM` | Water 0 |
+| `FALLOFF_DEATH` | `RGMFALL` | Base |
+| `FALLOFF_DEATH_STOP` | `RGMFALL` | Base |
+| `FALLOFF_TWITCHB` | `RGMFALL` | Base |
+| `FALLOFF_TWITCHNB` | `RGMFALL` | Base |
+| `FALLOFF_FORWARD_DEATH` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_DEATH_STOP` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHB` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHNB` | `RGMFALLF` | Base |
+| `OPEN_DOOR` | `RGMOPEN` | Base |
+| `OPEN_STRUCT` | `RGMOPEN` | Base |
+| `PICKUP_ITEM` | `RGMPICKUP` | Base |
+| `DROP_ITEM` | `RGMPICKUP` | Base |
+| `SLICE` | `RGMSLICE` | Base |
+| `STAB` | `RGMSTAB` | Base |
+| `CROUCH_STAB` | `RGMCSTAB` | Base |
+| `START_AID` | `RGMMEDIC` | Base |
+| `GIVING_AID` | `RGMMEDIC` | Base |
+| `END_AID` | `RGMMEDIC` | Base |
+| `DODGE_ONE` | `RGMDODGE` | Base |
+| `READY_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `READY_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `AIM_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `AIM_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `SHOOT_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `SHOOT_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `END_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `END_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `RAISE_RIFLE` | `RGMRAISE` | Base |
+| `LOWER_RIFLE` | `RGMRAISE` | Base |
+| `BODYEXPLODING` | `BODYEXPLODE` | Base |
+| `THROW_ITEM` | `RGMTHROW` | Base |
+| `THROW_ITEM` | `RGMWATERTHROW` | Water 0 / Water 1 |
+| `LOB_ITEM` | `RGMLOB` | Base |
+| `LOB_ITEM` | `RGMWATERTHROW` | Water 0 / Water 1 |
+| `CROUCHED_BURST` | `RGMCROUCHAIM` | Base |
+| `CROUCHED_BURST` | `RGMHANDGUN_C_SHOT` | Hand |
+| `PRONE_BURST` | `RGMPRONE` | Base |
+| `PRONE_BURST` | `RGMHANDGUN_PRONE` | Hand |
+| `GIVE_ITEM` | `RGMOPEN` | Base |
+| `WATER_HIT` | `RGMWATER_DIE` | Base |
+| `WATER_DIE` | `RGMWATER_DIE` | Base |
+| `WATER_DIE_STOP` | `RGMWATER_DIE` | Base |
+| `HELIDROP` | `RGMHELIDROP` | Base |
+| `FEM_LOOK` | `RGM_LOOK` | Base |
+| `REG_SQUISH` | `RGM_SQUISH` | Base |
+| `REG_PULL` | `RGM_PULL` | Base |
+| `REG_SPIT` | `RGM_SPIT` | Base |
+| `NINJA_GOTOBREATH` | `RGMLOWKICK` | Base |
+| `NINJA_BREATH` | `RGMLOWKICK` | Base |
+| `NINJA_LOWKICK` | `RGMLOWKICK` | Base |
+| `NINJA_PUNCH` | `RGMNPUNCH` | Base |
+| `NINJA_SPINKICK` | `RGMSPINKICK` | Base |
+| `END_OPEN_DOOR` | `RGMOPEN` | Base |
+| `END_OPEN_LOCKED_DOOR` | `RGMOPEN` | Base |
+| `KICK_DOOR` | `RGMKICKDOOR` | Base |
+| `CLOSE_DOOR` | `RGMOPEN` | Base |
+| `RIFLE_STAND_HIT` | `RGMRHIT` | Base |
+| `DEEP_WATER_TRED` | `RGMDEEPWATER_TRED` | Base |
+| `DEEP_WATER_SWIM` | `RGMDEEPWATER_SWIM` | Base |
+| `DEEP_WATER_HIT` | `RGMDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE` | `RGMDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOPPING` | `RGMWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOP` | `RGMWATER_DIE` | Base |
+| `LOW_TO_DEEP_WATER` | `RGMWATER_TRANS` | Base |
+| `DEEP_TO_LOW_WATER` | `RGMWATER_TRANS` | Base |
+| `GOTO_SLEEP` | `RGMSLEEP` | Base |
+| `SLEEPING` | `RGMSLEEP` | Base |
+| `WKAEUP_FROM_SLEEP` | `RGMSLEEP` | Base |
+| `FIRE_LOW_STAND` | `RGMSHOOT_LOW` | Base |
+| `FIRE_LOW_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `FIRE_BURST_LOW_STAND` | `RGMSHOOT_LOW` | Base |
+| `FIRE_BURST_LOW_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `STANDING_SHOOT_UNJAM` | `RGMSTANDAIM` | Base |
+| `STANDING_SHOOT_UNJAM` | `RGMHANDGUN_S_SHOT` | Hand |
+| `STANDING_SHOOT_UNJAM` | `RGMWATER_N_AIM` | Water 1 |
+| `STANDING_SHOOT_UNJAM` | `RGMWATER_R_AIM` | Water 0 |
+| `CROUCH_SHOOT_UNJAM` | `RGMCROUCHAIM` | Base |
+| `CROUCH_SHOOT_UNJAM` | `RGMHANDGUN_C_SHOT` | Hand |
+| `PRONE_SHOOT_UNJAM` | `RGMPRONE` | Base |
+| `PRONE_SHOOT_UNJAM` | `RGMHANDGUN_PRONE` | Hand |
+| `STANDING_SHOOT_DWEL_UNJAM` | `RGMSTANDDWALAIM` | Base |
+| `STANDING_SHOOT_LOW_UNJAM` | `RGMSHOOT_LOW` | Base |
+| `READY_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `AIM_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `SHOOT_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `END_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `CROUCH_SHOOT_DWEL_UNJAM` | `RGMCDBLSHOT` | Base |
+| `ADJACENT_GET_ITEM` | `RGMOPEN` | Base |
+| `CUTTING_FENCE` | `RGMMEDIC` | Base |
+| `FROM_INJURED_TRANSITION` | `RGMHURTTRANS` | Base |
+| `THROW_KNIFE` | `RGMTHROWKNIFE` | Base |
+| `KNIFE_BREATH` | `RGMBREATHKNIFE` | Base |
+| `KNIFE_GOTOBREATH` | `RGMBREATHKNIFE` | Base |
+| `KNIFE_ENDBREATH` | `RGMBREATHKNIFE` | Base |
+| `CATCH_STANDING` | `RGMOPEN` | Base |
+| `CATCH_CROUCHED` | `RGMMEDIC` | Base |
+| `PLANT_BOMB` | `RGMPICKUP` | Base |
+| `USE_REMOTE` | `RGMUSEREMOTE` | Base |
+| `START_COWER` | `RGMCOWER` | Base |
+| `COWERING` | `RGMCOWER` | Base |
+| `END_COWER` | `RGMCOWER` | Base |
+| `STEAL_ITEM` | `RGMOPEN` | Base |
+| `SHOOT_ROCKET` | `RGMROCKET` | Base |
+| `SHOOT_MORTAR` | `RGMMORTAR` | Base |
+| `SIDE_STEP` | `RGMSIDESTEP` | Base |
+| `WALK_BACKWARDS` | `RGMBASICWALKING` | Base |
+| `WALK_BACKWARDS` | `RGMNOTHING_WALK` | Hand |
+| `BEGIN_OPENSTRUCT` | `RGMOPEN` | Base |
+| `END_OPENSTRUCT` | `RGMOPEN` | Base |
+| `END_OPENSTRUCT_LOCKED` | `RGMOPEN` | Base |
+| `PUNCH_LOW` | `RGMPUNCHLOW` | Base |
+| `PISTOL_SHOOT_LOW` | `RGMPISTOLSHOOTLOW` | Base |
+| `DECAPITATE` | `RGMCSTAB` | Base |
+| `GOTO_PATIENT` | `RGMHITPRONE` | Base |
+| `BEING_PATIENT` | `RGMHITPRONE` | Base |
+| `GOTO_DOCTOR` | `RGMMEDIC` | Base |
+| `BEING_DOCTOR` | `RGMMEDIC` | Base |
+| `END_DOCTOR` | `RGMMEDIC` | Base |
+| `GOTO_REPAIRMAN` | `RGMMEDIC` | Base |
+| `BEING_REPAIRMAN` | `RGMMEDIC` | Base |
+| `END_REPAIRMAN` | `RGMMEDIC` | Base |
+| `FALL_INTO_PIT` | `RGMFALL` | Base |
+| `RELOAD_ROBOT` | `RGMMEDIC` | Base |
+| `END_CATCH` | `RGMOPEN` | Base |
+| `END_CROUCH_CATCH` | `RGMMEDIC` | Base |
+| `AI_RADIO` | `RGMRADIO` | Base |
+| `AI_CR_RADIO` | `RGMCRRADIO` | Base |
+| `SLAP_HIT` | `RGMHITSTAND` | Base |
+| `TAKE_BLOOD_FROM_CORPSE` | `RGMMEDIC` | Base |
+| `CHARIOTS_OF_FIRE` | `RGMBURN` | Base |
+| `AI_PULL_SWITCH` | `RGMOPEN` | Base |
+| `MERC_HURT_IDLE_ANIM` | `RGMHURTSTANDINGR` | Base |
+| `MERC_HURT_IDLE_ANIM` | `RGMHURTSTANDINGN` | Hand |
+| `END_HURT_WALKING` | `RGMHURTSTANDINGR` | Base |
+| `END_HURT_WALKING` | `RGMHURTSTANDINGN` | Hand |
+| `PASS_OBJECT` | `RGMOPEN` | Base |
+| `DROP_ADJACENT_OBJECT` | `RGMOPEN` | Base |
+| `READY_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `AIM_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `SHOOT_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `END_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `PRONE_SHOOT_DWEL_UNJAM` | `RGMDWPRONE` | Base |
+| `PICK_LOCK` | `RGMOPEN` | Base |
+| `OPEN_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `BEGIN_OPENSTRUCT_CROUCHED` | `RGMMEDIC` | Base |
+| `CLOSE_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `OPEN_STRUCT_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPEN_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPENSTRUCT_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPEN_LOCKED_DOOR_CROUCHED` | `RGMMEDIC` | Base |
+| `END_OPENSTRUCT_LOCKED_CROUCHED` | `RGMMEDIC` | Base |
+| `DRUNK_IDLE` | `RGMDRUNK` | Base |
+| `DRUNK_IDLE` | `RGMPISTOLDRUNK` | Hand |
+| `CROWBAR_ATTACK` | `RGMCROWBAR` | Base |
+| `ATTACH_CAN_TO_STRING` | `RGMMEDIC` | Base |
+| `SWAT_BACKWARDS` | `RGMSNEAKING` | Base |
+| `JUMP_OVER_BLOCKING_PERSON` | `RGMJUMPOVER` | Base |
+| `REFUEL_VEHICLE` | `RGMMEDIC` | Base |
+| `LOCKPICK_CROUCHED` | `RGMMEDIC` | Base |
+| `THROW_ITEM_CROUCHED` | `RGMCRTHROW` | Base |
+| `SHOOT_ROCKET_CROUCHED` | `RGMCRROCKET` | Base |
+| `SWATTING_WK` | `RGMSWKNIFE` | Base |
+| `SWAT_BACKWARDS_WK` | `RGMSWKNIFE` | Base |
+| `SWAT_BACKWARDS_NOTHING` | `RGMNOTHING_SWAT` | Base |
+| `THROW_GRENADE_STANCE` | `RGMSTHRG` | Base |
+| `LOB_GRENADE_STANCE` | `RGMSLOBG` | Base |
+| `ROLL_PRONE_R` | `RGMROLL_PR` | Base |
+| `ROLL_PRONE_L` | `RGMROLL_PR` | Base |
+| `JUMPUPWALL` | `RGMWALLJUMP` | Base |
+| `JUMPDOWNWALL` | `RGMWALLJUMP` | Base |
+| `JUMPWINDOWS` | `RGMJUMPWINDOWS` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `RGMSIDESTEP_R_RDY` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `RGMSIDESTEP_P_RDY` | Hand |
+| `SIDE_STEP_DUAL_RDY` | `RGMSIDESTEP_D_RDY` | Base |
+| `SIDE_STEP_CROUCH_RIFLE` | `RGMSIDESTEP_CROUCH_R_RDY` | Base |
+| `SIDE_STEP_CROUCH_PISTOL` | `RGMSIDESTEP_CROUCH_P_RDY` | Base |
+| `SIDE_STEP_CROUCH_DUAL` | `RGMSIDESTEP_CROUCH_D_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `RGMWALK_R_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `RGMWALK_P_RDY` | Hand |
+| `WALKING_DUAL_RDY` | `RGMWALK_D_RDY` | Base |
+| `CROUCHEDMOVE_RIFLE_READY` | `RGMCROUCH_R_RDY` | Base |
+| `CROUCHEDMOVE_PISTOL_READY` | `RGMCROUCH_P_RDY` | Base |
+| `CROUCHEDMOVE_DUAL_READY` | `RGMCROUCH_D_RDY` | Base |
+| `START_AID_PRN` | `RGMMEDICPRN` | Base |
+| `GIVING_AID_PRN` | `RGMMEDICPRN` | Base |
+| `END_AID_PRN` | `RGMMEDICPRN` | Base |
+| `ADJACENT_GET_ITEM_CROUCHED` | `RGMMEDIC` | Base |
+| `STEAL_ITEM_CROUCHED` | `RGMMEDIC` | Base |
+| `BURST_DUAL_STAND` | `RGMSTANDDWALAIM` | Base |
+| `BURST_DUAL_STAND` | `RGMWATER_DBLSHT` | Water 1 |
+| `BURST_DUAL_CROUCH` | `RGMCDBLSHOT` | Base |
+| `BURST_DUAL_PRONE` | `RGMDWPRONE` | Base |
+| `READY_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `READY_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `READY_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `AIM_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `AIM_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `AIM_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `SHOOT_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `SHOOT_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `SHOOT_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `BURST_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `BURST_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `BURST_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `RGM_HIP_LOW` | Base |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `LOW_BURST_ALTERNATIVE_STAND` | `RGM_HIP_LOW` | Base |
+| `LOW_BURST_ALTERNATIVE_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `UNREADY_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `UNREADY_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `UNREADY_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `UNJAM_ALTERNATIVE_STAND` | `RGM_HIP_AIM` | Base |
+| `UNJAM_ALTERNATIVE_STAND` | `RGM_WATER_HIP_AIM` | Water 0 |
+| `UNJAM_ALTERNATIVE_STAND` | `RGM_PFSHOT_AIM` | Hand |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `RGM_HIP_LOW` | Base |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `RGMPISTOLSHOOTLOW` | Hand |
+| `WALKING_ALTERNATIVE_RDY` | `RGMBASICWALKING` | Base |
+| `WALKING_ALTERNATIVE_RDY` | `RGMWALK_P_RDY` | Hand |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `RGMSIDESTEP` | Base |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `RGMSIDESTEP_P_RDY` | Hand |
+| `START_COWER_CROUCHED` | `RGMCOWER` | Base |
+| `END_COWER_CROUCHED` | `RGMCOWER` | Base |
+| `START_COWER_PRONE` | `RGM_COWER_PRONE` | Base |
+| `COWERING_PRONE` | `RGM_COWER_PRONE` | Base |
+| `END_COWER_PRONE` | `RGM_COWER_PRONE` | Base |
+| `FOCUSED_PUNCH` | `RGMPUNCH` | Base |
+| `FOCUSED_STAB` | `RGMSTAB` | Base |
+| `HTH_KICK` | `RGMKICKDOOR` | Base |
+| `FOCUSED_HTH_KICK` | `RGMKICKDOOR` | Base |
+| `LONG_JUMP` | `RGMJUMPOVER` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+| `BAYONET_STAB_STANDING_VS_STANDING` | `RGMBAYONET_S_S` | Base |
+| `BAYONET_STAB_STANDING_VS_PRONE` | `RGMBAYONET_S_P` | Base |
+
+## REGFEMALE
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · GLB body type
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `RGFWALKING` | Base |
+| `WALKING` | `RGFNOTHING_WALK` | Hand |
+| `WALKING` | `RGFWATER_R_WALK` | Water 0 |
+| `WALKING` | `RGFWATER_N_WALK` | Water 1 |
+| `WALKING` | `RGFHURTWALKINGN` | Injured N |
+| `WALKING` | `RGFHURTWALKINGR` | Injured R |
+| `STANDING` | `RGFSTANDING` | Base |
+| `STANDING` | `RGFNOTHING_STD` | Empty stand |
+| `STANDING` | `RGFWATER_R_STD` | Water 0 |
+| `STANDING` | `RGFWATER_N_STD` | Water 1 |
+| `STANDING` | `RGFPISTOLBREATH` | Hand |
+| `STANDING` | `RGFDBLBREATH` | Dual stand |
+| `KNEEL_DOWN` | `RGFCROUCHING` | Base |
+| `KNEEL_DOWN` | `RGFNOTHING_CROUCH` | Hand |
+| `CROUCHING` | `RGFCROUCHING` | Base |
+| `CROUCHING` | `RGFNOTHING_CROUCH` | Hand |
+| `KNEEL_UP` | `RGFCROUCHING` | Base |
+| `KNEEL_UP` | `RGFNOTHING_CROUCH` | Hand |
+| `SWATTING` | `RGFSNEAKING` | Base |
+| `SWATTING` | `RGFNOTHING_SWAT` | Hand |
+| `RUNNING` | `RGFRUNNING` | Base |
+| `RUNNING` | `RGFNOTHING_RUN` | Hand |
+| `RUNNING` | `RGFWATER_R_WALK` | Water 0 |
+| `RUNNING` | `RGFWATER_N_WALK` | Water 1 |
+| `RUNNING` | `RGFPISTOL_RUN` | Pistol run |
+| `PRONE_DOWN` | `RGFPRONE` | Base |
+| `PRONE_DOWN` | `RGFHANDGUN_PRONE` | Hand |
+| `CRAWLING` | `RGFPRONE` | Base |
+| `CRAWLING` | `RGFHANDGUN_PRONE` | Hand |
+| `PRONE_UP` | `RGFPRONE` | Base |
+| `PRONE_UP` | `RGFHANDGUN_PRONE` | Hand |
+| `PRONE` | `RGFPRONE` | Base |
+| `PRONE` | `RGFHANDGUN_PRONE` | Hand |
+| `READY_RIFLE_STAND` | `RGFSTANDAIM` | Base |
+| `READY_RIFLE_STAND` | `RGFHANDGUN_S_SHOT` | Hand |
+| `READY_RIFLE_STAND` | `RGFWATER_N_AIM` | Water 1 |
+| `READY_RIFLE_STAND` | `RGFWATER_R_AIM` | Water 0 |
+| `AIM_RIFLE_STAND` | `RGFSTANDAIM` | Base |
+| `AIM_RIFLE_STAND` | `RGFHANDGUN_S_SHOT` | Hand |
+| `AIM_RIFLE_STAND` | `RGFWATER_N_AIM` | Water 1 |
+| `AIM_RIFLE_STAND` | `RGFWATER_R_AIM` | Water 0 |
+| `SHOOT_RIFLE_STAND` | `RGFSTANDAIM` | Base |
+| `SHOOT_RIFLE_STAND` | `RGFHANDGUN_S_SHOT` | Hand |
+| `SHOOT_RIFLE_STAND` | `RGFWATER_N_AIM` | Water 1 |
+| `SHOOT_RIFLE_STAND` | `RGFWATER_R_AIM` | Water 0 |
+| `END_RIFLE_STAND` | `RGFSTANDAIM` | Base |
+| `END_RIFLE_STAND` | `RGFHANDGUN_S_SHOT` | Hand |
+| `END_RIFLE_STAND` | `RGFWATER_N_AIM` | Water 1 |
+| `END_RIFLE_STAND` | `RGFWATER_R_AIM` | Water 0 |
+| `START_SWAT` | `RGFSNEAKING` | Base |
+| `START_SWAT` | `RGFNOTHING_SWAT` | Hand |
+| `END_SWAT` | `RGFSNEAKING` | Base |
+| `END_SWAT` | `RGFNOTHING_SWAT` | Hand |
+| `FLYBACK_HIT` | `RGFHITHARD` | Base |
+| `READY_RIFLE_PRONE` | `RGFPRONE` | Base |
+| `READY_RIFLE_PRONE` | `RGFHANDGUN_PRONE` | Hand |
+| `AIM_RIFLE_PRONE` | `RGFPRONE` | Base |
+| `AIM_RIFLE_PRONE` | `RGFHANDGUN_PRONE` | Hand |
+| `SHOOT_RIFLE_PRONE` | `RGFPRONE` | Base |
+| `SHOOT_RIFLE_PRONE` | `RGFHANDGUN_PRONE` | Hand |
+| `END_RIFLE_PRONE` | `RGFPRONE` | Base |
+| `END_RIFLE_PRONE` | `RGFHANDGUN_PRONE` | Hand |
+| `FALLBACK_DEATHTWICH` | `RGFHITHARD` | Base |
+| `GENERIC_HIT_STAND` | `RGFHITSTAND` | Base |
+| `FLYBACK_HIT_BLOOD_STAND` | `RGFHITHARDBLOOD` | Base |
+| `FLYBACK_HIT_DEATH` | `RGFHITHARD` | Base |
+| `READY_RIFLE_CROUCH` | `RGFCROUCHAIM` | Base |
+| `READY_RIFLE_CROUCH` | `RGFHANDGUN_C_SHOT` | Hand |
+| `AIM_RIFLE_CROUCH` | `RGFCROUCHAIM` | Base |
+| `AIM_RIFLE_CROUCH` | `RGFHANDGUN_C_SHOT` | Hand |
+| `SHOOT_RIFLE_CROUCH` | `RGFCROUCHAIM` | Base |
+| `SHOOT_RIFLE_CROUCH` | `RGFHANDGUN_C_SHOT` | Hand |
+| `END_RIFLE_CROUCH` | `RGFCROUCHAIM` | Base |
+| `END_RIFLE_CROUCH` | `RGFHANDGUN_C_SHOT` | Hand |
+| `FALLBACK_HIT_STAND` | `RGFHITFALLBACK` | Base |
+| `ROLLOVER` | `RGFROLLOVER` | Base |
+| `CLIMBUPROOF` | `RGFCLIMBROOF` | Base |
+| `FALLOFF` | `RGFFALL` | Base |
+| `GETUP_FROM_ROLLOVER` | `RGFPRONE` | Base |
+| `GETUP_FROM_ROLLOVER` | `RGFHANDGUN_PRONE` | Hand |
+| `CLIMBDOWNROOF` | `RGFCLIMBROOF` | Base |
+| `FALLFORWARD_ROOF` | `RGFFALLF` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `RGFHITSTAND` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `RGFHITSTAND` | Base |
+| `FALLBACK_HIT_DEATHTWITCHNB` | `RGFHITFALLBACK` | Base |
+| `FALLBACK_HIT_DEATHTWITCHB` | `RGFHITFALLBACK` | Base |
+| `GENERIC_HIT_DEATH` | `RGFHITSTAND` | Base |
+| `FALLBACK_HIT_DEATH` | `RGFHITFALLBACK` | Base |
+| `GENERIC_HIT_CROUCH` | `RGFHITCROUCH` | Base |
+| `STANDING_BURST` | `RGFSTANDAIM` | Base |
+| `STANDING_BURST` | `RGFHANDGUN_S_SHOT` | Hand |
+| `STANDING_BURST` | `RGFWATER_N_AIM` | Water 1 |
+| `STANDING_BURST` | `RGFWATER_R_AIM` | Water 0 |
+| `STANDING_BURST_HIT` | `RGFHITHARD` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `RGFHITSTAND` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `RGFHITCROUCH` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `RGFHITSTAND` | Base |
+| `GENERIC_HIT_PRONE` | `RGFHITPRONE` | Base |
+| `PRONE_HIT_DEATH` | `RGFHITPRONE` | Base |
+| `PRONE_LAY_FROMHIT` | `RGFHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHNB` | `RGFHITPRONE` | Base |
+| `PRONE_HIT_DEATHTWITCHB` | `RGFHITPRONE` | Base |
+| `FLYBACK_HITDEATH_STOP` | `RGFHITHARD` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `RGFHITSTAND` | Base |
+| `FALLBACK_HITDEATH_STOP` | `RGFHITFALLBACK` | Base |
+| `PRONE_HITDEATH_STOP` | `RGFHITPRONE` | Base |
+| `FLYBACKHIT_STOP` | `RGFHITHARD` | Base |
+| `FALLBACKHIT_STOP` | `RGFHITFALLBACK` | Base |
+| `FALLOFF_STOP` | `RGFFALL` | Base |
+| `FALLOFF_FORWARD_STOP` | `RGFFALLF` | Base |
+| `STAND_FALLFORWARD_STOP` | `RGFHITSTAND` | Base |
+| `PRONE_LAYFROMHIT_STOP` | `RGFHITPRONE` | Base |
+| `HOPFENCE` | `RGFHOPFENCE` | Base |
+| `PUNCH_BREATH` | `RGFPUNCH` | Base |
+| `PUNCH` | `RGFPUNCH` | Base |
+| `NOTHING_STAND` | `RGFNOTHING_STD` | Base |
+| `JFK_HITDEATH` | `RGFDIE_JFK` | Base |
+| `JFK_HITDEATH_STOP` | `RGFDIE_JFK` | Base |
+| `JFK_HITDEATH_TWITCHB` | `RGFDIE_JFK` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `RGFSTANDAIM` | Base |
+| `FIRE_STAND_BURST_SPREAD` | `RGFHANDGUN_S_SHOT` | Hand |
+| `FIRE_STAND_BURST_SPREAD` | `RGFWATER_N_AIM` | Water 1 |
+| `FIRE_STAND_BURST_SPREAD` | `RGFWATER_R_AIM` | Water 0 |
+| `FALLOFF_DEATH` | `RGFFALL` | Base |
+| `FALLOFF_FORWARD_DEATH` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_DEATH_STOP` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHB` | `RGMFALLF` | Base |
+| `FALLOFF_FORWARD_TWITCHNB` | `RGMFALLF` | Base |
+| `OPEN_DOOR` | `RGFOPEN` | Base |
+| `OPEN_STRUCT` | `RGFOPEN` | Base |
+| `PICKUP_ITEM` | `RGFPICKUP` | Base |
+| `DROP_ITEM` | `RGFPICKUP` | Base |
+| `SLICE` | `RGFSLICE` | Base |
+| `STAB` | `RGFSTAB` | Base |
+| `CROUCH_STAB` | `RGFCSTAB` | Base |
+| `START_AID` | `RGFMEDIC` | Base |
+| `GIVING_AID` | `RGFMEDIC` | Base |
+| `END_AID` | `RGFMEDIC` | Base |
+| `DODGE_ONE` | `RGFDODGE` | Base |
+| `READY_DUAL_STAND` | `RGFSTANDDWALAIM` | Base |
+| `READY_DUAL_STAND` | `RGFWATER_DBLSHT` | Water 1 |
+| `AIM_DUAL_STAND` | `RGFSTANDDWALAIM` | Base |
+| `AIM_DUAL_STAND` | `RGFWATER_DBLSHT` | Water 1 |
+| `SHOOT_DUAL_STAND` | `RGFSTANDDWALAIM` | Base |
+| `SHOOT_DUAL_STAND` | `RGFWATER_DBLSHT` | Water 1 |
+| `END_DUAL_STAND` | `RGFSTANDDWALAIM` | Base |
+| `END_DUAL_STAND` | `RGFWATER_DBLSHT` | Water 1 |
+| `RAISE_RIFLE` | `RGFRAISE` | Base |
+| `LOWER_RIFLE` | `RGFRAISE` | Base |
+| `BODYEXPLODING` | `BODYEXPLODE` | Base |
+| `THROW_ITEM` | `RGFTHROW` | Base |
+| `THROW_ITEM` | `RGFWATERTHROW` | Water 0 / Water 1 |
+| `LOB_ITEM` | `RGFLOB` | Base |
+| `LOB_ITEM` | `RGFWATERTHROW` | Water 0 / Water 1 |
+| `CROUCHED_BURST` | `RGFCROUCHAIM` | Base |
+| `CROUCHED_BURST` | `RGFHANDGUN_C_SHOT` | Hand |
+| `PRONE_BURST` | `RGFPRONE` | Base |
+| `PRONE_BURST` | `RGFHANDGUN_PRONE` | Hand |
+| `GIVE_ITEM` | `RGFOPEN` | Base |
+| `WATER_HIT` | `RGFWATER_DIE` | Base |
+| `WATER_DIE` | `RGFWATER_DIE` | Base |
+| `WATER_DIE_STOP` | `RGFWATER_DIE` | Base |
+| `HELIDROP` | `RGFHELIDROP` | Base |
+| `FEM_CLEAN` | `RGFCLEAN` | Base |
+| `FEM_KICKSN` | `RGFKICKSN` | Base |
+| `FEM_LOOK` | `RGFALOOK` | Base |
+| `FEM_WIPE` | `RGFWIPE` | Base |
+| `END_OPEN_DOOR` | `RGFOPEN` | Base |
+| `END_OPEN_LOCKED_DOOR` | `RGFOPEN` | Base |
+| `KICK_DOOR` | `RGFKICKDOOR` | Base |
+| `CLOSE_DOOR` | `RGFOPEN` | Base |
+| `RIFLE_STAND_HIT` | `RGFRHIT` | Base |
+| `DEEP_WATER_TRED` | `RGFDEEPWATER_TRED` | Base |
+| `DEEP_WATER_SWIM` | `RGFDEEPWATER_SWIM` | Base |
+| `DEEP_WATER_HIT` | `RGFDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE` | `RGFDEEPWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOPPING` | `RGFWATER_DIE` | Base |
+| `DEEP_WATER_DIE_STOP` | `RGFWATER_DIE` | Base |
+| `LOW_TO_DEEP_WATER` | `RGFWATER_TRANS` | Base |
+| `DEEP_TO_LOW_WATER` | `RGFWATER_TRANS` | Base |
+| `GOTO_SLEEP` | `RGFSLEEP` | Base |
+| `SLEEPING` | `RGFSLEEP` | Base |
+| `WKAEUP_FROM_SLEEP` | `RGFSLEEP` | Base |
+| `FIRE_LOW_STAND` | `RGFSHOOT_LOW` | Base |
+| `FIRE_LOW_STAND` | `RGFPISTOLSHOOTLOW` | Hand |
+| `FIRE_BURST_LOW_STAND` | `RGFSHOOT_LOW` | Base |
+| `FIRE_BURST_LOW_STAND` | `RGFPISTOLSHOOTLOW` | Hand |
+| `STANDING_SHOOT_UNJAM` | `RGFSTANDAIM` | Base |
+| `STANDING_SHOOT_UNJAM` | `RGFHANDGUN_S_SHOT` | Hand |
+| `STANDING_SHOOT_UNJAM` | `RGFWATER_N_AIM` | Water 1 |
+| `STANDING_SHOOT_UNJAM` | `RGFWATER_R_AIM` | Water 0 |
+| `CROUCH_SHOOT_UNJAM` | `RGFCROUCHAIM` | Base |
+| `CROUCH_SHOOT_UNJAM` | `RGFHANDGUN_C_SHOT` | Hand |
+| `PRONE_SHOOT_UNJAM` | `RGFPRONE` | Base |
+| `PRONE_SHOOT_UNJAM` | `RGFHANDGUN_PRONE` | Hand |
+| `STANDING_SHOOT_DWEL_UNJAM` | `RGFSTANDDWALAIM` | Base |
+| `STANDING_SHOOT_LOW_UNJAM` | `RGFSHOOT_LOW` | Base |
+| `READY_DUAL_CROUCH` | `RGFCDBLSHOT` | Base |
+| `AIM_DUAL_CROUCH` | `RGFCDBLSHOT` | Base |
+| `SHOOT_DUAL_CROUCH` | `RGFCDBLSHOT` | Base |
+| `END_DUAL_CROUCH` | `RGFCDBLSHOT` | Base |
+| `CROUCH_SHOOT_DWEL_UNJAM` | `RGFCDBLSHOT` | Base |
+| `ADJACENT_GET_ITEM` | `RGFOPEN` | Base |
+| `CUTTING_FENCE` | `RGFMEDIC` | Base |
+| `FROM_INJURED_TRANSITION` | `RGFHURTTRANS` | Base |
+| `THROW_KNIFE` | `RGFTHROWKNIFE` | Base |
+| `KNIFE_BREATH` | `RGFBREATHKNIFE` | Base |
+| `KNIFE_GOTOBREATH` | `RGFBREATHKNIFE` | Base |
+| `KNIFE_ENDBREATH` | `RGFBREATHKNIFE` | Base |
+| `CATCH_STANDING` | `RGFOPEN` | Base |
+| `CATCH_CROUCHED` | `RGFMEDIC` | Base |
+| `PLANT_BOMB` | `RGFPICKUP` | Base |
+| `USE_REMOTE` | `RGFUSEREMOTE` | Base |
+| `START_COWER` | `RGFCOWER` | Base |
+| `COWERING` | `RGFCOWER` | Base |
+| `END_COWER` | `RGFCOWER` | Base |
+| `STEAL_ITEM` | `RGFOPEN` | Base |
+| `SHOOT_ROCKET` | `RGFROCKET` | Base |
+| `SHOOT_MORTAR` | `RGFMORTAR` | Base |
+| `SIDE_STEP` | `RGFSIDESTEP` | Base |
+| `WALK_BACKWARDS` | `RGFWALKING` | Base |
+| `WALK_BACKWARDS` | `RGFNOTHING_WALK` | Hand |
+| `BEGIN_OPENSTRUCT` | `RGFOPEN` | Base |
+| `END_OPENSTRUCT` | `RGFOPEN` | Base |
+| `END_OPENSTRUCT_LOCKED` | `RGFOPEN` | Base |
+| `PUNCH_LOW` | `RGFPUNCHLOW` | Base |
+| `PISTOL_SHOOT_LOW` | `RGFPISTOLSHOOTLOW` | Base |
+| `DECAPITATE` | `RGFCSTAB` | Base |
+| `GOTO_PATIENT` | `RGFHITPRONE` | Base |
+| `BEING_PATIENT` | `RGFHITPRONE` | Base |
+| `GOTO_DOCTOR` | `RGFMEDIC` | Base |
+| `BEING_DOCTOR` | `RGFMEDIC` | Base |
+| `END_DOCTOR` | `RGFMEDIC` | Base |
+| `GOTO_REPAIRMAN` | `RGFMEDIC` | Base |
+| `BEING_REPAIRMAN` | `RGFMEDIC` | Base |
+| `END_REPAIRMAN` | `RGFMEDIC` | Base |
+| `FALL_INTO_PIT` | `RGFFALL` | Base |
+| `RELOAD_ROBOT` | `RGFMEDIC` | Base |
+| `END_CATCH` | `RGFOPEN` | Base |
+| `END_CROUCH_CATCH` | `RGFMEDIC` | Base |
+| `AI_RADIO` | `RGFRADIO` | Base |
+| `AI_CR_RADIO` | `RGFCRRADIO` | Base |
+| `QUEEN_SLAP` | `RGFSLAP` | Base |
+| `TAKE_BLOOD_FROM_CORPSE` | `RGFMEDIC` | Base |
+| `QUEEN_FRUSTRATED_SLAP` | `RGFSLAP` | Base |
+| `CHARIOTS_OF_FIRE` | `RGMBURN` | Base |
+| `AI_PULL_SWITCH` | `RGFOPEN` | Base |
+| `MERC_HURT_IDLE_ANIM` | `RGFHURTSTANDINGR` | Base |
+| `MERC_HURT_IDLE_ANIM` | `RGFHURTSTANDINGN` | Hand |
+| `END_HURT_WALKING` | `RGFHURTSTANDINGR` | Base |
+| `END_HURT_WALKING` | `RGFHURTSTANDINGN` | Hand |
+| `PASS_OBJECT` | `RGFOPEN` | Base |
+| `DROP_ADJACENT_OBJECT` | `RGFOPEN` | Base |
+| `READY_DUAL_PRONE` | `RGFDWPRONE` | Base |
+| `AIM_DUAL_PRONE` | `RGFDWPRONE` | Base |
+| `SHOOT_DUAL_PRONE` | `RGFDWPRONE` | Base |
+| `END_DUAL_PRONE` | `RGFDWPRONE` | Base |
+| `PRONE_SHOOT_DWEL_UNJAM` | `RGFDWPRONE` | Base |
+| `PICK_LOCK` | `RGFOPEN` | Base |
+| `OPEN_DOOR_CROUCHED` | `RGFMEDIC` | Base |
+| `BEGIN_OPENSTRUCT_CROUCHED` | `RGFMEDIC` | Base |
+| `CLOSE_DOOR_CROUCHED` | `RGFMEDIC` | Base |
+| `OPEN_STRUCT_CROUCHED` | `RGFMEDIC` | Base |
+| `END_OPEN_DOOR_CROUCHED` | `RGFMEDIC` | Base |
+| `END_OPENSTRUCT_CROUCHED` | `RGFMEDIC` | Base |
+| `END_OPEN_LOCKED_DOOR_CROUCHED` | `RGFMEDIC` | Base |
+| `END_OPENSTRUCT_LOCKED_CROUCHED` | `RGFMEDIC` | Base |
+| `DRUNK_IDLE` | `RGFDRUNK` | Base |
+| `DRUNK_IDLE` | `RGMPISTOLDRUNK` | Hand |
+| `CROWBAR_ATTACK` | `RGFCROWBAR` | Base |
+| `ATTACH_CAN_TO_STRING` | `RGFMEDIC` | Base |
+| `SWAT_BACKWARDS` | `RGFSNEAKING` | Base |
+| `JUMP_OVER_BLOCKING_PERSON` | `RGFJUMPOVER` | Base |
+| `REFUEL_VEHICLE` | `RGFMEDIC` | Base |
+| `LOCKPICK_CROUCHED` | `RGFMEDIC` | Base |
+| `THROW_ITEM_CROUCHED` | `RGFCRTHROW` | Base |
+| `SHOOT_ROCKET_CROUCHED` | `RGFCRROCKET` | Base |
+| `SWATTING_WK` | `RGFSWKNIFE` | Base |
+| `SWAT_BACKWARDS_WK` | `RGFSWKNIFE` | Base |
+| `SWAT_BACKWARDS_NOTHING` | `RGFNOTHING_SWAT` | Base |
+| `THROW_GRENADE_STANCE` | `RGFSTHRG` | Base |
+| `LOB_GRENADE_STANCE` | `RGFSLOBG` | Base |
+| `ROLL_PRONE_R` | `RGFROLL_PR` | Base |
+| `ROLL_PRONE_L` | `RGFROLL_PR` | Base |
+| `JUMPUPWALL` | `RGFWALLJUMP` | Base |
+| `JUMPDOWNWALL` | `RGFWALLJUMP` | Base |
+| `JUMPWINDOWS` | `RGFJUMPWINDOWS` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `RGFSIDESTEP_R_RDY` | Base |
+| `SIDE_STEP_WEAPON_RDY` | `RGFSIDESTEP_P_RDY` | Hand |
+| `SIDE_STEP_DUAL_RDY` | `RGFSIDESTEP_D_RDY` | Base |
+| `SIDE_STEP_CROUCH_RIFLE` | `RGFSIDESTEP_CROUCH_R_RDY` | Base |
+| `SIDE_STEP_CROUCH_PISTOL` | `RGFSIDESTEP_CROUCH_P_RDY` | Base |
+| `SIDE_STEP_CROUCH_DUAL` | `RGFSIDESTEP_CROUCH_D_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `RGFWALK_R_RDY` | Base |
+| `WALKING_WEAPON_RDY` | `RGFWALK_P_RDY` | Hand |
+| `WALKING_DUAL_RDY` | `RGFWALK_D_RDY` | Base |
+| `CROUCHEDMOVE_RIFLE_READY` | `RGFCROUCH_R_RDY` | Base |
+| `CROUCHEDMOVE_PISTOL_READY` | `RGFCROUCH_P_RDY` | Base |
+| `CROUCHEDMOVE_DUAL_READY` | `RGFCROUCH_D_RDY` | Base |
+| `START_AID_PRN` | `RGFMEDICPRN` | Base |
+| `GIVING_AID_PRN` | `RGFMEDICPRN` | Base |
+| `END_AID_PRN` | `RGFMEDICPRN` | Base |
+| `ADJACENT_GET_ITEM_CROUCHED` | `RGFMEDIC` | Base |
+| `STEAL_ITEM_CROUCHED` | `RGFMEDIC` | Base |
+| `BURST_DUAL_STAND` | `RGFSTANDDWALAIM` | Base |
+| `BURST_DUAL_STAND` | `RGFWATER_DBLSHT` | Water 1 |
+| `BURST_DUAL_CROUCH` | `RGFCDBLSHOT` | Base |
+| `BURST_DUAL_PRONE` | `RGFDWPRONE` | Base |
+| `READY_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `READY_ALTERNATIVE_STAND` | `RGF_WATER_HIP_AIM` | Water 0 |
+| `READY_ALTERNATIVE_STAND` | `RGF_PFSHOT_AIM` | Hand |
+| `AIM_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `AIM_ALTERNATIVE_STAND` | `RGF_WATER_HIP_AIM` | Water 0 |
+| `AIM_ALTERNATIVE_STAND` | `RGF_PFSHOT_AIM` | Hand |
+| `SHOOT_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `SHOOT_ALTERNATIVE_STAND` | `RGF_WATER_HIP_AIM` | Water 0 |
+| `SHOOT_ALTERNATIVE_STAND` | `RGF_PFSHOT_AIM` | Hand |
+| `BURST_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `BURST_ALTERNATIVE_STAND` | `RGF_WATER_HIP_AIM` | Water 0 |
+| `BURST_ALTERNATIVE_STAND` | `RGF_PFSHOT_AIM` | Hand |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `LOW_SHOT_ALTERNATIVE_STAND` | `RGFPISTOLSHOOTLOW` | Hand |
+| `LOW_BURST_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `LOW_BURST_ALTERNATIVE_STAND` | `RGFPISTOLSHOOTLOW` | Hand |
+| `UNREADY_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `UNREADY_ALTERNATIVE_STAND` | `RGF_WATER_HIP_AIM` | Water 0 |
+| `UNREADY_ALTERNATIVE_STAND` | `RGF_PFSHOT_AIM` | Hand |
+| `UNJAM_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `UNJAM_ALTERNATIVE_STAND` | `RGF_WATER_HIP_AIM` | Water 0 |
+| `UNJAM_ALTERNATIVE_STAND` | `RGF_PFSHOT_AIM` | Hand |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `RGF_HIP_AIM` | Base |
+| `LOW_UNJAM_ALTERNATIVE_STAND` | `RGFPISTOLSHOOTLOW` | Hand |
+| `WALKING_ALTERNATIVE_RDY` | `RGFWALKING` | Base |
+| `WALKING_ALTERNATIVE_RDY` | `RGFWALK_P_RDY` | Hand |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `RGFSIDESTEP` | Base |
+| `SIDE_STEP_ALTERNATIVE_RDY` | `RGFSIDESTEP_P_RDY` | Hand |
+| `START_COWER_CROUCHED` | `RGFCOWER` | Base |
+| `END_COWER_CROUCHED` | `RGFCOWER` | Base |
+| `START_COWER_PRONE` | `RGF_COWER_PRONE` | Base |
+| `COWERING_PRONE` | `RGF_COWER_PRONE` | Base |
+| `END_COWER_PRONE` | `RGF_COWER_PRONE` | Base |
+| `FOCUSED_PUNCH` | `RGFPUNCH` | Base |
+| `FOCUSED_STAB` | `RGFSTAB` | Base |
+| `HTH_KICK` | `RGFKICKDOOR` | Base |
+| `FOCUSED_HTH_KICK` | `RGFKICKDOOR` | Base |
+| `LONG_JUMP` | `RGFJUMPOVER` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+| `BAYONET_STAB_STANDING_VS_STANDING` | `RGFBAYONET_S_S` | Base |
+| `BAYONET_STAB_STANDING_VS_PRONE` | `RGFBAYONET_S_P` | Base |
+
+## ADULTFEMALEMONSTER
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `WALKING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `STANDING` | `AFMONSTERSTANDING` | Base |
+| `RUNNING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `RUNNING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `ADULTMONSTER_BREATHING` | `AFMONSTERSTANDING` | Base |
+| `ADULTMONSTER_WALKING` | `AFMONSTERWALKING` | Base |
+| `ADULTMONSTER_ATTACKING` | `AFMONSTERATTACK` | Base |
+| `ADULTMONSTER_HIT` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING_STOP` | `AFMONSTERDIE` | Base |
+| `MONSTER_CLOSE_ATTACK` | `AFMONSTERCLOSEATTACK` | Base |
+| `MONSTER_SPIT_ATTACK` | `AFMONSTERSPITATTACK` | Base |
+| `MONSTER_BEGIN_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_END_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_UP` | `AFMUP` | Base |
+| `MONSTER_JUMP` | `AFMJUMP` | Base |
+| `MONSTER_MELT` | `AFMMELT` | Base |
+| `MONSTER_WALK_BACKWARDS` | `AFMONSTERWALKING` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## AM_MONSTER
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `WALKING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `STANDING` | `AFMONSTERSTANDING` | Base |
+| `RUNNING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `RUNNING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `ADULTMONSTER_BREATHING` | `AFMONSTERSTANDING` | Base |
+| `ADULTMONSTER_WALKING` | `AFMONSTERWALKING` | Base |
+| `ADULTMONSTER_ATTACKING` | `AFMONSTERATTACK` | Base |
+| `ADULTMONSTER_HIT` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING_STOP` | `AFMONSTERDIE` | Base |
+| `MONSTER_CLOSE_ATTACK` | `AFMONSTERCLOSEATTACK` | Base |
+| `MONSTER_SPIT_ATTACK` | `AFMONSTERSPITATTACK` | Base |
+| `MONSTER_BEGIN_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_END_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_UP` | `AFMUP` | Base |
+| `MONSTER_JUMP` | `AFMJUMP` | Base |
+| `MONSTER_MELT` | `AFMMELT` | Base |
+| `MONSTER_WALK_BACKWARDS` | `AFMONSTERWALKING` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## YAF_MONSTER
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `WALKING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `STANDING` | `AFMONSTERSTANDING` | Base |
+| `RUNNING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `RUNNING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `ADULTMONSTER_BREATHING` | `AFMONSTERSTANDING` | Base |
+| `ADULTMONSTER_WALKING` | `AFMONSTERWALKING` | Base |
+| `ADULTMONSTER_ATTACKING` | `AFMONSTERATTACK` | Base |
+| `ADULTMONSTER_HIT` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING_STOP` | `AFMONSTERDIE` | Base |
+| `MONSTER_CLOSE_ATTACK` | `AFMONSTERCLOSEATTACK` | Base |
+| `MONSTER_SPIT_ATTACK` | `AFMONSTERSPITATTACK` | Base |
+| `MONSTER_BEGIN_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_END_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_UP` | `AFMUP` | Base |
+| `MONSTER_JUMP` | `AFMJUMP` | Base |
+| `MONSTER_MELT` | `AFMMELT` | Base |
+| `MONSTER_WALK_BACKWARDS` | `AFMONSTERWALKING` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## YAM_MONSTER
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `WALKING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `STANDING` | `AFMONSTERSTANDING` | Base |
+| `RUNNING` | `AFMONSTERSTANDING` | Base (redirected) |
+| `RUNNING` | `AFMONSTERWALKING` | Via ADULTMONSTER_WALKING |
+| `ADULTMONSTER_BREATHING` | `AFMONSTERSTANDING` | Base |
+| `ADULTMONSTER_WALKING` | `AFMONSTERWALKING` | Base |
+| `ADULTMONSTER_ATTACKING` | `AFMONSTERATTACK` | Base |
+| `ADULTMONSTER_HIT` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING` | `AFMONSTERDIE` | Base |
+| `ADULTMONSTER_DYING_STOP` | `AFMONSTERDIE` | Base |
+| `MONSTER_CLOSE_ATTACK` | `AFMONSTERCLOSEATTACK` | Base |
+| `MONSTER_SPIT_ATTACK` | `AFMONSTERSPITATTACK` | Base |
+| `MONSTER_BEGIN_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_END_EATTING_FLESH` | `AFMONSTEREATING` | Base |
+| `MONSTER_UP` | `AFMUP` | Base |
+| `MONSTER_JUMP` | `AFMJUMP` | Base |
+| `MONSTER_MELT` | `AFMMELT` | Base |
+| `MONSTER_WALK_BACKWARDS` | `AFMONSTERWALKING` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## LARVAE_MONSTER
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `LVWALK` | Via LARVAE_WALK |
+| `STANDING` | `LVBREATH` | Via LARVAE_BREATH |
+| `RUNNING` | `LVWALK` | Via LARVAE_WALK |
+| `LARVAE_BREATH` | `LVBREATH` | Base |
+| `LARVAE_HIT` | `LVDIE` | Base |
+| `LARVAE_DIE` | `LVDIE` | Base |
+| `LARVAE_DIE_STOP` | `LVDIE` | Base |
+| `LARVAE_WALK` | `LVWALK` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## INFANT_MONSTER
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `IWALK` | Base |
+| `STANDING` | `IBREATH` | Base |
+| `RUNNING` | `IWALK` | Base |
+| `INFANT_HIT` | `IDIE` | Base |
+| `INFANT_DIE` | `IDIE` | Base |
+| `INFANT_DIE_STOP` | `IDIE` | Base |
+| `INFANT_ATTACK` | `IATTACK` | Base |
+| `INFANT_BEGIN_EATTING_FLESH` | `IEAT` | Base |
+| `INFANT_EATTING_FLESH` | `IEAT` | Base |
+| `INFANT_END_EATTING_FLESH` | `IEAT` | Base |
+| `WALK_BACKWARDS` | `IWALK` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## QUEENMONSTER
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `QUEENMONSTERSTANDING` | Via QUEEN_MONSTER_BREATHING |
+| `STANDING` | `QUEENMONSTERSTANDING` | Via QUEEN_MONSTER_BREATHING |
+| `RUNNING` | `QUEENMONSTERSTANDING` | Via QUEEN_MONSTER_BREATHING |
+| `QUEEN_MONSTER_BREATHING` | `QUEENMONSTERSTANDING` | Base |
+| `QUEEN_HIT` | `QUEENMONSTERDEATH` | Base |
+| `QUEEN_DIE` | `QUEENMONSTERDEATH` | Base |
+| `QUEEN_DIE_STOP` | `QUEENMONSTERDEATH` | Base |
+| `QUEEN_INTO_READY` | `QUEENMONSTERREADY` | Base |
+| `QUEEN_READY` | `QUEENMONSTERREADY` | Base |
+| `QUEEN_END_READY` | `QUEENMONSTERREADY` | Base |
+| `QUEEN_CALL` | `QUEENMONSTERREADY` | Base |
+| `QUEEN_SPIT` | `QUEENMONSTERSPIT_SW` | Base / Direction |
+| `QUEEN_SPIT` | `QUEENMONSTERSPIT_E` | Direction |
+| `QUEEN_SPIT` | `QUEENMONSTERSPIT_NE` | Direction |
+| `QUEEN_SPIT` | `QUEENMONSTERSPIT_S` | Direction |
+| `QUEEN_SPIT` | `QUEENMONSTERSPIT_SE` | Direction |
+| `QUEEN_SWIPE` | `QUEENMONSTERSWIPE` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## FATCIV
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `FATMANWALKING` | Base |
+| `STANDING` | `FATMANSTANDING` | Base |
+| `KNEEL_DOWN` | `FATMANCOWER` | Via START_COWER |
+| `KNEEL_UP` | `FATMANCOWER` | Via END_COWER |
+| `RUNNING` | `FATMANRUNNING` | Base |
+| `GENERIC_HIT_STAND` | `FATMANDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `FATMANDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `FATMANDIE` | Base |
+| `GENERIC_HIT_DEATH` | `FATMANDIE` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `FATMANDIE` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `FATMANDIE` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `FATMANDIE` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `FATMANDIE` | Base |
+| `STAND_FALLFORWARD_STOP` | `FATMANDIE` | Base |
+| `OPEN_DOOR` | `FATMANACT` | Base |
+| `OPEN_STRUCT` | `FATMANACT` | Base |
+| `FATCIV_ASS_SCRATCH` | `FATMANASS` | Base |
+| `GIVE_ITEM` | `FATMANACT` | Base |
+| `END_OPEN_DOOR` | `FATMANACT` | Base |
+| `END_OPEN_LOCKED_DOOR` | `FATMANACT` | Base |
+| `CLOSE_DOOR` | `FATMANACT` | Base |
+| `GOTO_SLEEP` | `FATMANSTANDING` | Via STANDING |
+| `SLEEPING` | `FATMANSTANDING` | Via STANDING |
+| `WKAEUP_FROM_SLEEP` | `FATMANSTANDING` | Via STANDING |
+| `ADJACENT_GET_ITEM` | `FATMANACT` | Base |
+| `START_COWER` | `FATMANCOWER` | Base |
+| `COWERING` | `FATMANCOWER` | Base |
+| `END_COWER` | `FATMANCOWER` | Base |
+| `CIV_DIE2` | `FATMANDIE2` | Base |
+| `CIV_COWER_HIT` | `FATMANCOWERHIT` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## MANCIV
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `MANCIVWALKING` | Base |
+| `STANDING` | `MANCIVSTANDING` | Base |
+| `KNEEL_DOWN` | `MANCIVCOWER` | Via START_COWER |
+| `KNEEL_UP` | `MANCIVCOWER` | Via END_COWER |
+| `RUNNING` | `MANCIVRUNNING` | Base |
+| `GENERIC_HIT_STAND` | `MANCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `MANCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `MANCIVDIE` | Base |
+| `GENERIC_HIT_DEATH` | `MANCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `MANCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `MANCIVDIE` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `MANCIVDIE` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `MANCIVDIE` | Base |
+| `STAND_FALLFORWARD_STOP` | `MANCIVDIE` | Base |
+| `PUNCH_BREATH` | `MANCIVPUNCH` | Base |
+| `PUNCH` | `MANCIVPUNCH` | Base |
+| `OPEN_DOOR` | `MANCIVACT` | Base |
+| `OPEN_STRUCT` | `MANCIVACT` | Base |
+| `GIVE_ITEM` | `MANCIVACT` | Base |
+| `END_OPEN_DOOR` | `MANCIVACT` | Base |
+| `END_OPEN_LOCKED_DOOR` | `MANCIVACT` | Base |
+| `CLOSE_DOOR` | `MANCIVACT` | Base |
+| `GOTO_SLEEP` | `MANCIVSTANDING` | Via STANDING |
+| `SLEEPING` | `MANCIVSTANDING` | Via STANDING |
+| `WKAEUP_FROM_SLEEP` | `MANCIVSTANDING` | Via STANDING |
+| `ADJACENT_GET_ITEM` | `MANCIVACT` | Base |
+| `START_COWER` | `MANCIVCOWER` | Base |
+| `COWERING` | `MANCIVCOWER` | Base |
+| `END_COWER` | `MANCIVCOWER` | Base |
+| `CIV_DIE2` | `MANCIVDIE2` | Base |
+| `BEGIN_OPENSTRUCT` | `MANCIVACT` | Base |
+| `END_OPENSTRUCT` | `MANCIVACT` | Base |
+| `END_OPENSTRUCT_LOCKED` | `MANCIVACT` | Base |
+| `SLAP_HIT` | `MANCIVSMACKED` | Base |
+| `CIV_COWER_HIT` | `MANCIVCOWERHIT` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## MINICIV
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `MINICIVWALKING` | Base |
+| `STANDING` | `MINICIVSTANDING` | Base |
+| `KNEEL_DOWN` | `MINICOWER` | Via START_COWER |
+| `KNEEL_UP` | `MINICOWER` | Via END_COWER |
+| `RUNNING` | `MINICIVRUNNING` | Base |
+| `GENERIC_HIT_STAND` | `MINICIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `MINICIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `MINICIVDIE` | Base |
+| `GENERIC_HIT_DEATH` | `MINICIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `MINICIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `MINICIVDIE` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `MINICIVDIE` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `MINICIVDIE` | Base |
+| `STAND_FALLFORWARD_STOP` | `MINICIVDIE` | Base |
+| `OPEN_DOOR` | `MINIACT` | Base |
+| `OPEN_STRUCT` | `MINIACT` | Base |
+| `MINIGIRL_STOCKING` | `MINISTOCKING` | Base |
+| `GIVE_ITEM` | `MINIACT` | Base |
+| `END_OPEN_DOOR` | `MINIACT` | Base |
+| `END_OPEN_LOCKED_DOOR` | `MINIACT` | Base |
+| `CLOSE_DOOR` | `MINIACT` | Base |
+| `GOTO_SLEEP` | `MINICIVSTANDING` | Via STANDING |
+| `SLEEPING` | `MINICIVSTANDING` | Via STANDING |
+| `WKAEUP_FROM_SLEEP` | `MINICIVSTANDING` | Via STANDING |
+| `ADJACENT_GET_ITEM` | `MINIACT` | Base |
+| `START_COWER` | `MINICOWER` | Base |
+| `COWERING` | `MINICOWER` | Base |
+| `END_COWER` | `MINICOWER` | Base |
+| `CIV_DIE2` | `MINIDIE2` | Base |
+| `CIV_COWER_HIT` | `MINICOWERHIT` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## DRESSCIV
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `DRESSCIVWALKING` | Base |
+| `STANDING` | `DRESSCIVSTANDING` | Base |
+| `KNEEL_DOWN` | `DRESSCIVCOWER` | Via START_COWER |
+| `KNEEL_UP` | `DRESSCIVCOWER` | Via END_COWER |
+| `RUNNING` | `DRESSCIVRUNNING` | Base |
+| `GENERIC_HIT_STAND` | `DRESSCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `DRESSCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `DRESSCIVDIE` | Base |
+| `GENERIC_HIT_DEATH` | `DRESSCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `DRESSCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `DRESSCIVDIE` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `DRESSCIVDIE` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `DRESSCIVDIE` | Base |
+| `STAND_FALLFORWARD_STOP` | `DRESSCIVDIE` | Base |
+| `OPEN_DOOR` | `DRESSCIVACT` | Base |
+| `OPEN_STRUCT` | `DRESSCIVACT` | Base |
+| `GIVE_ITEM` | `DRESSCIVACT` | Base |
+| `END_OPEN_DOOR` | `DRESSCIVACT` | Base |
+| `END_OPEN_LOCKED_DOOR` | `DRESSCIVACT` | Base |
+| `CLOSE_DOOR` | `DRESSCIVACT` | Base |
+| `GOTO_SLEEP` | `DRESSCIVSTANDING` | Via STANDING |
+| `SLEEPING` | `DRESSCIVSTANDING` | Via STANDING |
+| `WKAEUP_FROM_SLEEP` | `DRESSCIVSTANDING` | Via STANDING |
+| `ADJACENT_GET_ITEM` | `DRESSCIVACT` | Base |
+| `START_COWER` | `DRESSCIVCOWER` | Base |
+| `COWERING` | `DRESSCIVCOWER` | Base |
+| `END_COWER` | `DRESSCIVCOWER` | Base |
+| `CIV_DIE2` | `DRESSCIVDIE2` | Base |
+| `CIV_COWER_HIT` | `DRESSCIVCOWERHIT` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## HATKIDCIV
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `HATKIDCIVWALKING` | Base |
+| `STANDING` | `HATKIDCIVSTANDING` | Base |
+| `KNEEL_DOWN` | `HATKIDCIVCOWER` | Via START_COWER |
+| `KNEEL_UP` | `HATKIDCIVCOWER` | Via END_COWER |
+| `RUNNING` | `HATKIDCIVRUNNING` | Base |
+| `GENERIC_HIT_STAND` | `HATKIDCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `HATKIDCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `HATKIDCIVDIE` | Base |
+| `GENERIC_HIT_DEATH` | `HATKIDCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `HATKIDCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `HATKIDCIVDIE` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `HATKIDCIVDIE` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `HATKIDCIVDIE` | Base |
+| `STAND_FALLFORWARD_STOP` | `HATKIDCIVDIE` | Base |
+| `JFK_HITDEATH` | `HATKIDCIVJFK` | Base |
+| `JFK_HITDEATH_STOP` | `HATKIDCIVJFK` | Base |
+| `JFK_HITDEATH_TWITCHB` | `HATKIDCIVJFK` | Base |
+| `OPEN_DOOR` | `HATKIDCIVACT` | Base |
+| `OPEN_STRUCT` | `HATKIDCIVACT` | Base |
+| `GIVE_ITEM` | `HATKIDCIVACT` | Base |
+| `HATKID_YOYO` | `HATKIDCIVYOYO` | Base |
+| `END_OPEN_DOOR` | `HATKIDCIVACT` | Base |
+| `END_OPEN_LOCKED_DOOR` | `HATKIDCIVACT` | Base |
+| `CLOSE_DOOR` | `HATKIDCIVACT` | Base |
+| `GOTO_SLEEP` | `HATKIDCIVSTANDING` | Via STANDING |
+| `SLEEPING` | `HATKIDCIVSTANDING` | Via STANDING |
+| `WKAEUP_FROM_SLEEP` | `HATKIDCIVSTANDING` | Via STANDING |
+| `ADJACENT_GET_ITEM` | `HATKIDCIVACT` | Base |
+| `START_COWER` | `HATKIDCIVCOWER` | Base |
+| `COWERING` | `HATKIDCIVCOWER` | Base |
+| `END_COWER` | `HATKIDCIVCOWER` | Base |
+| `CIV_DIE2` | `HATKIDCIVDIE2` | Base |
+| `CIV_COWER_HIT` | `HATKIDCIVCOWERHIT` | Base |
+| `KID_SKIPPING` | `HATKIDCIVSKIP` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## KIDCIV
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `KIDCIVWALKING` | Base |
+| `STANDING` | `KIDCIVSTANDING` | Base |
+| `KNEEL_DOWN` | `KIDCIVCOWER` | Via START_COWER |
+| `KNEEL_UP` | `KIDCIVCOWER` | Via END_COWER |
+| `RUNNING` | `KIDCIVRUNNING` | Base |
+| `GENERIC_HIT_STAND` | `KIDCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHNB` | `KIDCIVDIE` | Base |
+| `GENERIC_HIT_DEATHTWITCHB` | `KIDCIVDIE` | Base |
+| `GENERIC_HIT_DEATH` | `KIDCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_STAND` | `KIDCIVDIE` | Base |
+| `FALLFORWARD_FROMHIT_CROUCH` | `KIDCIVDIE` | Base |
+| `ENDFALLFORWARD_FROMHIT_CROUCH` | `KIDCIVDIE` | Base |
+| `FALLFORWARD_HITDEATH_STOP` | `KIDCIVDIE` | Base |
+| `STAND_FALLFORWARD_STOP` | `KIDCIVDIE` | Base |
+| `JFK_HITDEATH` | `KIDCIVJFK` | Base |
+| `JFK_HITDEATH_STOP` | `KIDCIVJFK` | Base |
+| `JFK_HITDEATH_TWITCHB` | `KIDCIVJFK` | Base |
+| `OPEN_DOOR` | `KIDCIVACT` | Base |
+| `OPEN_STRUCT` | `KIDCIVACT` | Base |
+| `GIVE_ITEM` | `KIDCIVACT` | Base |
+| `KID_ARMPIT` | `KIDCIVARMPIT` | Base |
+| `END_OPEN_DOOR` | `KIDCIVACT` | Base |
+| `END_OPEN_LOCKED_DOOR` | `KIDCIVACT` | Base |
+| `CLOSE_DOOR` | `KIDCIVACT` | Base |
+| `GOTO_SLEEP` | `KIDCIVSTANDING` | Via STANDING |
+| `SLEEPING` | `KIDCIVSTANDING` | Via STANDING |
+| `WKAEUP_FROM_SLEEP` | `KIDCIVSTANDING` | Via STANDING |
+| `ADJACENT_GET_ITEM` | `KIDCIVACT` | Base |
+| `START_COWER` | `KIDCIVCOWER` | Base |
+| `COWERING` | `KIDCIVCOWER` | Base |
+| `END_COWER` | `KIDCIVCOWER` | Base |
+| `CIV_DIE2` | `KIDCIVDIE2` | Base |
+| `CIV_COWER_HIT` | `KIDCIVCOWERHIT` | Base |
+| `KID_SKIPPING` | `KIDCIVSKIP` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## CRIPPLECIV
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `CRIPCIVWALKING` | Base |
+| `STANDING` | `CRIPCIVSTANDING` | Base |
+| `RUNNING` | `CRIPCIVRUNNING` | Base |
+| `GOTO_SLEEP` | `CRIPCIVSTANDING` | Via STANDING |
+| `SLEEPING` | `CRIPCIVSTANDING` | Via STANDING |
+| `WKAEUP_FROM_SLEEP` | `CRIPCIVSTANDING` | Via STANDING |
+| `CRIPPLE_BEG` | `CRIPCIVBEG` | Base |
+| `CRIPPLE_HIT` | `CRIPCIVDIE` | Base |
+| `CRIPPLE_DIE` | `CRIPCIVDIE` | Base |
+| `CRIPPLE_DIE_STOP` | `CRIPCIVDIE` | Base |
+| `CRIPPLE_DIE_FLYBACK` | `CRIPCIVDIE2` | Base |
+| `CRIPPLE_DIE_FLYBACK_STOP` | `CRIPCIVDIE2` | Base |
+| `CRIPPLE_KICKOUT` | `CRIPCIVKICK` | Base |
+| `CRIPPLE_OPEN_DOOR` | `CRIPCIVBEG` | Base |
+| `CRIPPLE_CLOSE_DOOR` | `CRIPCIVBEG` | Base |
+| `CRIPPLE_END_OPEN_DOOR` | `CRIPCIVBEG` | Base |
+| `CRIPPLE_END_OPEN_LOCKED_DOOR` | `CRIPCIVBEG` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## COW
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `COWWALKING` | Base |
+| `STANDING` | `COWSTANDING` | Base |
+| `COW_EATING` | `COWEAT` | Base |
+| `COW_HIT` | `COWDIE` | Base |
+| `COW_DYING` | `COWDIE` | Base |
+| `COW_DYING_STOP` | `COWDIE` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## CROW
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `CROWWALKING` | Base / Via CROW_WALK |
+| `STANDING` | `CROWWALKING` | Base (redirected) |
+| `STANDING` | `CROWEATING` | Via CROW_EAT |
+| `CROW_WALK` | `CROWWALKING` | Base |
+| `CROW_TAKEOFF` | `CROWFLYING` | Base |
+| `CROW_LAND` | `CROWFLYING` | Base |
+| `CROW_FLY` | `CROWFLYING` | Base |
+| `CROW_EAT` | `CROWEATING` | Base |
+| `CROW_DIE` | `CROWDYING` | Base |
+
+## BLOODCAT
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `CATWALK` | Base |
+| `STANDING` | `CATBREATH` | Base |
+| `RUNNING` | `CATRUN` | Via BLOODCAT_RUN |
+| `BLOODCAT_RUN` | `CATRUN` | Base |
+| `BLOODCAT_STARTREADY` | `CATREADY` | Base |
+| `BLOODCAT_READY` | `CATREADY` | Base |
+| `BLOODCAT_ENDREADY` | `CATREADY` | Base |
+| `BLOODCAT_HIT` | `CATHIT` | Base |
+| `BLOODCAT_DYING` | `CATDIE` | Base |
+| `BLOODCAT_DYING_STOP` | `CATDIE` | Base |
+| `BLOODCAT_SWIPE` | `CATSWIPE` | Base |
+| `BLOODCAT_BITE_ANIM` | `CATBITE` | Base |
+| `BLOODCAT_WALK_BACKWARDS` | `CATWALK` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## ROBOTNOWEAPON
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `ROBOTNWBREATH` | Base (redirected) |
+| `WALKING` | `ROBOTNWWALK` | Via ROBOT_WALK |
+| `STANDING` | `ROBOTNWBREATH` | Base / Via ROBOT_CAMERA_NOT_MOVING (civilian team) |
+| `RUNNING` | `ROBOTNWWALK` | Via ROBOT_WALK |
+| `ROBOTNW_HIT` | `ROBOTNWHIT` | Base |
+| `ROBOTNW_DIE` | `ROBOTNWDIE` | Base |
+| `ROBOTNW_DIE_STOP` | `ROBOTNWDIE` | Base |
+| `ROBOT_WALK` | `ROBOTNWWALK` | Base |
+| `ROBOT_SHOOT` | `ROBOTNWSHOOT` | Base |
+| `ROBOT_BURST_SHOOT` | `ROBOTNWSHOOT` | Base |
+| `ROBOT_CAMERA_NOT_MOVING` | `ROBOTNWBREATH` | Base |
+| `CRYO_DEATH` | `CRYO_EXPLODE` | Base |
+| `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` | Base |
+
+## HUMVEE
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `HUMVEE_BASIC` | Base |
+| `STANDING` | `HUMVEE_BASIC` | Base |
+| `RUNNING` | `HUMVEE_BASIC` | Base |
+| `WALK_BACKWARDS` | `HUMVEE_BASIC` | Base |
+| `VEHICLE_DIE` | `HUMVEE_DIE` | Base |
+
+## TANK_NW
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `TANKNW_READY` | Base |
+| `STANDING` | `TANKNW_READY` | Base |
+| `RUNNING` | `TANKNW_READY` | Base |
+| `WALK_BACKWARDS` | `TANKNW_READY` | Base |
+| `TANK_SHOOT` | `TANKNW_SHOOT` | Base |
+| `TANK_BURST` | `TANKNW_SHOOT` | Base |
+| `VEHICLE_DIE` | `TANKNW_DIE` | Base |
+
+## TANK_NE
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `TANKNE_READY` | Base |
+| `STANDING` | `TANKNE_READY` | Base |
+| `RUNNING` | `TANKNE_READY` | Base |
+| `WALK_BACKWARDS` | `TANKNE_READY` | Base |
+| `TANK_SHOOT` | `TANKNE_SHOOT` | Base |
+| `TANK_BURST` | `TANKNE_SHOOT` | Base |
+| `VEHICLE_DIE` | `TANKNE_DIE` | Base |
+
+## ELDORADO
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `ELDORADO_BASIC` | Base |
+| `STANDING` | `ELDORADO_BASIC` | Base |
+| `RUNNING` | `ELDORADO_BASIC` | Base |
+| `WALK_BACKWARDS` | `ELDORADO_BASIC` | Base |
+| `VEHICLE_DIE` | `ELDORADO_DIE` | Base |
+
+## ICECREAMTRUCK
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `ICECREAMTRUCK_BASIC` | Base |
+| `STANDING` | `ICECREAMTRUCK_BASIC` | Base |
+| `RUNNING` | `ICECREAMTRUCK_BASIC` | Base |
+| `WALK_BACKWARDS` | `ICECREAMTRUCK_BASIC` | Base |
+| `VEHICLE_DIE` | `HUMVEE_DIE` | Base |
+
+## JEEP
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `JEEP_BASIC` | Base |
+| `STANDING` | `JEEP_BASIC` | Base |
+| `RUNNING` | `JEEP_BASIC` | Base |
+| `WALK_BACKWARDS` | `JEEP_BASIC` | Base |
+| `VEHICLE_DIE` | `JEEP_DIE` | Base |
+
+## COMBAT_JEEP
+
+[Bodies](#bodies) · [State index](#state-index) · [Surface index](#surface-index) · Engine reference only
+
+| state | surface | Selection |
+|---|---|---|
+| `WALKING` | `ARMED_CAR_READY` | Base |
+| `STANDING` | `ARMED_CAR_READY` | Base |
+| `RUNNING` | `ARMED_CAR_READY` | Base |
+| `WALK_BACKWARDS` | `ARMED_CAR_READY` | Base |
+| `TANK_SHOOT` | `ARMED_CAR_SHOOT` | Base |
+| `TANK_BURST` | `ARMED_CAR_SHOOT` | Base |
+| `VEHICLE_DIE` | `ARMED_CAR_DIE` | Base |
+
+## State index
+
+All registered states in enum order. The surface list is the union across bodies. Use the [body tables](#bodies) for valid pairings.
+
+| ID | state | Surfaces across bodies |
+|---:|---|---|
+| 0 | `WALKING` | `RGMBASICWALKING`, `RGMNOTHING_WALK`, `RGMWATER_R_WALK`, `RGMWATER_N_WALK`, `RGMHURTWALKINGN`, `RGMHURTWALKINGR`, `BGMWALKING`, `BGMNOTHING_WALK`, `BGMWATER_R_WALK`, `BGMWATER_N_WALK`, `BGMHURTWALKINGN`, `BGMHURTWALKINGR`, `BGMWALK2`, `RGFWALKING`, `RGFNOTHING_WALK`, `RGFWATER_R_WALK`, `RGFWATER_N_WALK`, `RGFHURTWALKINGN`, `RGFHURTWALKINGR`, `AFMONSTERSTANDING`, `AFMONSTERWALKING`, `LVWALK`, `IWALK`, `QUEENMONSTERSTANDING`, `FATMANWALKING`, `MANCIVWALKING`, `MINICIVWALKING`, `DRESSCIVWALKING`, `HATKIDCIVWALKING`, `KIDCIVWALKING`, `CRIPCIVWALKING`, `COWWALKING`, `CROWWALKING`, `CATWALK`, `ROBOTNWBREATH`, `ROBOTNWWALK`, `HUMVEE_BASIC`, `TANKNW_READY`, `TANKNE_READY`, `ELDORADO_BASIC`, `ICECREAMTRUCK_BASIC`, `JEEP_BASIC`, `ARMED_CAR_READY` |
+| 1 | `STANDING` | `RGMSTANDING`, `RGMNOTHING_STD`, `RGMWATER_R_STD`, `RGMWATER_N_STD`, `RGMPISTOLBREATH`, `RGMDBLBREATH`, `BGMSTANDING`, `BGMNOTHING_STD`, `BGMWATER_R_STD`, `BGMWATER_N_STD`, `BGMTHREATENSTAND`, `BGMPISTOLBREATH`, `BGMDBLBREATH`, `RGFSTANDING`, `RGFNOTHING_STD`, `RGFWATER_R_STD`, `RGFWATER_N_STD`, `RGFPISTOLBREATH`, `RGFDBLBREATH`, `AFMONSTERSTANDING`, `LVBREATH`, `IBREATH`, `QUEENMONSTERSTANDING`, `FATMANSTANDING`, `MANCIVSTANDING`, `MINICIVSTANDING`, `DRESSCIVSTANDING`, `HATKIDCIVSTANDING`, `KIDCIVSTANDING`, `CRIPCIVSTANDING`, `COWSTANDING`, `CROWWALKING`, `CROWEATING`, `CATBREATH`, `ROBOTNWBREATH`, `HUMVEE_BASIC`, `TANKNW_READY`, `TANKNE_READY`, `ELDORADO_BASIC`, `ICECREAMTRUCK_BASIC`, `JEEP_BASIC`, `ARMED_CAR_READY` |
+| 2 | `KNEEL_DOWN` | `RGMCROUCHING`, `RGMNOTHING_CROUCH`, `BGMCROUCHING`, `BGMNOTHING_CROUCH`, `RGFCROUCHING`, `RGFNOTHING_CROUCH`, `FATMANCOWER`, `MANCIVCOWER`, `MINICOWER`, `DRESSCIVCOWER`, `HATKIDCIVCOWER`, `KIDCIVCOWER` |
+| 3 | `CROUCHING` | `RGMCROUCHING`, `RGMNOTHING_CROUCH`, `BGMCROUCHING`, `BGMNOTHING_CROUCH`, `RGFCROUCHING`, `RGFNOTHING_CROUCH` |
+| 4 | `KNEEL_UP` | `RGMCROUCHING`, `RGMNOTHING_CROUCH`, `BGMCROUCHING`, `BGMNOTHING_CROUCH`, `RGFCROUCHING`, `RGFNOTHING_CROUCH`, `FATMANCOWER`, `MANCIVCOWER`, `MINICOWER`, `DRESSCIVCOWER`, `HATKIDCIVCOWER`, `KIDCIVCOWER` |
+| 5 | `SWATTING` | `RGMSNEAKING`, `RGMNOTHING_SWAT`, `BGMSNEAKING`, `BGMNOTHING_SWAT`, `RGFSNEAKING`, `RGFNOTHING_SWAT` |
+| 6 | `RUNNING` | `RGMRUNNING`, `RGMNOTHING_RUN`, `RGMWATER_R_WALK`, `RGMWATER_N_WALK`, `RGMPISTOL_RUN`, `BGMRUNNING`, `BGMNOTHING_RUN`, `BGMWATER_R_WALK`, `BGMWATER_N_WALK`, `BGMRUN2`, `BGMPISTOL_RUN`, `RGFRUNNING`, `RGFNOTHING_RUN`, `RGFWATER_R_WALK`, `RGFWATER_N_WALK`, `RGFPISTOL_RUN`, `AFMONSTERSTANDING`, `AFMONSTERWALKING`, `LVWALK`, `IWALK`, `QUEENMONSTERSTANDING`, `FATMANRUNNING`, `MANCIVRUNNING`, `MINICIVRUNNING`, `DRESSCIVRUNNING`, `HATKIDCIVRUNNING`, `KIDCIVRUNNING`, `CRIPCIVRUNNING`, `CATRUN`, `ROBOTNWWALK`, `HUMVEE_BASIC`, `TANKNW_READY`, `TANKNE_READY`, `ELDORADO_BASIC`, `ICECREAMTRUCK_BASIC`, `JEEP_BASIC`, `ARMED_CAR_READY` |
+| 7 | `PRONE_DOWN` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 8 | `CRAWLING` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 9 | `PRONE_UP` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 10 | `PRONE` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 11 | `READY_RIFLE_STAND` | `RGMSTANDAIM`, `RGMHANDGUN_S_SHOT`, `RGMWATER_N_AIM`, `RGMWATER_R_AIM`, `BGMSTANDAIM2`, `BGMSTANDAIM`, `BGMHANDGUN_S_SHOT`, `BGMWATER_N_AIM`, `BGMWATER_R_AIM`, `BGMSRAIMALT`, `RGFSTANDAIM`, `RGFHANDGUN_S_SHOT`, `RGFWATER_N_AIM`, `RGFWATER_R_AIM` |
+| 12 | `AIM_RIFLE_STAND` | `RGMSTANDAIM`, `RGMHANDGUN_S_SHOT`, `RGMWATER_N_AIM`, `RGMWATER_R_AIM`, `BGMSTANDAIM2`, `BGMSTANDAIM`, `BGMHANDGUN_S_SHOT`, `BGMWATER_N_AIM`, `BGMWATER_R_AIM`, `BGMSRAIMALT`, `RGFSTANDAIM`, `RGFHANDGUN_S_SHOT`, `RGFWATER_N_AIM`, `RGFWATER_R_AIM` |
+| 13 | `SHOOT_RIFLE_STAND` | `RGMSTANDAIM`, `RGMHANDGUN_S_SHOT`, `RGMWATER_N_AIM`, `RGMWATER_R_AIM`, `BGMSTANDAIM2`, `BGMSTANDAIM`, `BGMHANDGUN_S_SHOT`, `BGMWATER_N_AIM`, `BGMWATER_R_AIM`, `BGMSRAIMALT`, `RGFSTANDAIM`, `RGFHANDGUN_S_SHOT`, `RGFWATER_N_AIM`, `RGFWATER_R_AIM` |
+| 14 | `END_RIFLE_STAND` | `RGMSTANDAIM`, `RGMHANDGUN_S_SHOT`, `RGMWATER_N_AIM`, `RGMWATER_R_AIM`, `BGMSTANDAIM2`, `BGMSTANDAIM`, `BGMHANDGUN_S_SHOT`, `BGMWATER_N_AIM`, `BGMWATER_R_AIM`, `BGMSRAIMALT`, `RGFSTANDAIM`, `RGFHANDGUN_S_SHOT`, `RGFWATER_N_AIM`, `RGFWATER_R_AIM` |
+| 15 | `START_SWAT` | `RGMSNEAKING`, `RGMNOTHING_SWAT`, `BGMSNEAKING`, `BGMNOTHING_SWAT`, `RGFSNEAKING`, `RGFNOTHING_SWAT` |
+| 16 | `END_SWAT` | `RGMSNEAKING`, `RGMNOTHING_SWAT`, `BGMSNEAKING`, `BGMNOTHING_SWAT`, `RGFSNEAKING`, `RGFNOTHING_SWAT` |
+| 17 | `FLYBACK_HIT` | `RGMHITHARD`, `BGMHITHARD`, `RGFHITHARD` |
+| 18 | `READY_RIFLE_PRONE` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 19 | `AIM_RIFLE_PRONE` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 20 | `SHOOT_RIFLE_PRONE` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 21 | `END_RIFLE_PRONE` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 22 | `FALLBACK_DEATHTWICH` | `RGMHITHARD`, `BGMHITHARD`, `RGFHITHARD` |
+| 23 | `GENERIC_HIT_STAND` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 24 | `FLYBACK_HIT_BLOOD_STAND` | `RGMHITHARDBLOOD`, `BGMHITHARDBLOOD`, `RGFHITHARDBLOOD` |
+| 25 | `FLYBACK_HIT_DEATH` | `RGMHITHARD`, `BGMHITHARD`, `RGFHITHARD` |
+| 26 | `READY_RIFLE_CROUCH` | `RGMCROUCHAIM`, `RGMHANDGUN_C_SHOT`, `BGMCROUCHAIM`, `BGMHANDGUN_C_SHOT`, `RGFCROUCHAIM`, `RGFHANDGUN_C_SHOT` |
+| 27 | `AIM_RIFLE_CROUCH` | `RGMCROUCHAIM`, `RGMHANDGUN_C_SHOT`, `BGMCROUCHAIM`, `BGMHANDGUN_C_SHOT`, `RGFCROUCHAIM`, `RGFHANDGUN_C_SHOT` |
+| 28 | `SHOOT_RIFLE_CROUCH` | `RGMCROUCHAIM`, `RGMHANDGUN_C_SHOT`, `BGMCROUCHAIM`, `BGMHANDGUN_C_SHOT`, `RGFCROUCHAIM`, `RGFHANDGUN_C_SHOT` |
+| 29 | `END_RIFLE_CROUCH` | `RGMCROUCHAIM`, `RGMHANDGUN_C_SHOT`, `BGMCROUCHAIM`, `BGMHANDGUN_C_SHOT`, `RGFCROUCHAIM`, `RGFHANDGUN_C_SHOT` |
+| 30 | `FALLBACK_HIT_STAND` | `RGMHITFALLBACK`, `BGMHITFALLBACK`, `RGFHITFALLBACK` |
+| 31 | `ROLLOVER` | `RGMROLLOVER`, `BGMROLLOVER`, `RGFROLLOVER` |
+| 32 | `CLIMBUPROOF` | `RGMCLIMBROOF`, `BGMCLIMBROOF`, `RGFCLIMBROOF` |
+| 33 | `FALLOFF` | `RGMFALL`, `BGMFALL`, `RGFFALL` |
+| 34 | `GETUP_FROM_ROLLOVER` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 35 | `CLIMBDOWNROOF` | `RGMCLIMBROOF`, `BGMCLIMBROOF`, `RGFCLIMBROOF` |
+| 36 | `FALLFORWARD_ROOF` | `RGMFALLF`, `BGMFALLF`, `RGFFALLF` |
+| 37 | `GENERIC_HIT_DEATHTWITCHNB` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 38 | `GENERIC_HIT_DEATHTWITCHB` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 39 | `FALLBACK_HIT_DEATHTWITCHNB` | `RGMHITFALLBACK`, `BGMHITFALLBACK`, `RGFHITFALLBACK` |
+| 40 | `FALLBACK_HIT_DEATHTWITCHB` | `RGMHITFALLBACK`, `BGMHITFALLBACK`, `RGFHITFALLBACK` |
+| 41 | `GENERIC_HIT_DEATH` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 42 | `FALLBACK_HIT_DEATH` | `RGMHITFALLBACK`, `BGMHITFALLBACK`, `RGFHITFALLBACK` |
+| 43 | `GENERIC_HIT_CROUCH` | `RGMHITCROUCH`, `BGMHITCROUCH`, `RGFHITCROUCH` |
+| 44 | `STANDING_BURST` | `RGMSTANDAIM`, `RGMHANDGUN_S_SHOT`, `RGMWATER_N_AIM`, `RGMWATER_R_AIM`, `BGMSTANDAIM2`, `BGMSTANDAIM`, `BGMHANDGUN_S_SHOT`, `BGMWATER_N_AIM`, `BGMWATER_R_AIM`, `BGMSRAIMALT`, `RGFSTANDAIM`, `RGFHANDGUN_S_SHOT`, `RGFWATER_N_AIM`, `RGFWATER_R_AIM` |
+| 45 | `STANDING_BURST_HIT` | `RGMHITHARD`, `BGMHITHARD`, `RGFHITHARD` |
+| 46 | `FALLFORWARD_FROMHIT_STAND` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 47 | `FALLFORWARD_FROMHIT_CROUCH` | `RGMHITCROUCH`, `BGMHITCROUCH`, `RGFHITCROUCH`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 48 | `ENDFALLFORWARD_FROMHIT_CROUCH` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 49 | `GENERIC_HIT_PRONE` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 50 | `PRONE_HIT_DEATH` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 51 | `PRONE_LAY_FROMHIT` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 52 | `PRONE_HIT_DEATHTWITCHNB` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 53 | `PRONE_HIT_DEATHTWITCHB` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 54 | `ADULTMONSTER_BREATHING` | `AFMONSTERSTANDING` |
+| 55 | `ADULTMONSTER_WALKING` | `AFMONSTERWALKING` |
+| 56 | `ADULTMONSTER_ATTACKING` | `AFMONSTERATTACK` |
+| 57 | `FLYBACK_HITDEATH_STOP` | `RGMHITHARD`, `BGMHITHARD`, `RGFHITHARD` |
+| 58 | `FALLFORWARD_HITDEATH_STOP` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 59 | `FALLBACK_HITDEATH_STOP` | `RGMHITFALLBACK`, `BGMHITFALLBACK`, `RGFHITFALLBACK` |
+| 60 | `PRONE_HITDEATH_STOP` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 61 | `FLYBACKHIT_STOP` | `RGMHITHARD`, `BGMHITHARD`, `RGFHITHARD` |
+| 62 | `FALLBACKHIT_STOP` | `RGMHITFALLBACK`, `BGMHITFALLBACK`, `RGFHITFALLBACK` |
+| 63 | `FALLOFF_STOP` | `RGMFALL`, `BGMFALL`, `RGFFALL` |
+| 64 | `FALLOFF_FORWARD_STOP` | `RGMFALLF`, `BGMFALLF`, `RGFFALLF` |
+| 65 | `STAND_FALLFORWARD_STOP` | `RGMHITSTAND`, `BGMHITSTAND`, `RGFHITSTAND`, `FATMANDIE`, `MANCIVDIE`, `MINICIVDIE`, `DRESSCIVDIE`, `HATKIDCIVDIE`, `KIDCIVDIE` |
+| 66 | `PRONE_LAYFROMHIT_STOP` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 67 | `HOPFENCE` | `RGMHOPFENCE`, `BGMHOPFENCE`, `RGFHOPFENCE` |
+| 68 | `ADULTMONSTER_HIT` | `AFMONSTERDIE` |
+| 69 | `ADULTMONSTER_DYING` | `AFMONSTERDIE` |
+| 70 | `ADULTMONSTER_DYING_STOP` | `AFMONSTERDIE` |
+| 71 | `PUNCH_BREATH` | `RGMPUNCH`, `BGMPUNCH`, `RGFPUNCH`, `MANCIVPUNCH` |
+| 72 | `PUNCH` | `RGMPUNCH`, `BGMPUNCH`, `RGFPUNCH`, `MANCIVPUNCH` |
+| 73 | `NOTHING_STAND` | `RGMNOTHING_STD`, `BGMNOTHING_STD`, `RGFNOTHING_STD` |
+| 74 | `JFK_HITDEATH` | `RGMDIE_JFK`, `BGMDIE_JFK`, `RGFDIE_JFK`, `HATKIDCIVJFK`, `KIDCIVJFK` |
+| 75 | `JFK_HITDEATH_STOP` | `RGMDIE_JFK`, `BGMDIE_JFK`, `RGFDIE_JFK`, `HATKIDCIVJFK`, `KIDCIVJFK` |
+| 76 | `JFK_HITDEATH_TWITCHB` | `RGMDIE_JFK`, `BGMDIE_JFK`, `RGFDIE_JFK`, `HATKIDCIVJFK`, `KIDCIVJFK` |
+| 77 | `FIRE_STAND_BURST_SPREAD` | `RGMSTANDAIM`, `RGMHANDGUN_S_SHOT`, `RGMWATER_N_AIM`, `RGMWATER_R_AIM`, `BGMSTANDAIM2`, `BGMSTANDAIM`, `BGMHANDGUN_S_SHOT`, `BGMWATER_N_AIM`, `BGMWATER_R_AIM`, `BGMSRAIMALT`, `RGFSTANDAIM`, `RGFHANDGUN_S_SHOT`, `RGFWATER_N_AIM`, `RGFWATER_R_AIM` |
+| 78 | `FALLOFF_DEATH` | `RGMFALL`, `BGMFALL`, `RGFFALL` |
+| 79 | `FALLOFF_DEATH_STOP` | `RGMFALL`, `BGMFALL` |
+| 80 | `FALLOFF_TWITCHB` | `RGMFALL`, `BGMFALL` |
+| 81 | `FALLOFF_TWITCHNB` | `RGMFALL`, `BGMFALL` |
+| 82 | `FALLOFF_FORWARD_DEATH` | `RGMFALLF`, `BGMFALLF` |
+| 83 | `FALLOFF_FORWARD_DEATH_STOP` | `RGMFALLF`, `BGMFALLF` |
+| 84 | `FALLOFF_FORWARD_TWITCHB` | `RGMFALLF`, `BGMFALLF` |
+| 85 | `FALLOFF_FORWARD_TWITCHNB` | `RGMFALLF`, `BGMFALLF` |
+| 86 | `OPEN_DOOR` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `FATMANACT`, `MANCIVACT`, `MINIACT`, `DRESSCIVACT`, `HATKIDCIVACT`, `KIDCIVACT` |
+| 87 | `OPEN_STRUCT` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `FATMANACT`, `MANCIVACT`, `MINIACT`, `DRESSCIVACT`, `HATKIDCIVACT`, `KIDCIVACT` |
+| 88 | `PICKUP_ITEM` | `RGMPICKUP`, `BGMPICKUP`, `RGFPICKUP` |
+| 89 | `DROP_ITEM` | `RGMPICKUP`, `BGMPICKUP`, `RGFPICKUP` |
+| 90 | `SLICE` | `RGMSLICE`, `BGMSLICE`, `RGFSLICE` |
+| 91 | `STAB` | `RGMSTAB`, `BGMSTAB`, `RGFSTAB` |
+| 92 | `CROUCH_STAB` | `RGMCSTAB`, `BGMCSTAB`, `RGFCSTAB` |
+| 93 | `START_AID` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 94 | `GIVING_AID` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 95 | `END_AID` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 96 | `DODGE_ONE` | `RGMDODGE`, `BGMDODGE`, `RGFDODGE` |
+| 97 | `FATCIV_ASS_SCRATCH` | `FATMANASS` |
+| 98 | `READY_DUAL_STAND` | `RGMSTANDDWALAIM`, `RGMWATER_DBLSHT`, `BGMSTANDDWALAIM`, `BGMWATER_DBLSHT`, `RGFSTANDDWALAIM`, `RGFWATER_DBLSHT` |
+| 99 | `AIM_DUAL_STAND` | `RGMSTANDDWALAIM`, `RGMWATER_DBLSHT`, `BGMSTANDDWALAIM`, `BGMWATER_DBLSHT`, `RGFSTANDDWALAIM`, `RGFWATER_DBLSHT` |
+| 100 | `SHOOT_DUAL_STAND` | `RGMSTANDDWALAIM`, `RGMWATER_DBLSHT`, `BGMSTANDDWALAIM`, `BGMWATER_DBLSHT`, `RGFSTANDDWALAIM`, `RGFWATER_DBLSHT` |
+| 101 | `END_DUAL_STAND` | `RGMSTANDDWALAIM`, `RGMWATER_DBLSHT`, `BGMSTANDDWALAIM`, `BGMWATER_DBLSHT`, `RGFSTANDDWALAIM`, `RGFWATER_DBLSHT` |
+| 102 | `RAISE_RIFLE` | `RGMRAISE`, `BGMRAISE`, `BGMRAISE2`, `RGFRAISE` |
+| 103 | `LOWER_RIFLE` | `RGMRAISE`, `BGMRAISE`, `BGMRAISE2`, `RGFRAISE` |
+| 104 | `BODYEXPLODING` | `BODYEXPLODE` |
+| 105 | `THROW_ITEM` | `RGMTHROW`, `RGMWATERTHROW`, `BGMTHROW`, `BGMWATERTHROW`, `RGFTHROW`, `RGFWATERTHROW` |
+| 106 | `LOB_ITEM` | `RGMLOB`, `RGMWATERTHROW`, `BGMLOB`, `BGMWATERTHROW`, `RGFLOB`, `RGFWATERTHROW` |
+| 107 | `QUEEN_MONSTER_BREATHING` | `QUEENMONSTERSTANDING` |
+| 108 | `CROUCHED_BURST` | `RGMCROUCHAIM`, `RGMHANDGUN_C_SHOT`, `BGMCROUCHAIM`, `BGMHANDGUN_C_SHOT`, `RGFCROUCHAIM`, `RGFHANDGUN_C_SHOT` |
+| 109 | `PRONE_BURST` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 110 | `NOTUSEDANIM1` | No pairing |
+| 111 | `BIGBUY_FLEX` | `BGMFLEX` |
+| 112 | `BIGBUY_STRECH` | `BGMSTRECH` |
+| 113 | `BIGBUY_SHOEDUST` | `BGMSHOEDUST` |
+| 114 | `BIGBUY_HEADTURN` | `BGMHEADTURN` |
+| 115 | `MINIGIRL_STOCKING` | `MINISTOCKING` |
+| 116 | `GIVE_ITEM` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `FATMANACT`, `MANCIVACT`, `MINIACT`, `DRESSCIVACT`, `HATKIDCIVACT`, `KIDCIVACT` |
+| 117 | `CLIMB_CLIFF` | `RGMMCLIMB` |
+| 118 | `COW_EATING` | `COWEAT` |
+| 119 | `COW_HIT` | `COWDIE` |
+| 120 | `COW_DYING` | `COWDIE` |
+| 121 | `COW_DYING_STOP` | `COWDIE` |
+| 122 | `WATER_HIT` | `RGMWATER_DIE`, `BGMWATER_DIE`, `RGFWATER_DIE` |
+| 123 | `WATER_DIE` | `RGMWATER_DIE`, `BGMWATER_DIE`, `RGFWATER_DIE` |
+| 124 | `WATER_DIE_STOP` | `RGMWATER_DIE`, `BGMWATER_DIE`, `RGFWATER_DIE` |
+| 125 | `CROW_WALK` | `CROWWALKING` |
+| 126 | `CROW_TAKEOFF` | `CROWFLYING` |
+| 127 | `CROW_LAND` | `CROWFLYING` |
+| 128 | `CROW_FLY` | `CROWFLYING` |
+| 129 | `CROW_EAT` | `CROWEATING` |
+| 130 | `HELIDROP` | `RGMHELIDROP`, `BGMHELIDROP`, `RGFHELIDROP` |
+| 131 | `FEM_CLEAN` | `RGFCLEAN` |
+| 132 | `FEM_KICKSN` | `RGFKICKSN` |
+| 133 | `FEM_LOOK` | `RGM_LOOK`, `RGFALOOK` |
+| 134 | `FEM_WIPE` | `RGFWIPE` |
+| 135 | `REG_SQUISH` | `RGM_SQUISH` |
+| 136 | `REG_PULL` | `RGM_PULL` |
+| 137 | `REG_SPIT` | `RGM_SPIT` |
+| 138 | `HATKID_YOYO` | `HATKIDCIVYOYO` |
+| 139 | `KID_ARMPIT` | `KIDCIVARMPIT` |
+| 140 | `MONSTER_CLOSE_ATTACK` | `AFMONSTERCLOSEATTACK` |
+| 141 | `MONSTER_SPIT_ATTACK` | `AFMONSTERSPITATTACK` |
+| 142 | `MONSTER_BEGIN_EATTING_FLESH` | `AFMONSTEREATING` |
+| 143 | `MONSTER_EATTING_FLESH` | `AFMONSTEREATING` |
+| 144 | `MONSTER_END_EATTING_FLESH` | `AFMONSTEREATING` |
+| 145 | `BLOODCAT_RUN` | `CATRUN` |
+| 146 | `BLOODCAT_STARTREADY` | `CATREADY` |
+| 147 | `BLOODCAT_READY` | `CATREADY` |
+| 148 | `BLOODCAT_ENDREADY` | `CATREADY` |
+| 149 | `BLOODCAT_HIT` | `CATHIT` |
+| 150 | `BLOODCAT_DYING` | `CATDIE` |
+| 151 | `BLOODCAT_DYING_STOP` | `CATDIE` |
+| 152 | `BLOODCAT_SWIPE` | `CATSWIPE` |
+| 153 | `NINJA_GOTOBREATH` | `RGMLOWKICK` |
+| 154 | `NINJA_BREATH` | `RGMLOWKICK` |
+| 155 | `NINJA_LOWKICK` | `RGMLOWKICK` |
+| 156 | `NINJA_PUNCH` | `RGMNPUNCH` |
+| 157 | `NINJA_SPINKICK` | `RGMSPINKICK` |
+| 158 | `END_OPEN_DOOR` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `FATMANACT`, `MANCIVACT`, `MINIACT`, `DRESSCIVACT`, `HATKIDCIVACT`, `KIDCIVACT` |
+| 159 | `END_OPEN_LOCKED_DOOR` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `FATMANACT`, `MANCIVACT`, `MINIACT`, `DRESSCIVACT`, `HATKIDCIVACT`, `KIDCIVACT` |
+| 160 | `KICK_DOOR` | `RGMKICKDOOR`, `BGMKICKDOOR`, `RGFKICKDOOR` |
+| 161 | `CLOSE_DOOR` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `FATMANACT`, `MANCIVACT`, `MINIACT`, `DRESSCIVACT`, `HATKIDCIVACT`, `KIDCIVACT` |
+| 162 | `RIFLE_STAND_HIT` | `RGMRHIT`, `BGMRHIT`, `RGFRHIT` |
+| 163 | `DEEP_WATER_TRED` | `RGMDEEPWATER_TRED`, `BGMDEEPWATER_TRED`, `RGFDEEPWATER_TRED` |
+| 164 | `DEEP_WATER_SWIM` | `RGMDEEPWATER_SWIM`, `BGMDEEPWATER_SWIM`, `RGFDEEPWATER_SWIM` |
+| 165 | `DEEP_WATER_HIT` | `RGMDEEPWATER_DIE`, `BGMDEEPWATER_DIE`, `RGFDEEPWATER_DIE` |
+| 166 | `DEEP_WATER_DIE` | `RGMDEEPWATER_DIE`, `BGMDEEPWATER_DIE`, `RGFDEEPWATER_DIE` |
+| 167 | `DEEP_WATER_DIE_STOPPING` | `RGMWATER_DIE`, `BGMWATER_DIE`, `RGFWATER_DIE` |
+| 168 | `DEEP_WATER_DIE_STOP` | `RGMWATER_DIE`, `BGMWATER_DIE`, `RGFWATER_DIE` |
+| 169 | `LOW_TO_DEEP_WATER` | `RGMWATER_TRANS`, `BGMWATER_TRANS`, `RGFWATER_TRANS` |
+| 170 | `DEEP_TO_LOW_WATER` | `RGMWATER_TRANS`, `BGMWATER_TRANS`, `RGFWATER_TRANS` |
+| 171 | `GOTO_SLEEP` | `RGMSLEEP`, `BGMSLEEP`, `RGFSLEEP`, `FATMANSTANDING`, `MANCIVSTANDING`, `MINICIVSTANDING`, `DRESSCIVSTANDING`, `HATKIDCIVSTANDING`, `KIDCIVSTANDING`, `CRIPCIVSTANDING` |
+| 172 | `SLEEPING` | `RGMSLEEP`, `BGMSLEEP`, `RGFSLEEP`, `FATMANSTANDING`, `MANCIVSTANDING`, `MINICIVSTANDING`, `DRESSCIVSTANDING`, `HATKIDCIVSTANDING`, `KIDCIVSTANDING`, `CRIPCIVSTANDING` |
+| 173 | `WKAEUP_FROM_SLEEP` | `RGMSLEEP`, `BGMSLEEP`, `RGFSLEEP`, `FATMANSTANDING`, `MANCIVSTANDING`, `MINICIVSTANDING`, `DRESSCIVSTANDING`, `HATKIDCIVSTANDING`, `KIDCIVSTANDING`, `CRIPCIVSTANDING` |
+| 174 | `FIRE_LOW_STAND` | `RGMSHOOT_LOW`, `RGMPISTOLSHOOTLOW`, `BGMSHOOT_LOW`, `BGMPISTOLSHOOTLOW`, `RGFSHOOT_LOW`, `RGFPISTOLSHOOTLOW` |
+| 175 | `FIRE_BURST_LOW_STAND` | `RGMSHOOT_LOW`, `RGMPISTOLSHOOTLOW`, `BGMSHOOT_LOW`, `BGMPISTOLSHOOTLOW`, `RGFSHOOT_LOW`, `RGFPISTOLSHOOTLOW` |
+| 176 | `LARVAE_BREATH` | `LVBREATH` |
+| 177 | `LARVAE_HIT` | `LVDIE` |
+| 178 | `LARVAE_DIE` | `LVDIE` |
+| 179 | `LARVAE_DIE_STOP` | `LVDIE` |
+| 180 | `LARVAE_WALK` | `LVWALK` |
+| 181 | `INFANT_HIT` | `IDIE` |
+| 182 | `INFANT_DIE` | `IDIE` |
+| 183 | `INFANT_DIE_STOP` | `IDIE` |
+| 184 | `INFANT_ATTACK` | `IATTACK` |
+| 185 | `INFANT_BEGIN_EATTING_FLESH` | `IEAT` |
+| 186 | `INFANT_EATTING_FLESH` | `IEAT` |
+| 187 | `INFANT_END_EATTING_FLESH` | `IEAT` |
+| 188 | `MONSTER_UP` | `AFMUP` |
+| 189 | `MONSTER_JUMP` | `AFMJUMP` |
+| 190 | `STANDING_SHOOT_UNJAM` | `RGMSTANDAIM`, `RGMHANDGUN_S_SHOT`, `RGMWATER_N_AIM`, `RGMWATER_R_AIM`, `BGMSTANDAIM`, `BGMHANDGUN_S_SHOT`, `BGMWATER_N_AIM`, `BGMWATER_R_AIM`, `RGFSTANDAIM`, `RGFHANDGUN_S_SHOT`, `RGFWATER_N_AIM`, `RGFWATER_R_AIM` |
+| 191 | `CROUCH_SHOOT_UNJAM` | `RGMCROUCHAIM`, `RGMHANDGUN_C_SHOT`, `BGMCROUCHAIM`, `BGMHANDGUN_C_SHOT`, `RGFCROUCHAIM`, `RGFHANDGUN_C_SHOT` |
+| 192 | `PRONE_SHOOT_UNJAM` | `RGMPRONE`, `RGMHANDGUN_PRONE`, `BGMPRONE`, `BGMHANDGUN_PRONE`, `RGFPRONE`, `RGFHANDGUN_PRONE` |
+| 193 | `STANDING_SHOOT_DWEL_UNJAM` | `RGMSTANDDWALAIM`, `BGMSTANDDWALAIM`, `RGFSTANDDWALAIM` |
+| 194 | `STANDING_SHOOT_LOW_UNJAM` | `RGMSHOOT_LOW`, `BGMSHOOT_LOW`, `RGFSHOOT_LOW` |
+| 195 | `READY_DUAL_CROUCH` | `RGMCDBLSHOT`, `BGMCDBLSHOT`, `RGFCDBLSHOT` |
+| 196 | `AIM_DUAL_CROUCH` | `RGMCDBLSHOT`, `BGMCDBLSHOT`, `RGFCDBLSHOT` |
+| 197 | `SHOOT_DUAL_CROUCH` | `RGMCDBLSHOT`, `BGMCDBLSHOT`, `RGFCDBLSHOT` |
+| 198 | `END_DUAL_CROUCH` | `RGMCDBLSHOT`, `BGMCDBLSHOT`, `RGFCDBLSHOT` |
+| 199 | `CROUCH_SHOOT_DWEL_UNJAM` | `RGMCDBLSHOT`, `BGMCDBLSHOT`, `RGFCDBLSHOT` |
+| 200 | `ADJACENT_GET_ITEM` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `FATMANACT`, `MANCIVACT`, `MINIACT`, `DRESSCIVACT`, `HATKIDCIVACT`, `KIDCIVACT` |
+| 201 | `CUTTING_FENCE` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 202 | `CRIPPLE_BEG` | `CRIPCIVBEG` |
+| 203 | `CRIPPLE_HIT` | `CRIPCIVDIE` |
+| 204 | `CRIPPLE_DIE` | `CRIPCIVDIE` |
+| 205 | `CRIPPLE_DIE_STOP` | `CRIPCIVDIE` |
+| 206 | `CRIPPLE_DIE_FLYBACK` | `CRIPCIVDIE2` |
+| 207 | `CRIPPLE_DIE_FLYBACK_STOP` | `CRIPCIVDIE2` |
+| 208 | `CRIPPLE_KICKOUT` | `CRIPCIVKICK` |
+| 209 | `FROM_INJURED_TRANSITION` | `RGMHURTTRANS`, `BGMHURTTRANS`, `RGFHURTTRANS` |
+| 210 | `THROW_KNIFE` | `RGMTHROWKNIFE`, `BGMTHROWKNIFE`, `RGFTHROWKNIFE` |
+| 211 | `KNIFE_BREATH` | `RGMBREATHKNIFE`, `BGMBREATHKNIFE`, `RGFBREATHKNIFE` |
+| 212 | `KNIFE_GOTOBREATH` | `RGMBREATHKNIFE`, `BGMBREATHKNIFE`, `RGFBREATHKNIFE` |
+| 213 | `KNIFE_ENDBREATH` | `RGMBREATHKNIFE`, `BGMBREATHKNIFE`, `RGFBREATHKNIFE` |
+| 214 | `ROBOTNW_HIT` | `ROBOTNWHIT` |
+| 215 | `ROBOTNW_DIE` | `ROBOTNWDIE` |
+| 216 | `ROBOTNW_DIE_STOP` | `ROBOTNWDIE` |
+| 217 | `CATCH_STANDING` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN` |
+| 218 | `CATCH_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 219 | `PLANT_BOMB` | `RGMPICKUP`, `BGMPICKUP`, `RGFPICKUP` |
+| 220 | `USE_REMOTE` | `RGMUSEREMOTE`, `BGMUSEREMOTE`, `RGFUSEREMOTE` |
+| 221 | `START_COWER` | `RGMCOWER`, `BGMCOWER`, `RGFCOWER`, `FATMANCOWER`, `MANCIVCOWER`, `MINICOWER`, `DRESSCIVCOWER`, `HATKIDCIVCOWER`, `KIDCIVCOWER` |
+| 222 | `COWERING` | `RGMCOWER`, `BGMCOWER`, `RGFCOWER`, `FATMANCOWER`, `MANCIVCOWER`, `MINICOWER`, `DRESSCIVCOWER`, `HATKIDCIVCOWER`, `KIDCIVCOWER` |
+| 223 | `END_COWER` | `RGMCOWER`, `BGMCOWER`, `RGFCOWER`, `FATMANCOWER`, `MANCIVCOWER`, `MINICOWER`, `DRESSCIVCOWER`, `HATKIDCIVCOWER`, `KIDCIVCOWER` |
+| 224 | `STEAL_ITEM` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN` |
+| 225 | `SHOOT_ROCKET` | `RGMROCKET`, `BGMROCKET`, `RGFROCKET` |
+| 226 | `CIV_DIE2` | `FATMANDIE2`, `MANCIVDIE2`, `MINIDIE2`, `DRESSCIVDIE2`, `HATKIDCIVDIE2`, `KIDCIVDIE2` |
+| 227 | `SHOOT_MORTAR` | `RGMMORTAR`, `BGMMORTAR`, `RGFMORTAR` |
+| 228 | `CROW_DIE` | `CROWDYING` |
+| 229 | `SIDE_STEP` | `RGMSIDESTEP`, `BGMSIDESTEP`, `RGFSIDESTEP` |
+| 230 | `WALK_BACKWARDS` | `RGMBASICWALKING`, `RGMNOTHING_WALK`, `BGMWALKING`, `BGMNOTHING_WALK`, `BGMWALK2`, `RGFWALKING`, `RGFNOTHING_WALK`, `IWALK`, `HUMVEE_BASIC`, `TANKNW_READY`, `TANKNE_READY`, `ELDORADO_BASIC`, `ICECREAMTRUCK_BASIC`, `JEEP_BASIC`, `ARMED_CAR_READY` |
+| 231 | `BEGIN_OPENSTRUCT` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `MANCIVACT` |
+| 232 | `END_OPENSTRUCT` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `MANCIVACT` |
+| 233 | `END_OPENSTRUCT_LOCKED` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN`, `MANCIVACT` |
+| 234 | `PUNCH_LOW` | `RGMPUNCHLOW`, `BGMPUNCHLOW`, `RGFPUNCHLOW` |
+| 235 | `PISTOL_SHOOT_LOW` | `RGMPISTOLSHOOTLOW`, `BGMPISTOLSHOOTLOW`, `RGFPISTOLSHOOTLOW` |
+| 236 | `DECAPITATE` | `RGMCSTAB`, `BGMCSTAB`, `RGFCSTAB` |
+| 237 | `BLOODCAT_BITE_ANIM` | `CATBITE` |
+| 238 | `BIGMERC_IDLE_NECK` | `BGMIDLENECK` |
+| 239 | `BIGMERC_CROUCH_TRANS_INTO` | `BGMCROUCHTRANS` |
+| 240 | `BIGMERC_CROUCH_TRANS_OUTOF` | `BGMCROUCHTRANS` |
+| 241 | `GOTO_PATIENT` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 242 | `BEING_PATIENT` | `RGMHITPRONE`, `BGMHITPRONE`, `RGFHITPRONE` |
+| 243 | `GOTO_DOCTOR` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 244 | `BEING_DOCTOR` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 245 | `END_DOCTOR` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 246 | `GOTO_REPAIRMAN` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 247 | `BEING_REPAIRMAN` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 248 | `END_REPAIRMAN` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 249 | `FALL_INTO_PIT` | `RGMFALL`, `BGMFALL`, `RGFFALL` |
+| 250 | `ROBOT_WALK` | `ROBOTNWWALK` |
+| 251 | `ROBOT_SHOOT` | `ROBOTNWSHOOT` |
+| 252 | `QUEEN_HIT` | `QUEENMONSTERDEATH` |
+| 253 | `QUEEN_DIE` | `QUEENMONSTERDEATH` |
+| 254 | `QUEEN_DIE_STOP` | `QUEENMONSTERDEATH` |
+| 255 | `QUEEN_INTO_READY` | `QUEENMONSTERREADY` |
+| 256 | `QUEEN_READY` | `QUEENMONSTERREADY` |
+| 257 | `QUEEN_END_READY` | `QUEENMONSTERREADY` |
+| 258 | `QUEEN_CALL` | `QUEENMONSTERREADY` |
+| 259 | `QUEEN_SPIT` | `QUEENMONSTERSPIT_SW`, `QUEENMONSTERSPIT_E`, `QUEENMONSTERSPIT_NE`, `QUEENMONSTERSPIT_S`, `QUEENMONSTERSPIT_SE` |
+| 260 | `QUEEN_SWIPE` | `QUEENMONSTERSWIPE` |
+| 261 | `RELOAD_ROBOT` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 262 | `END_CATCH` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN` |
+| 263 | `END_CROUCH_CATCH` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 264 | `AI_RADIO` | `RGMRADIO`, `BGMRADIO`, `RGFRADIO` |
+| 265 | `AI_CR_RADIO` | `RGMCRRADIO`, `BGMCRRADIO`, `RGFCRRADIO` |
+| 266 | `TANK_SHOOT` | `TANKNW_SHOOT`, `TANKNE_SHOOT`, `ARMED_CAR_SHOOT` |
+| 267 | `TANK_BURST` | `TANKNW_SHOOT`, `TANKNE_SHOOT`, `ARMED_CAR_SHOOT` |
+| 268 | `QUEEN_SLAP` | `RGFSLAP` |
+| 269 | `SLAP_HIT` | `RGMHITSTAND`, `MANCIVSMACKED` |
+| 270 | `TAKE_BLOOD_FROM_CORPSE` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 271 | `VEHICLE_DIE` | `HUMVEE_DIE`, `TANKNW_DIE`, `TANKNE_DIE`, `ELDORADO_DIE`, `JEEP_DIE`, `ARMED_CAR_DIE` |
+| 272 | `QUEEN_FRUSTRATED_SLAP` | `RGFSLAP` |
+| 273 | `CHARIOTS_OF_FIRE` | `RGMBURN` |
+| 274 | `AI_PULL_SWITCH` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN` |
+| 275 | `MONSTER_MELT` | `AFMMELT` |
+| 276 | `MERC_HURT_IDLE_ANIM` | `RGMHURTSTANDINGR`, `RGMHURTSTANDINGN`, `BGMHURTSTANDINGR`, `BGMHURTSTANDINGN`, `RGFHURTSTANDINGR`, `RGFHURTSTANDINGN` |
+| 277 | `END_HURT_WALKING` | `RGMHURTSTANDINGR`, `RGMHURTSTANDINGN`, `BGMHURTSTANDINGR`, `BGMHURTSTANDINGN`, `RGFHURTSTANDINGR`, `RGFHURTSTANDINGN` |
+| 278 | `PASS_OBJECT` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN` |
+| 279 | `DROP_ADJACENT_OBJECT` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN` |
+| 280 | `READY_DUAL_PRONE` | `RGMDWPRONE`, `BGMDWPRONE`, `RGFDWPRONE` |
+| 281 | `AIM_DUAL_PRONE` | `RGMDWPRONE`, `BGMDWPRONE`, `RGFDWPRONE` |
+| 282 | `SHOOT_DUAL_PRONE` | `RGMDWPRONE`, `BGMDWPRONE`, `RGFDWPRONE` |
+| 283 | `END_DUAL_PRONE` | `RGMDWPRONE`, `BGMDWPRONE`, `RGFDWPRONE` |
+| 284 | `PRONE_SHOOT_DWEL_UNJAM` | `RGMDWPRONE`, `BGMDWPRONE`, `RGFDWPRONE` |
+| 285 | `PICK_LOCK` | `RGMOPEN`, `BGMOPEN`, `RGFOPEN` |
+| 286 | `OPEN_DOOR_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 287 | `BEGIN_OPENSTRUCT_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 288 | `CLOSE_DOOR_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 289 | `OPEN_STRUCT_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 290 | `END_OPEN_DOOR_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 291 | `END_OPENSTRUCT_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 292 | `END_OPEN_LOCKED_DOOR_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 293 | `END_OPENSTRUCT_LOCKED_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 294 | `DRUNK_IDLE` | `RGMDRUNK`, `RGMPISTOLDRUNK`, `BGMDRUNK`, `BGMPISTOLDRUNK`, `RGFDRUNK` |
+| 295 | `CROWBAR_ATTACK` | `RGMCROWBAR`, `BGMCROWBAR`, `RGFCROWBAR` |
+| 296 | `CIV_COWER_HIT` | `FATMANCOWERHIT`, `MANCIVCOWERHIT`, `MINICOWERHIT`, `DRESSCIVCOWERHIT`, `HATKIDCIVCOWERHIT`, `KIDCIVCOWERHIT` |
+| 297 | `BLOODCAT_WALK_BACKWARDS` | `CATWALK` |
+| 298 | `MONSTER_WALK_BACKWARDS` | `AFMONSTERWALKING` |
+| 299 | `KID_SKIPPING` | `HATKIDCIVSKIP`, `KIDCIVSKIP` |
+| 300 | `ROBOT_BURST_SHOOT` | `ROBOTNWSHOOT` |
+| 301 | `ATTACH_CAN_TO_STRING` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 302 | `SWAT_BACKWARDS` | `RGMSNEAKING`, `BGMSNEAKING`, `RGFSNEAKING` |
+| 303 | `JUMP_OVER_BLOCKING_PERSON` | `RGMJUMPOVER`, `BGMJUMPOVER`, `RGFJUMPOVER` |
+| 304 | `REFUEL_VEHICLE` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 305 | `ROBOT_CAMERA_NOT_MOVING` | `ROBOTNWBREATH` |
+| 306 | `CRIPPLE_OPEN_DOOR` | `CRIPCIVBEG` |
+| 307 | `CRIPPLE_CLOSE_DOOR` | `CRIPCIVBEG` |
+| 308 | `CRIPPLE_END_OPEN_DOOR` | `CRIPCIVBEG` |
+| 309 | `CRIPPLE_END_OPEN_LOCKED_DOOR` | `CRIPCIVBEG` |
+| 310 | `LOCKPICK_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 311 | `THROW_ITEM_CROUCHED` | `RGMCRTHROW`, `BGMCRTHROW`, `RGFCRTHROW` |
+| 312 | `BIGGUY_STONE` | `BGMWITHSTONE` |
+| 313 | `SHOOT_ROCKET_CROUCHED` | `RGMCRROCKET`, `BGMCRROCKET`, `RGFCRROCKET` |
+| 314 | `SWATTING_WK` | `RGMSWKNIFE`, `BGMSWKNIFE`, `RGFSWKNIFE` |
+| 315 | `SWAT_BACKWARDS_WK` | `RGMSWKNIFE`, `BGMSWKNIFE`, `RGFSWKNIFE` |
+| 316 | `SWAT_BACKWARDS_NOTHING` | `RGMNOTHING_SWAT`, `BGMNOTHING_SWAT`, `RGFNOTHING_SWAT` |
+| 317 | `THROW_GRENADE_STANCE` | `RGMSTHRG`, `BGMSTHRG`, `RGFSTHRG` |
+| 318 | `LOB_GRENADE_STANCE` | `RGMSLOBG`, `BGMSLOBG`, `RGFSLOBG` |
+| 319 | `ROLL_PRONE_R` | `RGMROLL_PR`, `BGMROLL_PR`, `RGFROLL_PR` |
+| 320 | `ROLL_PRONE_L` | `RGMROLL_PR`, `BGMROLL_PR`, `RGFROLL_PR` |
+| 321 | `JUMPUPWALL` | `RGMWALLJUMP`, `BGMWALLJUMP`, `RGFWALLJUMP` |
+| 322 | `JUMPDOWNWALL` | `RGMWALLJUMP`, `BGMWALLJUMP`, `RGFWALLJUMP` |
+| 323 | `JUMPWINDOWS` | `RGMJUMPWINDOWS`, `BGMJUMPWINDOWS`, `RGFJUMPWINDOWS` |
+| 324 | `THROW_KNIFE_SP_BM` | `BGMTHROWKNIFE2` |
+| 325 | `RUNNING_W_PISTOL` | Helper for RUNNING |
+| 326 | `SIDE_STEP_WEAPON_RDY` | `RGMSIDESTEP_R_RDY`, `RGMSIDESTEP_P_RDY`, `BGMSIDESTEP_R_RDY`, `BGMSIDESTEP_P_RDY`, `BGMSIDESTEP_R_RDY2`, `RGFSIDESTEP_R_RDY`, `RGFSIDESTEP_P_RDY` |
+| 327 | `SIDE_STEP_DUAL_RDY` | `RGMSIDESTEP_D_RDY`, `BGMSIDESTEP_D_RDY`, `RGFSIDESTEP_D_RDY` |
+| 328 | `SIDE_STEP_CROUCH_RIFLE` | `RGMSIDESTEP_CROUCH_R_RDY`, `BGMSIDESTEP_CROUCH_R_RDY`, `RGFSIDESTEP_CROUCH_R_RDY` |
+| 329 | `SIDE_STEP_CROUCH_PISTOL` | `RGMSIDESTEP_CROUCH_P_RDY`, `BGMSIDESTEP_CROUCH_P_RDY`, `RGFSIDESTEP_CROUCH_P_RDY` |
+| 330 | `SIDE_STEP_CROUCH_DUAL` | `RGMSIDESTEP_CROUCH_D_RDY`, `BGMSIDESTEP_CROUCH_D_RDY`, `RGFSIDESTEP_CROUCH_D_RDY` |
+| 331 | `WALKING_WEAPON_RDY` | `RGMWALK_R_RDY`, `RGMWALK_P_RDY`, `BGMWALK_R_RDY`, `BGMWALK_P_RDY`, `BGMWALK_R_RDY2`, `RGFWALK_R_RDY`, `RGFWALK_P_RDY` |
+| 332 | `WALKING_DUAL_RDY` | `RGMWALK_D_RDY`, `BGMWALK_D_RDY`, `RGFWALK_D_RDY` |
+| 333 | `CROUCHEDMOVE_RIFLE_READY` | `RGMCROUCH_R_RDY`, `BGMCROUCH_R_RDY`, `RGFCROUCH_R_RDY` |
+| 334 | `CROUCHEDMOVE_PISTOL_READY` | `RGMCROUCH_P_RDY`, `BGMCROUCH_P_RDY`, `RGFCROUCH_P_RDY` |
+| 335 | `CROUCHEDMOVE_DUAL_READY` | `RGMCROUCH_D_RDY`, `BGMCROUCH_D_RDY`, `RGFCROUCH_D_RDY` |
+| 336 | `START_AID_PRN` | `RGMMEDICPRN`, `BGMMEDICPRN`, `RGFMEDICPRN` |
+| 337 | `GIVING_AID_PRN` | `RGMMEDICPRN`, `BGMMEDICPRN`, `RGFMEDICPRN` |
+| 338 | `END_AID_PRN` | `RGMMEDICPRN`, `BGMMEDICPRN`, `RGFMEDICPRN` |
+| 339 | `ADJACENT_GET_ITEM_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 340 | `STEAL_ITEM_CROUCHED` | `RGMMEDIC`, `BGMMEDIC`, `RGFMEDIC` |
+| 341 | `BURST_DUAL_STAND` | `RGMSTANDDWALAIM`, `RGMWATER_DBLSHT`, `BGMSTANDDWALAIM`, `BGMWATER_DBLSHT`, `RGFSTANDDWALAIM`, `RGFWATER_DBLSHT` |
+| 342 | `BURST_DUAL_CROUCH` | `RGMCDBLSHOT`, `BGMCDBLSHOT`, `RGFCDBLSHOT` |
+| 343 | `BURST_DUAL_PRONE` | `RGMDWPRONE`, `BGMDWPRONE`, `RGFDWPRONE` |
+| 344 | `READY_ALTERNATIVE_STAND` | `RGM_HIP_AIM`, `RGM_WATER_HIP_AIM`, `RGM_PFSHOT_AIM`, `BGM_HIP_AIM`, `BGM_WATER_HIP_AIM`, `BGMHIPAIMALT`, `BGM_PFSHOT_AIM`, `RGF_HIP_AIM`, `RGF_WATER_HIP_AIM`, `RGF_PFSHOT_AIM` |
+| 345 | `AIM_ALTERNATIVE_STAND` | `RGM_HIP_AIM`, `RGM_WATER_HIP_AIM`, `RGM_PFSHOT_AIM`, `BGM_HIP_AIM`, `BGM_WATER_HIP_AIM`, `BGMHIPAIMALT`, `BGM_PFSHOT_AIM`, `RGF_HIP_AIM`, `RGF_WATER_HIP_AIM`, `RGF_PFSHOT_AIM` |
+| 346 | `SHOOT_ALTERNATIVE_STAND` | `RGM_HIP_AIM`, `RGM_WATER_HIP_AIM`, `RGM_PFSHOT_AIM`, `BGM_HIP_AIM`, `BGM_WATER_HIP_AIM`, `BGMHIPAIMALT`, `BGM_PFSHOT_AIM`, `RGF_HIP_AIM`, `RGF_WATER_HIP_AIM`, `RGF_PFSHOT_AIM` |
+| 347 | `BURST_ALTERNATIVE_STAND` | `RGM_HIP_AIM`, `RGM_WATER_HIP_AIM`, `RGM_PFSHOT_AIM`, `BGM_HIP_AIM`, `BGM_WATER_HIP_AIM`, `BGMHIPAIMALT`, `BGM_PFSHOT_AIM`, `RGF_HIP_AIM`, `RGF_WATER_HIP_AIM`, `RGF_PFSHOT_AIM` |
+| 348 | `LOW_SHOT_ALTERNATIVE_STAND` | `RGM_HIP_LOW`, `RGMPISTOLSHOOTLOW`, `BGMSHOOT_LOW`, `BGMPISTOLSHOOTLOW`, `RGF_HIP_AIM`, `RGFPISTOLSHOOTLOW` |
+| 349 | `LOW_BURST_ALTERNATIVE_STAND` | `RGM_HIP_LOW`, `RGMPISTOLSHOOTLOW`, `BGMSHOOT_LOW`, `BGMPISTOLSHOOTLOW`, `RGF_HIP_AIM`, `RGFPISTOLSHOOTLOW` |
+| 350 | `UNREADY_ALTERNATIVE_STAND` | `RGM_HIP_AIM`, `RGM_WATER_HIP_AIM`, `RGM_PFSHOT_AIM`, `BGM_HIP_AIM`, `BGM_WATER_HIP_AIM`, `BGMHIPAIMALT`, `BGM_PFSHOT_AIM`, `RGF_HIP_AIM`, `RGF_WATER_HIP_AIM`, `RGF_PFSHOT_AIM` |
+| 351 | `UNJAM_ALTERNATIVE_STAND` | `RGM_HIP_AIM`, `RGM_WATER_HIP_AIM`, `RGM_PFSHOT_AIM`, `BGM_HIP_AIM`, `BGM_WATER_HIP_AIM`, `BGMHIPAIMALT`, `BGM_PFSHOT_AIM`, `RGF_HIP_AIM`, `RGF_WATER_HIP_AIM`, `RGF_PFSHOT_AIM` |
+| 352 | `LOW_UNJAM_ALTERNATIVE_STAND` | `RGM_HIP_LOW`, `RGMPISTOLSHOOTLOW`, `BGMSHOOT_LOW`, `BGMPISTOLSHOOTLOW`, `RGF_HIP_AIM`, `RGFPISTOLSHOOTLOW` |
+| 353 | `WALKING_ALTERNATIVE_RDY` | `RGMBASICWALKING`, `RGMWALK_P_RDY`, `BGMWALKING`, `BGMWALK2`, `BGMWALK_P_RDY`, `RGFWALKING`, `RGFWALK_P_RDY` |
+| 354 | `SIDE_STEP_ALTERNATIVE_RDY` | `RGMSIDESTEP`, `RGMSIDESTEP_P_RDY`, `BGMSIDESTEP`, `BGMSIDESTEP_P_RDY`, `RGFSIDESTEP`, `RGFSIDESTEP_P_RDY` |
+| 355 | `START_COWER_CROUCHED` | `RGMCOWER`, `BGMCOWER`, `RGFCOWER` |
+| 356 | `END_COWER_CROUCHED` | `RGMCOWER`, `BGMCOWER`, `RGFCOWER` |
+| 357 | `START_COWER_PRONE` | `RGM_COWER_PRONE`, `BGM_COWER_PRONE`, `RGF_COWER_PRONE` |
+| 358 | `COWERING_PRONE` | `RGM_COWER_PRONE`, `BGM_COWER_PRONE`, `RGF_COWER_PRONE` |
+| 359 | `END_COWER_PRONE` | `RGM_COWER_PRONE`, `BGM_COWER_PRONE`, `RGF_COWER_PRONE` |
+| 360 | `BIGMERC_IDLE_NECK2` | `BGMIDLENECK2` |
+| 361 | `FOCUSED_PUNCH` | `RGMPUNCH`, `BGMPUNCH`, `RGFPUNCH` |
+| 362 | `FOCUSED_STAB` | `RGMSTAB`, `BGMSTAB`, `RGFSTAB` |
+| 363 | `HTH_KICK` | `RGMKICKDOOR`, `BGMKICKDOOR`, `RGFKICKDOOR` |
+| 364 | `FOCUSED_HTH_KICK` | `RGMKICKDOOR`, `BGMKICKDOOR`, `RGFKICKDOOR` |
+| 365 | `LONG_JUMP` | `RGMJUMPOVER`, `BGMJUMPOVER`, `RGFJUMPOVER` |
+| 366 | `CRYO_DEATH` | `CRYO_EXPLODE` |
+| 367 | `CRYO_DEATH_CROUCHED` | `CRYO_EXPLODE_CROUCHED` |
+| 368 | `BAYONET_STAB_STANDING_VS_STANDING` | `RGMBAYONET_S_S`, `BGMBAYONET_S_S`, `RGFBAYONET_S_S` |
+| 369 | `BAYONET_STAB_STANDING_VS_PRONE` | `RGMBAYONET_S_P`, `BGMBAYONET_S_P`, `RGFBAYONET_S_P` |
+
+## Surface index
+
+All registered surfaces in enum order with original STI paths. Numeric indices are for debugging only. [Back to bodies](#bodies)
+
+| ID | surface | Original file | States across bodies |
+|---:|---|---|---|
+| 0 | `RGMBASICWALKING` | `ANIMS\S_MERC\S_R_WALK.STI` | `WALKING`, `WALK_BACKWARDS`, `WALKING_ALTERNATIVE_RDY` |
+| 1 | `RGMSTANDING` | `ANIMS\S_MERC\S_R_STD.STI` | `STANDING` |
+| 2 | `RGMCROUCHING` | `ANIMS\S_MERC\S_R_C.STI` | `KNEEL_DOWN`, `CROUCHING`, `KNEEL_UP` |
+| 3 | `RGMSNEAKING` | `ANIMS\S_MERC\S_R_SWAT.STI` | `SWATTING`, `START_SWAT`, `END_SWAT`, `SWAT_BACKWARDS` |
+| 4 | `RGMRUNNING` | `ANIMS\S_MERC\S_R_RUN.STI` | `RUNNING` |
+| 5 | `RGMPRONE` | `ANIMS\S_MERC\S_R_PRN.STI` | `PRONE_DOWN`, `CRAWLING`, `PRONE_UP`, `PRONE`, `READY_RIFLE_PRONE`, `AIM_RIFLE_PRONE`, `SHOOT_RIFLE_PRONE`, `END_RIFLE_PRONE`, `GETUP_FROM_ROLLOVER`, `PRONE_BURST`, `PRONE_SHOOT_UNJAM` |
+| 6 | `RGMSTANDAIM` | `ANIMS\S_MERC\S_SR_AIM.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 7 | `RGMHITHARD` | `ANIMS\S_MERC\S_DIEHD.STI` | `FLYBACK_HIT`, `FALLBACK_DEATHTWICH`, `FLYBACK_HIT_DEATH`, `STANDING_BURST_HIT`, `FLYBACK_HITDEATH_STOP`, `FLYBACKHIT_STOP` |
+| 8 | `RGMHITSTAND` | `ANIMS\S_MERC\S_DIEFWD.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP`, `SLAP_HIT` |
+| 9 | `RGMHITHARDBLOOD` | `ANIMS\S_MERC\S_DIEHDB.STI` | `FLYBACK_HIT_BLOOD_STAND` |
+| 10 | `RGMCROUCHAIM` | `ANIMS\S_MERC\S_CR_AIM.STI` | `READY_RIFLE_CROUCH`, `AIM_RIFLE_CROUCH`, `SHOOT_RIFLE_CROUCH`, `END_RIFLE_CROUCH`, `CROUCHED_BURST`, `CROUCH_SHOOT_UNJAM` |
+| 11 | `RGMHITFALLBACK` | `ANIMS\S_MERC\S_DIEBAC.STI` | `FALLBACK_HIT_STAND`, `FALLBACK_HIT_DEATHTWITCHNB`, `FALLBACK_HIT_DEATHTWITCHB`, `FALLBACK_HIT_DEATH`, `FALLBACK_HITDEATH_STOP`, `FALLBACKHIT_STOP` |
+| 12 | `RGMROLLOVER` | `ANIMS\S_MERC\S_ROLL.STI` | `ROLLOVER` |
+| 13 | `RGMCLIMBROOF` | `ANIMS\S_MERC\S_CLIMB.STI` | `CLIMBUPROOF`, `CLIMBDOWNROOF` |
+| 14 | `RGMFALL` | `ANIMS\S_MERC\S_FALL.STI` | `FALLOFF`, `FALLOFF_STOP`, `FALLOFF_DEATH`, `FALLOFF_DEATH_STOP`, `FALLOFF_TWITCHB`, `FALLOFF_TWITCHNB`, `FALL_INTO_PIT` |
+| 15 | `RGMFALLF` | `ANIMS\S_MERC\S_FALLF.STI` | `FALLFORWARD_ROOF`, `FALLOFF_FORWARD_STOP`, `FALLOFF_FORWARD_DEATH`, `FALLOFF_FORWARD_DEATH_STOP`, `FALLOFF_FORWARD_TWITCHB`, `FALLOFF_FORWARD_TWITCHNB` |
+| 16 | `RGMHITCROUCH` | `ANIMS\S_MERC\S_C_DIE.STI` | `GENERIC_HIT_CROUCH`, `FALLFORWARD_FROMHIT_CROUCH` |
+| 17 | `RGMHITPRONE` | `ANIMS\S_MERC\S_P_DIE.STI` | `GENERIC_HIT_PRONE`, `PRONE_HIT_DEATH`, `PRONE_LAY_FROMHIT`, `PRONE_HIT_DEATHTWITCHNB`, `PRONE_HIT_DEATHTWITCHB`, `PRONE_HITDEATH_STOP`, `PRONE_LAYFROMHIT_STOP`, `GOTO_PATIENT`, `BEING_PATIENT` |
+| 18 | `RGMHOPFENCE` | `ANIMS\S_MERC\S_HOP.STI` | `HOPFENCE` |
+| 19 | `RGMPUNCH` | `ANIMS\S_MERC\S_PUNCH.STI` | `PUNCH_BREATH`, `PUNCH`, `FOCUSED_PUNCH` |
+| 20 | `RGMNOTHING_STD` | `ANIMS\S_MERC\S_N_STD.STI` | `STANDING`, `NOTHING_STAND` |
+| 21 | `RGMNOTHING_WALK` | `ANIMS\S_MERC\S_N_WALK.STI` | `WALKING`, `WALK_BACKWARDS` |
+| 22 | `RGMNOTHING_RUN` | `ANIMS\S_MERC\S_N_RUN.STI` | `RUNNING` |
+| 23 | `RGMNOTHING_SWAT` | `ANIMS\S_MERC\S_N_SWAT.STI` | `SWATTING`, `START_SWAT`, `END_SWAT`, `SWAT_BACKWARDS_NOTHING` |
+| 24 | `RGMNOTHING_CROUCH` | `ANIMS\S_MERC\S_N_CRCH.STI` | `KNEEL_DOWN`, `CROUCHING`, `KNEEL_UP` |
+| 25 | `RGMHANDGUN_S_SHOT` | `ANIMS\S_MERC\S_N_SHOT2.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 26 | `RGMHANDGUN_C_SHOT` | `ANIMS\S_MERC\S_N_C_AI.STI` | `READY_RIFLE_CROUCH`, `AIM_RIFLE_CROUCH`, `SHOOT_RIFLE_CROUCH`, `END_RIFLE_CROUCH`, `CROUCHED_BURST`, `CROUCH_SHOOT_UNJAM` |
+| 27 | `RGMHANDGUN_PRONE` | `ANIMS\S_MERC\S_N_PRNE.STI` | `PRONE_DOWN`, `CRAWLING`, `PRONE_UP`, `PRONE`, `READY_RIFLE_PRONE`, `AIM_RIFLE_PRONE`, `SHOOT_RIFLE_PRONE`, `END_RIFLE_PRONE`, `GETUP_FROM_ROLLOVER`, `PRONE_BURST`, `PRONE_SHOOT_UNJAM` |
+| 28 | `RGMDIE_JFK` | `ANIMS\S_MERC\S_DIEJFK.STI` | `JFK_HITDEATH`, `JFK_HITDEATH_STOP`, `JFK_HITDEATH_TWITCHB` |
+| 29 | `RGMOPEN` | `ANIMS\S_MERC\S_OPEN.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM`, `CATCH_STANDING`, `STEAL_ITEM`, `BEGIN_OPENSTRUCT`, `END_OPENSTRUCT`, `END_OPENSTRUCT_LOCKED`, `END_CATCH`, `AI_PULL_SWITCH`, `PASS_OBJECT`, `DROP_ADJACENT_OBJECT`, `PICK_LOCK` |
+| 30 | `RGMPICKUP` | `ANIMS\S_MERC\S_PICKUP.STI` | `PICKUP_ITEM`, `DROP_ITEM`, `PLANT_BOMB` |
+| 31 | `RGMSTAB` | `ANIMS\S_MERC\S_STAB.STI` | `STAB`, `FOCUSED_STAB` |
+| 32 | `RGMSLICE` | `ANIMS\S_MERC\S_SLICE.STI` | `SLICE` |
+| 33 | `RGMCSTAB` | `ANIMS\S_MERC\S_C_STB.STI` | `CROUCH_STAB`, `DECAPITATE` |
+| 34 | `RGMMEDIC` | `ANIMS\S_MERC\S_MEDIC.STI` | `START_AID`, `GIVING_AID`, `END_AID`, `CUTTING_FENCE`, `CATCH_CROUCHED`, `GOTO_DOCTOR`, `BEING_DOCTOR`, `END_DOCTOR`, `GOTO_REPAIRMAN`, `BEING_REPAIRMAN`, `END_REPAIRMAN`, `RELOAD_ROBOT`, `END_CROUCH_CATCH`, `TAKE_BLOOD_FROM_CORPSE`, `OPEN_DOOR_CROUCHED`, `BEGIN_OPENSTRUCT_CROUCHED`, `CLOSE_DOOR_CROUCHED`, `OPEN_STRUCT_CROUCHED`, `END_OPEN_DOOR_CROUCHED`, `END_OPENSTRUCT_CROUCHED`, `END_OPEN_LOCKED_DOOR_CROUCHED`, `END_OPENSTRUCT_LOCKED_CROUCHED`, `ATTACH_CAN_TO_STRING`, `REFUEL_VEHICLE`, `LOCKPICK_CROUCHED`, `ADJACENT_GET_ITEM_CROUCHED`, `STEAL_ITEM_CROUCHED` |
+| 35 | `RGMDODGE` | `ANIMS\S_MERC\S_DODGE.STI` | `DODGE_ONE` |
+| 36 | `RGMSTANDDWALAIM` | `ANIMS\S_MERC\S_DBLSHT.STI` | `READY_DUAL_STAND`, `AIM_DUAL_STAND`, `SHOOT_DUAL_STAND`, `END_DUAL_STAND`, `STANDING_SHOOT_DWEL_UNJAM`, `BURST_DUAL_STAND` |
+| 37 | `RGMRAISE` | `ANIMS\S_MERC\S_RAISE.STI` | `RAISE_RIFLE`, `LOWER_RIFLE` |
+| 38 | `RGMTHROW` | `ANIMS\S_MERC\S_LOB.STI` | `THROW_ITEM` |
+| 39 | `RGMLOB` | `ANIMS\S_MERC\S_THROW.STI` | `LOB_ITEM` |
+| 40 | `RGMKICKDOOR` | `ANIMS\S_MERC\S_DR_KCK.STI` | `KICK_DOOR`, `HTH_KICK`, `FOCUSED_HTH_KICK` |
+| 41 | `RGMRHIT` | `ANIMS\S_MERC\S_R_HIT.STI` | `RIFLE_STAND_HIT` |
+| 42 | `RGM_SQUISH` | `ANIMS\S_MERC\A_SQUISH.STI` | `REG_SQUISH` |
+| 43 | `RGM_LOOK` | `ANIMS\S_MERC\A_LOOK.STI` | `FEM_LOOK` |
+| 44 | `RGM_PULL` | `ANIMS\S_MERC\A_PULL.STI` | `REG_PULL` |
+| 45 | `RGM_SPIT` | `ANIMS\S_MERC\A_SPIT.STI` | `REG_SPIT` |
+| 46 | `RGMWATER_R_WALK` | `ANIMS\S_MERC\SW_R_WALK.STI` | `WALKING`, `RUNNING` |
+| 47 | `RGMWATER_R_STD` | `ANIMS\S_MERC\SW_R_STD.STI` | `STANDING` |
+| 48 | `RGMWATER_N_WALK` | `ANIMS\S_MERC\SW_N_WALK.STI` | `WALKING`, `RUNNING` |
+| 49 | `RGMWATER_N_STD` | `ANIMS\S_MERC\SW_N_STD.STI` | `STANDING` |
+| 50 | `RGMWATER_DIE` | `ANIMS\S_MERC\SW_DIE.STI` | `WATER_HIT`, `WATER_DIE`, `WATER_DIE_STOP`, `DEEP_WATER_DIE_STOPPING`, `DEEP_WATER_DIE_STOP` |
+| 51 | `RGMWATER_N_AIM` | `ANIMS\S_MERC\SW_N_SHOT.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 52 | `RGMWATER_R_AIM` | `ANIMS\S_MERC\SW_SR_AIM.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 53 | `RGMWATER_DBLSHT` | `ANIMS\S_MERC\SW_DBLSHT.STI` | `READY_DUAL_STAND`, `AIM_DUAL_STAND`, `SHOOT_DUAL_STAND`, `END_DUAL_STAND`, `BURST_DUAL_STAND` |
+| 54 | `RGMWATER_TRANS` | `ANIMS\S_MERC\SW_FALL.STI` | `LOW_TO_DEEP_WATER`, `DEEP_TO_LOW_WATER` |
+| 55 | `RGMDEEPWATER_TRED` | `ANIMS\S_MERC\S_TRED.STI` | `DEEP_WATER_TRED` |
+| 56 | `RGMDEEPWATER_SWIM` | `ANIMS\S_MERC\S_SWIM.STI` | `DEEP_WATER_SWIM` |
+| 57 | `RGMDEEPWATER_DIE` | `ANIMS\S_MERC\S_D_DIE.STI` | `DEEP_WATER_HIT`, `DEEP_WATER_DIE` |
+| 58 | `RGMMCLIMB` | `ANIMS\S_MERC\S_MCLIMB.STI` | `CLIMB_CLIFF` |
+| 59 | `RGMHELIDROP` | `ANIMS\S_MERC\S_HELIDRP.STI` | `HELIDROP` |
+| 60 | `RGMLOWKICK` | `ANIMS\S_MERC\K_LW_KICK.STI` | `NINJA_GOTOBREATH`, `NINJA_BREATH`, `NINJA_LOWKICK` |
+| 61 | `RGMNPUNCH` | `ANIMS\S_MERC\K_PUNCH.STI` | `NINJA_PUNCH` |
+| 62 | `RGMSPINKICK` | `ANIMS\S_MERC\S_SPNKCK.STI` | `NINJA_SPINKICK` |
+| 63 | `RGMSLEEP` | `ANIMS\S_MERC\S_SLEEP.STI` | `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 64 | `RGMSHOOT_LOW` | `ANIMS\S_MERC\S_SHTLO.STI` | `FIRE_LOW_STAND`, `FIRE_BURST_LOW_STAND`, `STANDING_SHOOT_LOW_UNJAM` |
+| 65 | `RGMCDBLSHOT` | `ANIMS\S_MERC\SC_DBLSH.STI` | `READY_DUAL_CROUCH`, `AIM_DUAL_CROUCH`, `SHOOT_DUAL_CROUCH`, `END_DUAL_CROUCH`, `CROUCH_SHOOT_DWEL_UNJAM`, `BURST_DUAL_CROUCH` |
+| 66 | `RGMHURTSTANDINGN` | `ANIMS\S_MERC\S_I_BR_N.STI` | `MERC_HURT_IDLE_ANIM`, `END_HURT_WALKING` |
+| 67 | `RGMHURTSTANDINGR` | `ANIMS\S_MERC\S_I_BR_R.STI` | `MERC_HURT_IDLE_ANIM`, `END_HURT_WALKING` |
+| 68 | `RGMHURTWALKINGN` | `ANIMS\S_MERC\S_I_WK_N.STI` | `WALKING` |
+| 69 | `RGMHURTWALKINGR` | `ANIMS\S_MERC\S_I_WK_R.STI` | `WALKING` |
+| 70 | `RGMHURTTRANS` | `ANIMS\S_MERC\S_I_TRAN.STI` | `FROM_INJURED_TRANSITION` |
+| 71 | `RGMTHROWKNIFE` | `ANIMS\S_MERC\S_K_THRO.STI` | `THROW_KNIFE` |
+| 72 | `RGMBREATHKNIFE` | `ANIMS\S_MERC\S_KNF_BR.STI` | `KNIFE_BREATH`, `KNIFE_GOTOBREATH`, `KNIFE_ENDBREATH` |
+| 73 | `RGMPISTOLBREATH` | `ANIMS\S_MERC\S_P_BRTH.STI` | `STANDING` |
+| 74 | `RGMCOWER` | `ANIMS\S_MERC\S_COWER.STI` | `START_COWER`, `COWERING`, `END_COWER`, `START_COWER_CROUCHED`, `END_COWER_CROUCHED` |
+| 75 | `RGMROCKET` | `ANIMS\S_MERC\S_LAW.STI` | `SHOOT_ROCKET` |
+| 76 | `RGMMORTAR` | `ANIMS\S_MERC\S_MORTAR.STI` | `SHOOT_MORTAR` |
+| 77 | `RGMSIDESTEP` | `ANIMS\S_MERC\S_R_SDSP.STI` | `SIDE_STEP`, `SIDE_STEP_ALTERNATIVE_RDY` |
+| 78 | `RGMDBLBREATH` | `ANIMS\S_MERC\S_DBL_BR.STI` | `STANDING` |
+| 79 | `RGMPUNCHLOW` | `ANIMS\S_MERC\S_PCH_LO.STI` | `PUNCH_LOW` |
+| 80 | `RGMPISTOLSHOOTLOW` | `ANIMS\S_MERC\S_P_SHLO.STI` | `FIRE_LOW_STAND`, `FIRE_BURST_LOW_STAND`, `PISTOL_SHOOT_LOW`, `LOW_SHOT_ALTERNATIVE_STAND`, `LOW_BURST_ALTERNATIVE_STAND`, `LOW_UNJAM_ALTERNATIVE_STAND` |
+| 81 | `RGMWATERTHROW` | `ANIMS\S_MERC\SW_LOB.STI` | `THROW_ITEM`, `LOB_ITEM` |
+| 82 | `RGMRADIO` | `ANIMS\S_MERC\S_RADIO.STI` | `AI_RADIO` |
+| 83 | `RGMCRRADIO` | `ANIMS\S_MERC\S_C_RADO.STI` | `AI_CR_RADIO` |
+| 84 | `RGMBURN` | `ANIMS\S_MERC\S_FIRE.STI` | `CHARIOTS_OF_FIRE` |
+| 85 | `RGMDWPRONE` | `ANIMS\S_MERC\S_DB_PRN.STI` | `READY_DUAL_PRONE`, `AIM_DUAL_PRONE`, `SHOOT_DUAL_PRONE`, `END_DUAL_PRONE`, `PRONE_SHOOT_DWEL_UNJAM`, `BURST_DUAL_PRONE` |
+| 86 | `RGMDRUNK` | `ANIMS\S_MERC\S_R_DRNK.STI` | `DRUNK_IDLE` |
+| 87 | `RGMPISTOLDRUNK` | `ANIMS\S_MERC\S_N_DRNK.STI` | `DRUNK_IDLE` |
+| 88 | `RGMCROWBAR` | `ANIMS\S_MERC\S_CROBAR.STI` | `CROWBAR_ATTACK` |
+| 89 | `RGMJUMPOVER` | `ANIMS\S_MERC\S_N_RUN.STI` | `JUMP_OVER_BLOCKING_PERSON`, `LONG_JUMP` |
+| 90 | `RGMBAYONET_S_S` | `ANIMS\S_MERC\S_BAYONET_S_S.STI` | `BAYONET_STAB_STANDING_VS_STANDING` |
+| 91 | `RGMBAYONET_S_P` | `ANIMS\S_MERC\S_BAYONET_S_P.STI` | `BAYONET_STAB_STANDING_VS_PRONE` |
+| 92 | `BGMWALKING` | `ANIMS\M_MERC\M_R_WALK.STI` | `WALKING`, `WALK_BACKWARDS`, `WALKING_ALTERNATIVE_RDY` |
+| 93 | `BGMSTANDING` | `ANIMS\M_MERC\M_R_STD.STI` | `STANDING` |
+| 94 | `BGMCROUCHING` | `ANIMS\M_MERC\M_R_C.STI` | `KNEEL_DOWN`, `CROUCHING`, `KNEEL_UP` |
+| 95 | `BGMSNEAKING` | `ANIMS\M_MERC\M_R_SWAT.STI` | `SWATTING`, `START_SWAT`, `END_SWAT`, `SWAT_BACKWARDS` |
+| 96 | `BGMRUNNING` | `ANIMS\M_MERC\M_R_RUN2.STI` | `RUNNING` |
+| 97 | `BGMPRONE` | `ANIMS\M_MERC\M_R_PRN.STI` | `PRONE_DOWN`, `CRAWLING`, `PRONE_UP`, `PRONE`, `READY_RIFLE_PRONE`, `AIM_RIFLE_PRONE`, `SHOOT_RIFLE_PRONE`, `END_RIFLE_PRONE`, `GETUP_FROM_ROLLOVER`, `PRONE_BURST`, `PRONE_SHOOT_UNJAM` |
+| 98 | `BGMSTANDAIM` | `ANIMS\M_MERC\M_SR_AIM.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 99 | `BGMHITHARD` | `ANIMS\M_MERC\M_DIEHD.STI` | `FLYBACK_HIT`, `FALLBACK_DEATHTWICH`, `FLYBACK_HIT_DEATH`, `STANDING_BURST_HIT`, `FLYBACK_HITDEATH_STOP`, `FLYBACKHIT_STOP` |
+| 100 | `BGMHITSTAND` | `ANIMS\M_MERC\M_DIEFWD.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 101 | `BGMHITHARDBLOOD` | `ANIMS\M_MERC\M_DIEHDB.STI` | `FLYBACK_HIT_BLOOD_STAND` |
+| 102 | `BGMCROUCHAIM` | `ANIMS\M_MERC\M_CR_AIM.STI` | `READY_RIFLE_CROUCH`, `AIM_RIFLE_CROUCH`, `SHOOT_RIFLE_CROUCH`, `END_RIFLE_CROUCH`, `CROUCHED_BURST`, `CROUCH_SHOOT_UNJAM` |
+| 103 | `BGMHITFALLBACK` | `ANIMS\M_MERC\M_DIEBAC.STI` | `FALLBACK_HIT_STAND`, `FALLBACK_HIT_DEATHTWITCHNB`, `FALLBACK_HIT_DEATHTWITCHB`, `FALLBACK_HIT_DEATH`, `FALLBACK_HITDEATH_STOP`, `FALLBACKHIT_STOP` |
+| 104 | `BGMROLLOVER` | `ANIMS\M_MERC\M_ROLL.STI` | `ROLLOVER` |
+| 105 | `BGMCLIMBROOF` | `ANIMS\M_MERC\M_CLIMB.STI` | `CLIMBUPROOF`, `CLIMBDOWNROOF` |
+| 106 | `BGMFALL` | `ANIMS\M_MERC\M_FALL.STI` | `FALLOFF`, `FALLOFF_STOP`, `FALLOFF_DEATH`, `FALLOFF_DEATH_STOP`, `FALLOFF_TWITCHB`, `FALLOFF_TWITCHNB`, `FALL_INTO_PIT` |
+| 107 | `BGMFALLF` | `ANIMS\M_MERC\M_FALLF.STI` | `FALLFORWARD_ROOF`, `FALLOFF_FORWARD_STOP`, `FALLOFF_FORWARD_DEATH`, `FALLOFF_FORWARD_DEATH_STOP`, `FALLOFF_FORWARD_TWITCHB`, `FALLOFF_FORWARD_TWITCHNB` |
+| 108 | `BGMHITCROUCH` | `ANIMS\M_MERC\M_C_DIE.STI` | `GENERIC_HIT_CROUCH`, `FALLFORWARD_FROMHIT_CROUCH` |
+| 109 | `BGMHITPRONE` | `ANIMS\M_MERC\M_P_DIE.STI` | `GENERIC_HIT_PRONE`, `PRONE_HIT_DEATH`, `PRONE_LAY_FROMHIT`, `PRONE_HIT_DEATHTWITCHNB`, `PRONE_HIT_DEATHTWITCHB`, `PRONE_HITDEATH_STOP`, `PRONE_LAYFROMHIT_STOP`, `GOTO_PATIENT`, `BEING_PATIENT` |
+| 110 | `BGMHOPFENCE` | `ANIMS\M_MERC\M_HOP.STI` | `HOPFENCE` |
+| 111 | `BGMPUNCH` | `ANIMS\M_MERC\M_PUNCH.STI` | `PUNCH_BREATH`, `PUNCH`, `FOCUSED_PUNCH` |
+| 112 | `BGMNOTHING_STD` | `ANIMS\M_MERC\M_N_STD.STI` | `STANDING`, `NOTHING_STAND` |
+| 113 | `BGMNOTHING_WALK` | `ANIMS\M_MERC\M_N_WALK.STI` | `WALKING`, `WALK_BACKWARDS` |
+| 114 | `BGMNOTHING_RUN` | `ANIMS\M_MERC\M_N_RUN.STI` | `RUNNING` |
+| 115 | `BGMNOTHING_SWAT` | `ANIMS\M_MERC\M_N_SWAT.STI` | `SWATTING`, `START_SWAT`, `END_SWAT`, `SWAT_BACKWARDS_NOTHING` |
+| 116 | `BGMNOTHING_CROUCH` | `ANIMS\M_MERC\M_N_CRCH.STI` | `KNEEL_DOWN`, `CROUCHING`, `KNEEL_UP` |
+| 117 | `BGMHANDGUN_S_SHOT` | `ANIMS\M_MERC\M_N_SHOT2.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 118 | `BGMHANDGUN_C_SHOT` | `ANIMS\M_MERC\M_N_C_AI.STI` | `READY_RIFLE_CROUCH`, `AIM_RIFLE_CROUCH`, `SHOOT_RIFLE_CROUCH`, `END_RIFLE_CROUCH`, `CROUCHED_BURST`, `CROUCH_SHOOT_UNJAM` |
+| 119 | `BGMHANDGUN_PRONE` | `ANIMS\M_MERC\M_N_PRNE.STI` | `PRONE_DOWN`, `CRAWLING`, `PRONE_UP`, `PRONE`, `READY_RIFLE_PRONE`, `AIM_RIFLE_PRONE`, `SHOOT_RIFLE_PRONE`, `END_RIFLE_PRONE`, `GETUP_FROM_ROLLOVER`, `PRONE_BURST`, `PRONE_SHOOT_UNJAM` |
+| 120 | `BGMDIE_JFK` | `ANIMS\M_MERC\M_DIEJFK.STI` | `JFK_HITDEATH`, `JFK_HITDEATH_STOP`, `JFK_HITDEATH_TWITCHB` |
+| 121 | `BGMOPEN` | `ANIMS\M_MERC\M_OPEN.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM`, `CATCH_STANDING`, `STEAL_ITEM`, `BEGIN_OPENSTRUCT`, `END_OPENSTRUCT`, `END_OPENSTRUCT_LOCKED`, `END_CATCH`, `AI_PULL_SWITCH`, `PASS_OBJECT`, `DROP_ADJACENT_OBJECT`, `PICK_LOCK` |
+| 122 | `BGMPICKUP` | `ANIMS\M_MERC\M_PICKUP.STI` | `PICKUP_ITEM`, `DROP_ITEM`, `PLANT_BOMB` |
+| 123 | `BGMSTAB` | `ANIMS\M_MERC\M_STAB.STI` | `STAB`, `FOCUSED_STAB` |
+| 124 | `BGMSLICE` | `ANIMS\M_MERC\M_SLICE.STI` | `SLICE` |
+| 125 | `BGMCSTAB` | `ANIMS\M_MERC\M_C_STB.STI` | `CROUCH_STAB`, `DECAPITATE` |
+| 126 | `BGMMEDIC` | `ANIMS\M_MERC\M_MEDIC.STI` | `START_AID`, `GIVING_AID`, `END_AID`, `CUTTING_FENCE`, `CATCH_CROUCHED`, `GOTO_DOCTOR`, `BEING_DOCTOR`, `END_DOCTOR`, `GOTO_REPAIRMAN`, `BEING_REPAIRMAN`, `END_REPAIRMAN`, `RELOAD_ROBOT`, `END_CROUCH_CATCH`, `TAKE_BLOOD_FROM_CORPSE`, `OPEN_DOOR_CROUCHED`, `BEGIN_OPENSTRUCT_CROUCHED`, `CLOSE_DOOR_CROUCHED`, `OPEN_STRUCT_CROUCHED`, `END_OPEN_DOOR_CROUCHED`, `END_OPENSTRUCT_CROUCHED`, `END_OPEN_LOCKED_DOOR_CROUCHED`, `END_OPENSTRUCT_LOCKED_CROUCHED`, `ATTACH_CAN_TO_STRING`, `REFUEL_VEHICLE`, `LOCKPICK_CROUCHED`, `ADJACENT_GET_ITEM_CROUCHED`, `STEAL_ITEM_CROUCHED` |
+| 127 | `BGMDODGE` | `ANIMS\M_MERC\M_DODGE.STI` | `DODGE_ONE` |
+| 128 | `BGMSTANDDWALAIM` | `ANIMS\M_MERC\M_DBLSHT.STI` | `READY_DUAL_STAND`, `AIM_DUAL_STAND`, `SHOOT_DUAL_STAND`, `END_DUAL_STAND`, `STANDING_SHOOT_DWEL_UNJAM`, `BURST_DUAL_STAND` |
+| 129 | `BGMRAISE` | `ANIMS\M_MERC\M_RAISE.STI` | `RAISE_RIFLE`, `LOWER_RIFLE` |
+| 130 | `BGMTHROW` | `ANIMS\M_MERC\M_THROW.STI` | `THROW_ITEM` |
+| 131 | `BGMLOB` | `ANIMS\M_MERC\M_LOB.STI` | `LOB_ITEM` |
+| 132 | `BGMKICKDOOR` | `ANIMS\M_MERC\M_DR_KCK.STI` | `KICK_DOOR`, `HTH_KICK`, `FOCUSED_HTH_KICK` |
+| 133 | `BGMRHIT` | `ANIMS\M_MERC\M_R_HIT.STI` | `RIFLE_STAND_HIT` |
+| 134 | `BGMSTANDAIM2` | `ANIMS\M_MERC\M_SR_AM2.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD` |
+| 135 | `BGMFLEX` | `ANIMS\M_MERC\M_FLEX.STI` | `BIGBUY_FLEX` |
+| 136 | `BGMSTRECH` | `ANIMS\M_MERC\M_STRTCH.STI` | `BIGBUY_STRECH` |
+| 137 | `BGMSHOEDUST` | `ANIMS\M_MERC\M_SHOEDUST.STI` | `BIGBUY_SHOEDUST` |
+| 138 | `BGMHEADTURN` | `ANIMS\M_MERC\M_HEDTURN.STI` | `BIGBUY_HEADTURN` |
+| 139 | `BGMWATER_R_WALK` | `ANIMS\M_MERC\MW_R_WAL.STI` | `WALKING`, `RUNNING` |
+| 140 | `BGMWATER_R_STD` | `ANIMS\M_MERC\MW_R_STD.STI` | `STANDING` |
+| 141 | `BGMWATER_N_WALK` | `ANIMS\M_MERC\MW_N_WAL.STI` | `WALKING`, `RUNNING` |
+| 142 | `BGMWATER_N_STD` | `ANIMS\M_MERC\MW_N_STD.STI` | `STANDING` |
+| 143 | `BGMWATER_DIE` | `ANIMS\M_MERC\MW_DIE.STI` | `WATER_HIT`, `WATER_DIE`, `WATER_DIE_STOP`, `DEEP_WATER_DIE_STOPPING`, `DEEP_WATER_DIE_STOP` |
+| 144 | `BGMWATER_N_AIM` | `ANIMS\M_MERC\MW_N_SHT.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 145 | `BGMWATER_R_AIM` | `ANIMS\M_MERC\MW_SR_AM.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 146 | `BGMWATER_DBLSHT` | `ANIMS\M_MERC\MW_DBL.STI` | `READY_DUAL_STAND`, `AIM_DUAL_STAND`, `SHOOT_DUAL_STAND`, `END_DUAL_STAND`, `BURST_DUAL_STAND` |
+| 147 | `BGMWATER_TRANS` | `ANIMS\M_MERC\MW_FALL.STI` | `LOW_TO_DEEP_WATER`, `DEEP_TO_LOW_WATER` |
+| 148 | `BGMDEEPWATER_TRED` | `ANIMS\M_MERC\MW_TRED.STI` | `DEEP_WATER_TRED` |
+| 149 | `BGMDEEPWATER_SWIM` | `ANIMS\M_MERC\MW_SWIM.STI` | `DEEP_WATER_SWIM` |
+| 150 | `BGMDEEPWATER_DIE` | `ANIMS\M_MERC\MW_DIE2.STI` | `DEEP_WATER_HIT`, `DEEP_WATER_DIE` |
+| 151 | `BGMHELIDROP` | `ANIMS\M_MERC\M_HELIDRP.STI` | `HELIDROP` |
+| 152 | `BGMSLEEP` | `ANIMS\M_MERC\M_SLEEP.STI` | `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 153 | `BGMSHOOT_LOW` | `ANIMS\M_MERC\M_SHTLOW.STI` | `FIRE_LOW_STAND`, `FIRE_BURST_LOW_STAND`, `STANDING_SHOOT_LOW_UNJAM`, `LOW_SHOT_ALTERNATIVE_STAND`, `LOW_BURST_ALTERNATIVE_STAND`, `LOW_UNJAM_ALTERNATIVE_STAND` |
+| 154 | `BGMTHREATENSTAND` | `ANIMS\M_MERC\M_BRETH2.STI` | `STANDING` |
+| 155 | `BGMCDBLSHOT` | `ANIMS\M_MERC\MC_DBLSH.STI` | `READY_DUAL_CROUCH`, `AIM_DUAL_CROUCH`, `SHOOT_DUAL_CROUCH`, `END_DUAL_CROUCH`, `CROUCH_SHOOT_DWEL_UNJAM`, `BURST_DUAL_CROUCH` |
+| 156 | `BGMHURTSTANDINGN` | `ANIMS\M_MERC\M_I_BR_N.STI` | `MERC_HURT_IDLE_ANIM`, `END_HURT_WALKING` |
+| 157 | `BGMHURTSTANDINGR` | `ANIMS\M_MERC\M_I_BR_R.STI` | `MERC_HURT_IDLE_ANIM`, `END_HURT_WALKING` |
+| 158 | `BGMHURTWALKINGN` | `ANIMS\M_MERC\M_I_WK_N.STI` | `WALKING` |
+| 159 | `BGMHURTWALKINGR` | `ANIMS\M_MERC\M_I_WK_R.STI` | `WALKING` |
+| 160 | `BGMHURTTRANS` | `ANIMS\M_MERC\M_I_TRAN.STI` | `FROM_INJURED_TRANSITION` |
+| 161 | `BGMTHROWKNIFE` | `ANIMS\M_MERC\M_K_THRO.STI` | `THROW_KNIFE` |
+| 162 | `BGMBREATHKNIFE` | `ANIMS\M_MERC\M_KNF_BR.STI` | `KNIFE_BREATH`, `KNIFE_GOTOBREATH`, `KNIFE_ENDBREATH` |
+| 163 | `BGMPISTOLBREATH` | `ANIMS\M_MERC\M_P_BRTH.STI` | `STANDING` |
+| 164 | `BGMCOWER` | `ANIMS\M_MERC\M_COWER.STI` | `START_COWER`, `COWERING`, `END_COWER`, `START_COWER_CROUCHED`, `END_COWER_CROUCHED` |
+| 165 | `BGMRAISE2` | `ANIMS\M_MERC\M_RAISE2.STI` | `RAISE_RIFLE`, `LOWER_RIFLE` |
+| 166 | `BGMROCKET` | `ANIMS\M_MERC\M_LAW.STI` | `SHOOT_ROCKET` |
+| 167 | `BGMMORTAR` | `ANIMS\M_MERC\M_MORTAR.STI` | `SHOOT_MORTAR` |
+| 168 | `BGMSIDESTEP` | `ANIMS\M_MERC\M_R_SDSP.STI` | `SIDE_STEP`, `SIDE_STEP_ALTERNATIVE_RDY` |
+| 169 | `BGMDBLBREATH` | `ANIMS\M_MERC\M_DBL_BR.STI` | `STANDING` |
+| 170 | `BGMPUNCHLOW` | `ANIMS\M_MERC\M_PCH_LO.STI` | `PUNCH_LOW` |
+| 171 | `BGMPISTOLSHOOTLOW` | `ANIMS\M_MERC\M_P_SHLO.STI` | `FIRE_LOW_STAND`, `FIRE_BURST_LOW_STAND`, `PISTOL_SHOOT_LOW`, `LOW_SHOT_ALTERNATIVE_STAND`, `LOW_BURST_ALTERNATIVE_STAND`, `LOW_UNJAM_ALTERNATIVE_STAND` |
+| 172 | `BGMWATERTHROW` | `ANIMS\M_MERC\MW_THROW.STI` | `THROW_ITEM`, `LOB_ITEM` |
+| 173 | `BGMWALK2` | `ANIMS\M_MERC\M_WALK2.STI` | `WALKING`, `WALK_BACKWARDS`, `WALKING_ALTERNATIVE_RDY` |
+| 174 | `BGMRUN2` | `ANIMS\M_MERC\M_R_RUN.STI` | `RUNNING` |
+| 175 | `BGMIDLENECK` | `ANIMS\M_MERC\M_NECK.STI` | `BIGMERC_IDLE_NECK` |
+| 176 | `BGMCROUCHTRANS` | `ANIMS\M_MERC\M_C_TRAN.STI` | `BIGMERC_CROUCH_TRANS_INTO`, `BIGMERC_CROUCH_TRANS_OUTOF` |
+| 177 | `BGMRADIO` | `ANIMS\M_MERC\M_RADIO.STI` | `AI_RADIO` |
+| 178 | `BGMCRRADIO` | `ANIMS\M_MERC\M_C_RADO.STI` | `AI_CR_RADIO` |
+| 179 | `BGMDWPRONE` | `ANIMS\M_MERC\M_DB_PRN.STI` | `READY_DUAL_PRONE`, `AIM_DUAL_PRONE`, `SHOOT_DUAL_PRONE`, `END_DUAL_PRONE`, `PRONE_SHOOT_DWEL_UNJAM`, `BURST_DUAL_PRONE` |
+| 180 | `BGMDRUNK` | `ANIMS\M_MERC\M_R_DRNK.STI` | `DRUNK_IDLE` |
+| 181 | `BGMPISTOLDRUNK` | `ANIMS\M_MERC\M_N_DRNK.STI` | `DRUNK_IDLE` |
+| 182 | `BGMCROWBAR` | `ANIMS\M_MERC\M_CROBAR.STI` | `CROWBAR_ATTACK` |
+| 183 | `BGMJUMPOVER` | `ANIMS\M_MERC\M_N_RUN.STI` | `JUMP_OVER_BLOCKING_PERSON`, `LONG_JUMP` |
+| 184 | `BGMBAYONET_S_S` | `ANIMS\M_MERC\M_BAYONET_S_S.STI` | `BAYONET_STAB_STANDING_VS_STANDING` |
+| 185 | `BGMBAYONET_S_P` | `ANIMS\M_MERC\M_BAYONET_S_P.STI` | `BAYONET_STAB_STANDING_VS_PRONE` |
+| 186 | `RGFWALKING` | `ANIMS\F_MERC\F_R_WALK.STI` | `WALKING`, `WALK_BACKWARDS`, `WALKING_ALTERNATIVE_RDY` |
+| 187 | `RGFSTANDING` | `ANIMS\F_MERC\F_BRETH2.STI` | `STANDING` |
+| 188 | `RGFCROUCHING` | `ANIMS\F_MERC\F_R_C.STI` | `KNEEL_DOWN`, `CROUCHING`, `KNEEL_UP` |
+| 189 | `RGFSNEAKING` | `ANIMS\F_MERC\F_R_SWAT.STI` | `SWATTING`, `START_SWAT`, `END_SWAT`, `SWAT_BACKWARDS` |
+| 190 | `RGFRUNNING` | `ANIMS\F_MERC\F_R_RUN.STI` | `RUNNING` |
+| 191 | `RGFPRONE` | `ANIMS\F_MERC\F_R_PRN.STI` | `PRONE_DOWN`, `CRAWLING`, `PRONE_UP`, `PRONE`, `READY_RIFLE_PRONE`, `AIM_RIFLE_PRONE`, `SHOOT_RIFLE_PRONE`, `END_RIFLE_PRONE`, `GETUP_FROM_ROLLOVER`, `PRONE_BURST`, `PRONE_SHOOT_UNJAM` |
+| 192 | `RGFSTANDAIM` | `ANIMS\F_MERC\F_SR_AIM.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 193 | `RGFHITHARD` | `ANIMS\F_MERC\F_DIEHD.STI` | `FLYBACK_HIT`, `FALLBACK_DEATHTWICH`, `FLYBACK_HIT_DEATH`, `STANDING_BURST_HIT`, `FLYBACK_HITDEATH_STOP`, `FLYBACKHIT_STOP` |
+| 194 | `RGFHITSTAND` | `ANIMS\F_MERC\F_DIEFWD.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 195 | `RGFHITHARDBLOOD` | `ANIMS\F_MERC\F_DIEHDB.STI` | `FLYBACK_HIT_BLOOD_STAND` |
+| 196 | `RGFCROUCHAIM` | `ANIMS\F_MERC\F_CR_AIM.STI` | `READY_RIFLE_CROUCH`, `AIM_RIFLE_CROUCH`, `SHOOT_RIFLE_CROUCH`, `END_RIFLE_CROUCH`, `CROUCHED_BURST`, `CROUCH_SHOOT_UNJAM` |
+| 197 | `RGFHITFALLBACK` | `ANIMS\F_MERC\F_DIEBAC.STI` | `FALLBACK_HIT_STAND`, `FALLBACK_HIT_DEATHTWITCHNB`, `FALLBACK_HIT_DEATHTWITCHB`, `FALLBACK_HIT_DEATH`, `FALLBACK_HITDEATH_STOP`, `FALLBACKHIT_STOP` |
+| 198 | `RGFROLLOVER` | `ANIMS\F_MERC\F_ROLL.STI` | `ROLLOVER` |
+| 199 | `RGFCLIMBROOF` | `ANIMS\F_MERC\F_CLIMB.STI` | `CLIMBUPROOF`, `CLIMBDOWNROOF` |
+| 200 | `RGFFALL` | `ANIMS\F_MERC\F_FALL.STI` | `FALLOFF`, `FALLOFF_STOP`, `FALLOFF_DEATH`, `FALL_INTO_PIT` |
+| 201 | `RGFFALLF` | `ANIMS\F_MERC\F_FALLF.STI` | `FALLFORWARD_ROOF`, `FALLOFF_FORWARD_STOP` |
+| 202 | `RGFHITCROUCH` | `ANIMS\F_MERC\F_C_DIE.STI` | `GENERIC_HIT_CROUCH`, `FALLFORWARD_FROMHIT_CROUCH` |
+| 203 | `RGFHITPRONE` | `ANIMS\F_MERC\F_P_DIE.STI` | `GENERIC_HIT_PRONE`, `PRONE_HIT_DEATH`, `PRONE_LAY_FROMHIT`, `PRONE_HIT_DEATHTWITCHNB`, `PRONE_HIT_DEATHTWITCHB`, `PRONE_HITDEATH_STOP`, `PRONE_LAYFROMHIT_STOP`, `GOTO_PATIENT`, `BEING_PATIENT` |
+| 204 | `RGFHOPFENCE` | `ANIMS\F_MERC\F_HOP.STI` | `HOPFENCE` |
+| 205 | `RGFPUNCH` | `ANIMS\F_MERC\F_PUNCH.STI` | `PUNCH_BREATH`, `PUNCH`, `FOCUSED_PUNCH` |
+| 206 | `RGFNOTHING_STD` | `ANIMS\F_MERC\N_BRETH2.STI` | `STANDING`, `NOTHING_STAND` |
+| 207 | `RGFNOTHING_WALK` | `ANIMS\F_MERC\F_N_WALK.STI` | `WALKING`, `WALK_BACKWARDS` |
+| 208 | `RGFNOTHING_RUN` | `ANIMS\F_MERC\F_N_RUN.STI` | `RUNNING` |
+| 209 | `RGFNOTHING_SWAT` | `ANIMS\F_MERC\F_N_SWAT.STI` | `SWATTING`, `START_SWAT`, `END_SWAT`, `SWAT_BACKWARDS_NOTHING` |
+| 210 | `RGFNOTHING_CROUCH` | `ANIMS\F_MERC\F_N_CRCH.STI` | `KNEEL_DOWN`, `CROUCHING`, `KNEEL_UP` |
+| 211 | `RGFHANDGUN_S_SHOT` | `ANIMS\F_MERC\F_N_SHOT.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 212 | `RGFHANDGUN_C_SHOT` | `ANIMS\F_MERC\F_N_C_AI.STI` | `READY_RIFLE_CROUCH`, `AIM_RIFLE_CROUCH`, `SHOOT_RIFLE_CROUCH`, `END_RIFLE_CROUCH`, `CROUCHED_BURST`, `CROUCH_SHOOT_UNJAM` |
+| 213 | `RGFHANDGUN_PRONE` | `ANIMS\F_MERC\F_N_PRNE.STI` | `PRONE_DOWN`, `CRAWLING`, `PRONE_UP`, `PRONE`, `READY_RIFLE_PRONE`, `AIM_RIFLE_PRONE`, `SHOOT_RIFLE_PRONE`, `END_RIFLE_PRONE`, `GETUP_FROM_ROLLOVER`, `PRONE_BURST`, `PRONE_SHOOT_UNJAM` |
+| 214 | `RGFDIE_JFK` | `ANIMS\F_MERC\F_DIEJFK.STI` | `JFK_HITDEATH`, `JFK_HITDEATH_STOP`, `JFK_HITDEATH_TWITCHB` |
+| 215 | `RGFOPEN` | `ANIMS\F_MERC\F_OPEN.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM`, `CATCH_STANDING`, `STEAL_ITEM`, `BEGIN_OPENSTRUCT`, `END_OPENSTRUCT`, `END_OPENSTRUCT_LOCKED`, `END_CATCH`, `AI_PULL_SWITCH`, `PASS_OBJECT`, `DROP_ADJACENT_OBJECT`, `PICK_LOCK` |
+| 216 | `RGFPICKUP` | `ANIMS\F_MERC\F_PICKUP.STI` | `PICKUP_ITEM`, `DROP_ITEM`, `PLANT_BOMB` |
+| 217 | `RGFSTAB` | `ANIMS\F_MERC\F_STAB.STI` | `STAB`, `FOCUSED_STAB` |
+| 218 | `RGFSLICE` | `ANIMS\F_MERC\F_SLICE.STI` | `SLICE` |
+| 219 | `RGFCSTAB` | `ANIMS\F_MERC\F_C_STB.STI` | `CROUCH_STAB`, `DECAPITATE` |
+| 220 | `RGFMEDIC` | `ANIMS\F_MERC\F_MEDIC.STI` | `START_AID`, `GIVING_AID`, `END_AID`, `CUTTING_FENCE`, `CATCH_CROUCHED`, `GOTO_DOCTOR`, `BEING_DOCTOR`, `END_DOCTOR`, `GOTO_REPAIRMAN`, `BEING_REPAIRMAN`, `END_REPAIRMAN`, `RELOAD_ROBOT`, `END_CROUCH_CATCH`, `TAKE_BLOOD_FROM_CORPSE`, `OPEN_DOOR_CROUCHED`, `BEGIN_OPENSTRUCT_CROUCHED`, `CLOSE_DOOR_CROUCHED`, `OPEN_STRUCT_CROUCHED`, `END_OPEN_DOOR_CROUCHED`, `END_OPENSTRUCT_CROUCHED`, `END_OPEN_LOCKED_DOOR_CROUCHED`, `END_OPENSTRUCT_LOCKED_CROUCHED`, `ATTACH_CAN_TO_STRING`, `REFUEL_VEHICLE`, `LOCKPICK_CROUCHED`, `ADJACENT_GET_ITEM_CROUCHED`, `STEAL_ITEM_CROUCHED` |
+| 221 | `RGFDODGE` | `ANIMS\F_MERC\F_DODGE.STI` | `DODGE_ONE` |
+| 222 | `RGFSTANDDWALAIM` | `ANIMS\F_MERC\F_DBLSHT.STI` | `READY_DUAL_STAND`, `AIM_DUAL_STAND`, `SHOOT_DUAL_STAND`, `END_DUAL_STAND`, `STANDING_SHOOT_DWEL_UNJAM`, `BURST_DUAL_STAND` |
+| 223 | `RGFRAISE` | `ANIMS\F_MERC\F_RAISE.STI` | `RAISE_RIFLE`, `LOWER_RIFLE` |
+| 224 | `RGFTHROW` | `ANIMS\F_MERC\F_THROW.STI` | `THROW_ITEM` |
+| 225 | `RGFLOB` | `ANIMS\F_MERC\F_LOB.STI` | `LOB_ITEM` |
+| 226 | `RGFKICKDOOR` | `ANIMS\F_MERC\F_DR_KCK.STI` | `KICK_DOOR`, `HTH_KICK`, `FOCUSED_HTH_KICK` |
+| 227 | `RGFRHIT` | `ANIMS\F_MERC\F_R_HIT.STI` | `RIFLE_STAND_HIT` |
+| 228 | `RGFCLEAN` | `ANIMS\F_MERC\A_CLEAN.STI` | `FEM_CLEAN` |
+| 229 | `RGFKICKSN` | `ANIMS\F_MERC\A_KICKSN.STI` | `FEM_KICKSN` |
+| 230 | `RGFALOOK` | `ANIMS\F_MERC\A_LOOK.STI` | `FEM_LOOK` |
+| 231 | `RGFWIPE` | `ANIMS\F_MERC\A_WIPE.STI` | `FEM_WIPE` |
+| 232 | `RGFWATER_R_WALK` | `ANIMS\F_MERC\FW_R_WLK.STI` | `WALKING`, `RUNNING` |
+| 233 | `RGFWATER_R_STD` | `ANIMS\F_MERC\FW_R_STD.STI` | `STANDING` |
+| 234 | `RGFWATER_N_WALK` | `ANIMS\F_MERC\FW_N_WLK.STI` | `WALKING`, `RUNNING` |
+| 235 | `RGFWATER_N_STD` | `ANIMS\F_MERC\FW_N_STD.STI` | `STANDING` |
+| 236 | `RGFWATER_DIE` | `ANIMS\F_MERC\FW_DIE.STI` | `WATER_HIT`, `WATER_DIE`, `WATER_DIE_STOP`, `DEEP_WATER_DIE_STOPPING`, `DEEP_WATER_DIE_STOP` |
+| 237 | `RGFWATER_N_AIM` | `ANIMS\F_MERC\FW_N_SHT.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 238 | `RGFWATER_R_AIM` | `ANIMS\F_MERC\FW_SR_AI.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD`, `STANDING_SHOOT_UNJAM` |
+| 239 | `RGFWATER_DBLSHT` | `ANIMS\F_MERC\FW_DBL.STI` | `READY_DUAL_STAND`, `AIM_DUAL_STAND`, `SHOOT_DUAL_STAND`, `END_DUAL_STAND`, `BURST_DUAL_STAND` |
+| 240 | `RGFWATER_TRANS` | `ANIMS\F_MERC\FW_FALL.STI` | `LOW_TO_DEEP_WATER`, `DEEP_TO_LOW_WATER` |
+| 241 | `RGFDEEPWATER_TRED` | `ANIMS\F_MERC\FW_TRED.STI` | `DEEP_WATER_TRED` |
+| 242 | `RGFDEEPWATER_SWIM` | `ANIMS\F_MERC\FW_SWIM.STI` | `DEEP_WATER_SWIM` |
+| 243 | `RGFDEEPWATER_DIE` | `ANIMS\F_MERC\FW_DIE2.STI` | `DEEP_WATER_HIT`, `DEEP_WATER_DIE` |
+| 244 | `RGFHELIDROP` | `ANIMS\F_MERC\F_HELIDRP.STI` | `HELIDROP` |
+| 245 | `RGFSLEEP` | `ANIMS\F_MERC\F_SLEEP.STI` | `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 246 | `RGFSHOOT_LOW` | `ANIMS\F_MERC\F_SHTLOW.STI` | `FIRE_LOW_STAND`, `FIRE_BURST_LOW_STAND`, `STANDING_SHOOT_LOW_UNJAM` |
+| 247 | `RGFCDBLSHOT` | `ANIMS\F_MERC\FC_DBLSH.STI` | `READY_DUAL_CROUCH`, `AIM_DUAL_CROUCH`, `SHOOT_DUAL_CROUCH`, `END_DUAL_CROUCH`, `CROUCH_SHOOT_DWEL_UNJAM`, `BURST_DUAL_CROUCH` |
+| 248 | `RGFHURTSTANDINGN` | `ANIMS\F_MERC\F_I_BR_N.STI` | `MERC_HURT_IDLE_ANIM`, `END_HURT_WALKING` |
+| 249 | `RGFHURTSTANDINGR` | `ANIMS\F_MERC\F_I_BR_R.STI` | `MERC_HURT_IDLE_ANIM`, `END_HURT_WALKING` |
+| 250 | `RGFHURTWALKINGN` | `ANIMS\F_MERC\F_I_WK_N.STI` | `WALKING` |
+| 251 | `RGFHURTWALKINGR` | `ANIMS\F_MERC\F_I_WK_R.STI` | `WALKING` |
+| 252 | `RGFHURTTRANS` | `ANIMS\F_MERC\F_I_TRAN.STI` | `FROM_INJURED_TRANSITION` |
+| 253 | `RGFTHROWKNIFE` | `ANIMS\F_MERC\F_K_THRO.STI` | `THROW_KNIFE` |
+| 254 | `RGFBREATHKNIFE` | `ANIMS\F_MERC\F_KNF_BR.STI` | `KNIFE_BREATH`, `KNIFE_GOTOBREATH`, `KNIFE_ENDBREATH` |
+| 255 | `RGFPISTOLBREATH` | `ANIMS\F_MERC\F_P_BRTH.STI` | `STANDING` |
+| 256 | `RGFCOWER` | `ANIMS\F_MERC\F_COWER.STI` | `START_COWER`, `COWERING`, `END_COWER`, `START_COWER_CROUCHED`, `END_COWER_CROUCHED` |
+| 257 | `RGFROCKET` | `ANIMS\F_MERC\F_LAW.STI` | `SHOOT_ROCKET` |
+| 258 | `RGFMORTAR` | `ANIMS\F_MERC\F_MORTAR.STI` | `SHOOT_MORTAR` |
+| 259 | `RGFSIDESTEP` | `ANIMS\F_MERC\F_R_SDSP.STI` | `SIDE_STEP`, `SIDE_STEP_ALTERNATIVE_RDY` |
+| 260 | `RGFDBLBREATH` | `ANIMS\F_MERC\F_DBL_BR.STI` | `STANDING` |
+| 261 | `RGFPUNCHLOW` | `ANIMS\F_MERC\F_PCH_LO.STI` | `PUNCH_LOW` |
+| 262 | `RGFPISTOLSHOOTLOW` | `ANIMS\F_MERC\F_P_SHLO.STI` | `FIRE_LOW_STAND`, `FIRE_BURST_LOW_STAND`, `PISTOL_SHOOT_LOW`, `LOW_SHOT_ALTERNATIVE_STAND`, `LOW_BURST_ALTERNATIVE_STAND`, `LOW_UNJAM_ALTERNATIVE_STAND` |
+| 263 | `RGFWATERTHROW` | `ANIMS\F_MERC\FW_THRW.STI` | `THROW_ITEM`, `LOB_ITEM` |
+| 264 | `RGFRADIO` | `ANIMS\F_MERC\F_RADIO.STI` | `AI_RADIO` |
+| 265 | `RGFCRRADIO` | `ANIMS\F_MERC\F_C_RADO.STI` | `AI_CR_RADIO` |
+| 266 | `RGFSLAP` | `ANIMS\F_MERC\F_SLAP.STI` | `QUEEN_SLAP`, `QUEEN_FRUSTRATED_SLAP` |
+| 267 | `RGFDWPRONE` | `ANIMS\F_MERC\F_DB_PRN.STI` | `READY_DUAL_PRONE`, `AIM_DUAL_PRONE`, `SHOOT_DUAL_PRONE`, `END_DUAL_PRONE`, `PRONE_SHOOT_DWEL_UNJAM`, `BURST_DUAL_PRONE` |
+| 268 | `RGFDRUNK` | `ANIMS\F_MERC\F_R_DRNK.STI` | `DRUNK_IDLE` |
+| 269 | `RGFPISTOLDRUNK` | `ANIMS\F_MERC\F_N_DRNK.STI` | No pairing |
+| 270 | `RGFCROWBAR` | `ANIMS\F_MERC\F_CROBAR.STI` | `CROWBAR_ATTACK` |
+| 271 | `RGFJUMPOVER` | `ANIMS\F_MERC\F_N_RUN.STI` | `JUMP_OVER_BLOCKING_PERSON`, `LONG_JUMP` |
+| 272 | `RGFBAYONET_S_S` | `ANIMS\F_MERC\F_BAYONET_S_S.STI` | `BAYONET_STAB_STANDING_VS_STANDING` |
+| 273 | `RGFBAYONET_S_P` | `ANIMS\F_MERC\F_BAYONET_S_P.STI` | `BAYONET_STAB_STANDING_VS_PRONE` |
+| 274 | `CRYO_EXPLODE` | `ANIMS\S_MERC\S_CRYO_DEATH_S.STI` | `CRYO_DEATH` |
+| 275 | `CRYO_EXPLODE_CROUCHED` | `ANIMS\S_MERC\S_CRYO_DEATH_C.STI` | `CRYO_DEATH_CROUCHED` |
+| 276 | `AFMONSTERSTANDING` | `ANIMS\MONSTERS\MN_BREAT.STI` | `WALKING`, `STANDING`, `RUNNING`, `ADULTMONSTER_BREATHING` |
+| 277 | `AFMONSTERWALKING` | `ANIMS\MONSTERS\MN_WALK.STI` | `WALKING`, `RUNNING`, `ADULTMONSTER_WALKING`, `MONSTER_WALK_BACKWARDS` |
+| 278 | `AFMONSTERATTACK` | `ANIMS\MONSTERS\MN_ATTAK.STI` | `ADULTMONSTER_ATTACKING` |
+| 279 | `AFMONSTERCLOSEATTACK` | `ANIMS\MONSTERS\M_ATTK2.STI` | `MONSTER_CLOSE_ATTACK` |
+| 280 | `AFMONSTERSPITATTACK` | `ANIMS\MONSTERS\M_SPIT.STI` | `MONSTER_SPIT_ATTACK` |
+| 281 | `AFMONSTEREATING` | `ANIMS\MONSTERS\M_EAT.STI` | `MONSTER_BEGIN_EATTING_FLESH`, `MONSTER_EATTING_FLESH`, `MONSTER_END_EATTING_FLESH` |
+| 282 | `AFMONSTERDIE` | `ANIMS\MONSTERS\MN_DIE1.STI` | `ADULTMONSTER_HIT`, `ADULTMONSTER_DYING`, `ADULTMONSTER_DYING_STOP` |
+| 283 | `AFMUP` | `ANIMS\MONSTERS\MN_UP.STI` | `MONSTER_UP` |
+| 284 | `AFMJUMP` | `ANIMS\MONSTERS\MN_JUMP.STI` | `MONSTER_JUMP` |
+| 285 | `AFMMELT` | `ANIMS\MONSTERS\MN_MELT.STI` | `MONSTER_MELT` |
+| 286 | `LVBREATH` | `ANIMS\MONSTERS\L_BREATH.STI` | `STANDING`, `LARVAE_BREATH` |
+| 287 | `LVDIE` | `ANIMS\MONSTERS\L_DIE.STI` | `LARVAE_HIT`, `LARVAE_DIE`, `LARVAE_DIE_STOP` |
+| 288 | `LVWALK` | `ANIMS\MONSTERS\L_WALK.STI` | `WALKING`, `RUNNING`, `LARVAE_WALK` |
+| 289 | `IBREATH` | `ANIMS\MONSTERS\I_BREATH.STI` | `STANDING` |
+| 290 | `IWALK` | `ANIMS\MONSTERS\I_WALK.STI` | `WALKING`, `RUNNING`, `WALK_BACKWARDS` |
+| 291 | `IDIE` | `ANIMS\MONSTERS\I_DIE.STI` | `INFANT_HIT`, `INFANT_DIE`, `INFANT_DIE_STOP` |
+| 292 | `IEAT` | `ANIMS\MONSTERS\I_EAT.STI` | `INFANT_BEGIN_EATTING_FLESH`, `INFANT_EATTING_FLESH`, `INFANT_END_EATTING_FLESH` |
+| 293 | `IATTACK` | `ANIMS\MONSTERS\I_ATTACK.STI` | `INFANT_ATTACK` |
+| 294 | `QUEENMONSTERSTANDING` | `ANIMS\MONSTERS\QMN_BREAT.STI` | `WALKING`, `STANDING`, `RUNNING`, `QUEEN_MONSTER_BREATHING` |
+| 295 | `QUEENMONSTERREADY` | `ANIMS\MONSTERS\Q_READY.STI` | `QUEEN_INTO_READY`, `QUEEN_READY`, `QUEEN_END_READY`, `QUEEN_CALL` |
+| 296 | `QUEENMONSTERSPIT_SW` | `ANIMS\MONSTERS\Q_SPIT_SW.STI` | `QUEEN_SPIT` |
+| 297 | `QUEENMONSTERSPIT_E` | `ANIMS\MONSTERS\Q_SPIT_E.STI` | `QUEEN_SPIT` |
+| 298 | `QUEENMONSTERSPIT_NE` | `ANIMS\MONSTERS\Q_SPIT_NE.STI` | `QUEEN_SPIT` |
+| 299 | `QUEENMONSTERSPIT_S` | `ANIMS\MONSTERS\Q_SPIT_S.STI` | `QUEEN_SPIT` |
+| 300 | `QUEENMONSTERSPIT_SE` | `ANIMS\MONSTERS\Q_SPIT_SE.STI` | `QUEEN_SPIT` |
+| 301 | `QUEENMONSTERDEATH` | `ANIMS\MONSTERS\Q_DIE.STI` | `QUEEN_HIT`, `QUEEN_DIE`, `QUEEN_DIE_STOP` |
+| 302 | `QUEENMONSTERSWIPE` | `ANIMS\MONSTERS\Q_SWIPE.STI` | `QUEEN_SWIPE` |
+| 303 | `FATMANSTANDING` | `ANIMS\CIVS\FT_BRTH.STI` | `STANDING`, `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 304 | `FATMANWALKING` | `ANIMS\CIVS\FT_WALK.STI` | `WALKING` |
+| 305 | `FATMANRUNNING` | `ANIMS\CIVS\FT_RUN.STI` | `RUNNING` |
+| 306 | `FATMANDIE` | `ANIMS\CIVS\FT_DIE.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `FALLFORWARD_FROMHIT_CROUCH`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 307 | `FATMANASS` | `ANIMS\CIVS\FT_SCRTC.STI` | `FATCIV_ASS_SCRATCH` |
+| 308 | `FATMANACT` | `ANIMS\CIVS\FT_ACT.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM` |
+| 309 | `FATMANCOWER` | `ANIMS\CIVS\FT_COWER.STI` | `KNEEL_DOWN`, `KNEEL_UP`, `START_COWER`, `COWERING`, `END_COWER` |
+| 310 | `FATMANDIE2` | `ANIMS\CIVS\FT_DIE2.STI` | `CIV_DIE2` |
+| 311 | `FATMANCOWERHIT` | `ANIMS\CIVS\F_CW_HIT.STI` | `CIV_COWER_HIT` |
+| 312 | `MANCIVSTANDING` | `ANIMS\CIVS\M_BREATH.STI` | `STANDING`, `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 313 | `MANCIVWALKING` | `ANIMS\CIVS\M_WALK.STI` | `WALKING` |
+| 314 | `MANCIVRUNNING` | `ANIMS\CIVS\M_RUN.STI` | `RUNNING` |
+| 315 | `MANCIVDIE` | `ANIMS\CIVS\M_DIE.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `FALLFORWARD_FROMHIT_CROUCH`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 316 | `MANCIVACT` | `ANIMS\CIVS\M_ACT.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM`, `BEGIN_OPENSTRUCT`, `END_OPENSTRUCT`, `END_OPENSTRUCT_LOCKED` |
+| 317 | `MANCIVCOWER` | `ANIMS\CIVS\M_COWER.STI` | `KNEEL_DOWN`, `KNEEL_UP`, `START_COWER`, `COWERING`, `END_COWER` |
+| 318 | `MANCIVDIE2` | `ANIMS\CIVS\M_DIE2.STI` | `CIV_DIE2` |
+| 319 | `MANCIVSMACKED` | `ANIMS\CIVS\M_SMCKED.STI` | `SLAP_HIT` |
+| 320 | `MANCIVPUNCH` | `ANIMS\CIVS\M_PUNCH.STI` | `PUNCH_BREATH`, `PUNCH` |
+| 321 | `MANCIVCOWERHIT` | `ANIMS\CIVS\M_CW_HIT.STI` | `CIV_COWER_HIT` |
+| 322 | `MINICIVSTANDING` | `ANIMS\CIVS\MI_BREATH.STI` | `STANDING`, `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 323 | `MINICIVWALKING` | `ANIMS\CIVS\MI_WALK.STI` | `WALKING` |
+| 324 | `MINICIVRUNNING` | `ANIMS\CIVS\MI_RUN.STI` | `RUNNING` |
+| 325 | `MINICIVDIE` | `ANIMS\CIVS\MI_DIE.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `FALLFORWARD_FROMHIT_CROUCH`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 326 | `MINISTOCKING` | `ANIMS\CIVS\MI_STKNG.STI` | `MINIGIRL_STOCKING` |
+| 327 | `MINIACT` | `ANIMS\CIVS\MI_ACT.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM` |
+| 328 | `MINICOWER` | `ANIMS\CIVS\MI_COWER.STI` | `KNEEL_DOWN`, `KNEEL_UP`, `START_COWER`, `COWERING`, `END_COWER` |
+| 329 | `MINIDIE2` | `ANIMS\CIVS\MI_DIE2.STI` | `CIV_DIE2` |
+| 330 | `MINICOWERHIT` | `ANIMS\CIVS\S_CW_HIT.STI` | `CIV_COWER_HIT` |
+| 331 | `DRESSCIVSTANDING` | `ANIMS\CIVS\DS_BREATH.STI` | `STANDING`, `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 332 | `DRESSCIVWALKING` | `ANIMS\CIVS\DS_WALK.STI` | `WALKING` |
+| 333 | `DRESSCIVRUNNING` | `ANIMS\CIVS\DS_RUN.STI` | `RUNNING` |
+| 334 | `DRESSCIVDIE` | `ANIMS\CIVS\DS_DIE.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `FALLFORWARD_FROMHIT_CROUCH`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 335 | `DRESSCIVACT` | `ANIMS\CIVS\DS_ACT.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM` |
+| 336 | `DRESSCIVCOWER` | `ANIMS\CIVS\DS_COWER.STI` | `KNEEL_DOWN`, `KNEEL_UP`, `START_COWER`, `COWERING`, `END_COWER` |
+| 337 | `DRESSCIVDIE2` | `ANIMS\CIVS\DS_DIE2.STI` | `CIV_DIE2` |
+| 338 | `DRESSCIVCOWERHIT` | `ANIMS\CIVS\W_CW_HIT.STI` | `CIV_COWER_HIT` |
+| 339 | `HATKIDCIVSTANDING` | `ANIMS\CIVS\H_BREATH.STI` | `STANDING`, `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 340 | `HATKIDCIVWALKING` | `ANIMS\CIVS\H_WALK.STI` | `WALKING` |
+| 341 | `HATKIDCIVRUNNING` | `ANIMS\CIVS\H_RUN.STI` | `RUNNING` |
+| 342 | `HATKIDCIVDIE` | `ANIMS\CIVS\H_DIE2.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `FALLFORWARD_FROMHIT_CROUCH`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 343 | `HATKIDCIVJFK` | `ANIMS\CIVS\H_DIEJFK.STI` | `JFK_HITDEATH`, `JFK_HITDEATH_STOP`, `JFK_HITDEATH_TWITCHB` |
+| 344 | `HATKIDCIVYOYO` | `ANIMS\CIVS\H_YOYO.STI` | `HATKID_YOYO` |
+| 345 | `HATKIDCIVACT` | `ANIMS\CIVS\H_ACT.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM` |
+| 346 | `HATKIDCIVCOWER` | `ANIMS\CIVS\H_COWER.STI` | `KNEEL_DOWN`, `KNEEL_UP`, `START_COWER`, `COWERING`, `END_COWER` |
+| 347 | `HATKIDCIVDIE2` | `ANIMS\CIVS\H_DIE.STI` | `CIV_DIE2` |
+| 348 | `HATKIDCIVCOWERHIT` | `ANIMS\CIVS\H_CW_HIT.STI` | `CIV_COWER_HIT` |
+| 349 | `HATKIDCIVSKIP` | `ANIMS\CIVS\H_SKIP.STI` | `KID_SKIPPING` |
+| 350 | `KIDCIVSTANDING` | `ANIMS\CIVS\K_BREATH.STI` | `STANDING`, `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 351 | `KIDCIVWALKING` | `ANIMS\CIVS\K_WALK.STI` | `WALKING` |
+| 352 | `KIDCIVRUNNING` | `ANIMS\CIVS\K_RUN.STI` | `RUNNING` |
+| 353 | `KIDCIVDIE` | `ANIMS\CIVS\K_DIE2.STI` | `GENERIC_HIT_STAND`, `GENERIC_HIT_DEATHTWITCHNB`, `GENERIC_HIT_DEATHTWITCHB`, `GENERIC_HIT_DEATH`, `FALLFORWARD_FROMHIT_STAND`, `FALLFORWARD_FROMHIT_CROUCH`, `ENDFALLFORWARD_FROMHIT_CROUCH`, `FALLFORWARD_HITDEATH_STOP`, `STAND_FALLFORWARD_STOP` |
+| 354 | `KIDCIVJFK` | `ANIMS\CIVS\K_DIEJFK.STI` | `JFK_HITDEATH`, `JFK_HITDEATH_STOP`, `JFK_HITDEATH_TWITCHB` |
+| 355 | `KIDCIVARMPIT` | `ANIMS\CIVS\K_ARMPIT.STI` | `KID_ARMPIT` |
+| 356 | `KIDCIVACT` | `ANIMS\CIVS\K_ACT.STI` | `OPEN_DOOR`, `OPEN_STRUCT`, `GIVE_ITEM`, `END_OPEN_DOOR`, `END_OPEN_LOCKED_DOOR`, `CLOSE_DOOR`, `ADJACENT_GET_ITEM` |
+| 357 | `KIDCIVCOWER` | `ANIMS\CIVS\K_COWER.STI` | `KNEEL_DOWN`, `KNEEL_UP`, `START_COWER`, `COWERING`, `END_COWER` |
+| 358 | `KIDCIVDIE2` | `ANIMS\CIVS\K_DIE.STI` | `CIV_DIE2` |
+| 359 | `KIDCIVCOWERHIT` | `ANIMS\CIVS\K_CW_HIT.STI` | `CIV_COWER_HIT` |
+| 360 | `KIDCIVSKIP` | `ANIMS\CIVS\K_SKIP.STI` | `KID_SKIPPING` |
+| 361 | `CRIPCIVSTANDING` | `ANIMS\CIVS\CP_BRETH.STI` | `STANDING`, `GOTO_SLEEP`, `SLEEPING`, `WKAEUP_FROM_SLEEP` |
+| 362 | `CRIPCIVWALKING` | `ANIMS\CIVS\CP_WALK.STI` | `WALKING` |
+| 363 | `CRIPCIVRUNNING` | `ANIMS\CIVS\CP_RUN.STI` | `RUNNING` |
+| 364 | `CRIPCIVBEG` | `ANIMS\CIVS\CP_BEG.STI` | `CRIPPLE_BEG`, `CRIPPLE_OPEN_DOOR`, `CRIPPLE_CLOSE_DOOR`, `CRIPPLE_END_OPEN_DOOR`, `CRIPPLE_END_OPEN_LOCKED_DOOR` |
+| 365 | `CRIPCIVDIE` | `ANIMS\CIVS\CP_DIE.STI` | `CRIPPLE_HIT`, `CRIPPLE_DIE`, `CRIPPLE_DIE_STOP` |
+| 366 | `CRIPCIVDIE2` | `ANIMS\CIVS\CP_DIE2.STI` | `CRIPPLE_DIE_FLYBACK`, `CRIPPLE_DIE_FLYBACK_STOP` |
+| 367 | `CRIPCIVKICK` | `ANIMS\CIVS\CP_KICK.STI` | `CRIPPLE_KICKOUT` |
+| 368 | `COWSTANDING` | `ANIMS\ANIMALS\C_BREATH.STI` | `STANDING` |
+| 369 | `COWWALKING` | `ANIMS\ANIMALS\C_WALK.STI` | `WALKING` |
+| 370 | `COWDIE` | `ANIMS\ANIMALS\C_DIE.STI` | `COW_HIT`, `COW_DYING`, `COW_DYING_STOP` |
+| 371 | `COWEAT` | `ANIMS\ANIMALS\C_EAT.STI` | `COW_EATING` |
+| 372 | `CROWWALKING` | `ANIMS\ANIMALS\CR_WALK.STI` | `WALKING`, `STANDING`, `CROW_WALK` |
+| 373 | `CROWFLYING` | `ANIMS\ANIMALS\CR_FLY.STI` | `CROW_TAKEOFF`, `CROW_LAND`, `CROW_FLY` |
+| 374 | `CROWEATING` | `ANIMS\ANIMALS\CR_EAT.STI` | `STANDING`, `CROW_EAT` |
+| 375 | `CROWDYING` | `ANIMS\ANIMALS\CR_DIE.STI` | `CROW_DIE` |
+| 376 | `CATBREATH` | `ANIMS\ANIMALS\CT_BREATH.STI` | `STANDING` |
+| 377 | `CATWALK` | `ANIMS\ANIMALS\CT_WALK.STI` | `WALKING`, `BLOODCAT_WALK_BACKWARDS` |
+| 378 | `CATRUN` | `ANIMS\ANIMALS\CT_RUN.STI` | `RUNNING`, `BLOODCAT_RUN` |
+| 379 | `CATREADY` | `ANIMS\ANIMALS\CT_READY.STI` | `BLOODCAT_STARTREADY`, `BLOODCAT_READY`, `BLOODCAT_ENDREADY` |
+| 380 | `CATHIT` | `ANIMS\ANIMALS\CT_HIT.STI` | `BLOODCAT_HIT` |
+| 381 | `CATDIE` | `ANIMS\ANIMALS\CT_DIE.STI` | `BLOODCAT_DYING`, `BLOODCAT_DYING_STOP` |
+| 382 | `CATSWIPE` | `ANIMS\ANIMALS\CT_SWIPE.STI` | `BLOODCAT_SWIPE` |
+| 383 | `CATBITE` | `ANIMS\ANIMALS\CT_BITE.STI` | `BLOODCAT_BITE_ANIM` |
+| 384 | `ROBOTNWBREATH` | `ANIMS\CIVS\J_R_BRET.STI` | `WALKING`, `STANDING`, `ROBOT_CAMERA_NOT_MOVING` |
+| 385 | `ROBOTNWWALK` | `ANIMS\CIVS\J_R_WALK.STI` | `WALKING`, `RUNNING`, `ROBOT_WALK` |
+| 386 | `ROBOTNWHIT` | `ANIMS\CIVS\J_R_HIT.STI` | `ROBOTNW_HIT` |
+| 387 | `ROBOTNWDIE` | `ANIMS\CIVS\J_R_DIE.STI` | `ROBOTNW_DIE`, `ROBOTNW_DIE_STOP` |
+| 388 | `ROBOTNWSHOOT` | `ANIMS\CIVS\J_R_SHOT.STI` | `ROBOT_SHOOT`, `ROBOT_BURST_SHOOT` |
+| 389 | `HUMVEE_BASIC` | `ANIMS\VEHICLES\HUMMER2.STI` | `WALKING`, `STANDING`, `RUNNING`, `WALK_BACKWARDS` |
+| 390 | `HUMVEE_DIE` | `ANIMS\VEHICLES\HM_WREK.STI` | `VEHICLE_DIE` |
+| 391 | `TANKNW_READY` | `ANIMS\VEHICLES\TANK_ROT.STI` | `WALKING`, `STANDING`, `RUNNING`, `WALK_BACKWARDS` |
+| 392 | `TANKNW_SHOOT` | `ANIMS\VEHICLES\TANK_SHT.STI` | `TANK_SHOOT`, `TANK_BURST` |
+| 393 | `TANKNW_DIE` | `ANIMS\VEHICLES\TK_WREK.STI` | `VEHICLE_DIE` |
+| 394 | `TANKNE_READY` | `ANIMS\VEHICLES\TNK2_ROT.STI` | `WALKING`, `STANDING`, `RUNNING`, `WALK_BACKWARDS` |
+| 395 | `TANKNE_SHOOT` | `ANIMS\VEHICLES\TNK2_SHT.STI` | `TANK_SHOOT`, `TANK_BURST` |
+| 396 | `TANKNE_DIE` | `ANIMS\VEHICLES\TK2_WREK.STI` | `VEHICLE_DIE` |
+| 397 | `ELDORADO_BASIC` | `ANIMS\VEHICLES\ELDRDO.STI` | `WALKING`, `STANDING`, `RUNNING`, `WALK_BACKWARDS` |
+| 398 | `ELDORADO_DIE` | `ANIMS\VEHICLES\HM_WREK.STI` | `VEHICLE_DIE` |
+| 399 | `ICECREAMTRUCK_BASIC` | `ANIMS\VEHICLES\ICECRM.STI` | `WALKING`, `STANDING`, `RUNNING`, `WALK_BACKWARDS` |
+| 400 | `ICECREAMTRUCK_DIE` | `ANIMS\VEHICLES\HM_WREK.STI` | No pairing |
+| 401 | `JEEP_BASIC` | `ANIMS\VEHICLES\JEEP.STI` | `WALKING`, `STANDING`, `RUNNING`, `WALK_BACKWARDS` |
+| 402 | `JEEP_DIE` | `ANIMS\VEHICLES\HM_WREK.STI` | `VEHICLE_DIE` |
+| 403 | `ARMED_CAR_READY` | `ANIMS\VEHICLES\LATV_ROT.STI` | `WALKING`, `STANDING`, `RUNNING`, `WALK_BACKWARDS` |
+| 404 | `ARMED_CAR_SHOOT` | `ANIMS\VEHICLES\LATV_SHT.STI` | `TANK_SHOOT`, `TANK_BURST` |
+| 405 | `ARMED_CAR_DIE` | `ANIMS\VEHICLES\LATV_DIE.STI` | `VEHICLE_DIE` |
+| 406 | `BODYEXPLODE` | `ANIMS\S_MERC\BOD_BLOW.STI` | `BODYEXPLODING` |
+| 407 | `RGMCRTHROW` | `ANIMS\S_MERC\S_CR_THR.STI` | `THROW_ITEM_CROUCHED` |
+| 408 | `BGMCRTHROW` | `ANIMS\M_MERC\M_CR_THR.STI` | `THROW_ITEM_CROUCHED` |
+| 409 | `RGFCRTHROW` | `ANIMS\F_MERC\F_CR_THR.STI` | `THROW_ITEM_CROUCHED` |
+| 410 | `BGMWITHSTONE` | `ANIMS\M_MERC\M_STEIN.STI` | `BIGGUY_STONE` |
+| 411 | `RGMCRROCKET` | `ANIMS\S_MERC\S_LAW_CR.sti` | `SHOOT_ROCKET_CROUCHED` |
+| 412 | `BGMCRROCKET` | `ANIMS\M_MERC\M_LAW_CR.sti` | `SHOOT_ROCKET_CROUCHED` |
+| 413 | `RGFCRROCKET` | `ANIMS\F_MERC\F_LAW_CR.sti` | `SHOOT_ROCKET_CROUCHED` |
+| 414 | `BGMSWKNIFE` | `ANIMS\M_MERC\M_K_SWAT_K.sti` | `SWATTING_WK`, `SWAT_BACKWARDS_WK` |
+| 415 | `RGFSWKNIFE` | `ANIMS\F_MERC\F_K_SWAT_K.sti` | `SWATTING_WK`, `SWAT_BACKWARDS_WK` |
+| 416 | `RGMSWKNIFE` | `ANIMS\S_MERC\S_K_SWAT.sti` | `SWATTING_WK`, `SWAT_BACKWARDS_WK` |
+| 417 | `BGMSTHRG` | `ANIMS\M_MERC\M_THROW_G.sti` | `THROW_GRENADE_STANCE` |
+| 418 | `RGFSTHRG` | `ANIMS\F_MERC\F_THROW.STI` | `THROW_GRENADE_STANCE` |
+| 419 | `RGMSTHRG` | `ANIMS\S_MERC\S_THROW_G.STI` | `THROW_GRENADE_STANCE` |
+| 420 | `BGMSLOBG` | `ANIMS\M_MERC\M_THROW_GLOB.sti` | `LOB_GRENADE_STANCE` |
+| 421 | `RGFSLOBG` | `ANIMS\F_MERC\F_LOB.STI` | `LOB_GRENADE_STANCE` |
+| 422 | `RGMSLOBG` | `ANIMS\S_MERC\S_THROW_GLOB.sti` | `LOB_GRENADE_STANCE` |
+| 423 | `RGMROLL_PR` | `ANIMS\S_MERC\S_ROLL_N.STI` | `ROLL_PRONE_R`, `ROLL_PRONE_L` |
+| 424 | `BGMROLL_PR` | `ANIMS\M_MERC\M_ROLL_N.STI` | `ROLL_PRONE_R`, `ROLL_PRONE_L` |
+| 425 | `RGFROLL_PR` | `ANIMS\F_MERC\F_ROLL_N.STI` | `ROLL_PRONE_R`, `ROLL_PRONE_L` |
+| 426 | `RGMWALLJUMP` | `ANIMS\S_MERC\S_CLIMB.STI` | `JUMPUPWALL`, `JUMPDOWNWALL` |
+| 427 | `BGMWALLJUMP` | `ANIMS\M_MERC\M_CLIMB.STI` | `JUMPUPWALL`, `JUMPDOWNWALL` |
+| 428 | `RGFWALLJUMP` | `ANIMS\F_MERC\F_CLIMB.STI` | `JUMPUPWALL`, `JUMPDOWNWALL` |
+| 429 | `RGMJUMPWINDOWS` | `ANIMS\S_MERC\S_HOP.STI` | `JUMPWINDOWS` |
+| 430 | `BGMJUMPWINDOWS` | `ANIMS\M_MERC\M_HOP.STI` | `JUMPWINDOWS` |
+| 431 | `RGFJUMPWINDOWS` | `ANIMS\F_MERC\F_HOP.STI` | `JUMPWINDOWS` |
+| 432 | `RGMUSEREMOTE` | `ANIMS\S_MERC\S_USEREMOTE.STI` | `USE_REMOTE` |
+| 433 | `BGMUSEREMOTE` | `ANIMS\M_MERC\M_USEREMOTE.STI` | `USE_REMOTE` |
+| 434 | `RGFUSEREMOTE` | `ANIMS\F_MERC\F_USEREMOTE.STI` | `USE_REMOTE` |
+| 435 | `BGMTHROWKNIFE2` | `ANIMS\M_MERC\M_K_THRO2.STI` | `THROW_KNIFE_SP_BM` |
+| 436 | `RGMPISTOL_RUN` | `ANIMS\S_MERC\S_P_RUN.STI` | `RUNNING` |
+| 437 | `BGMPISTOL_RUN` | `ANIMS\M_MERC\M_P_RUN.STI` | `RUNNING` |
+| 438 | `RGFPISTOL_RUN` | `ANIMS\F_MERC\F_P_RUN.STI` | `RUNNING` |
+| 439 | `RGMSIDESTEP_P_RDY` | `ANIMS\S_MERC\S_P_RDY_SDSP.STI` | `SIDE_STEP_WEAPON_RDY`, `SIDE_STEP_ALTERNATIVE_RDY` |
+| 440 | `RGMSIDESTEP_R_RDY` | `ANIMS\S_MERC\S_R_RDY_SDSP.STI` | `SIDE_STEP_WEAPON_RDY` |
+| 441 | `RGMSIDESTEP_D_RDY` | `ANIMS\S_MERC\S_DBL_RDY_SDSP.STI` | `SIDE_STEP_DUAL_RDY` |
+| 442 | `BGMSIDESTEP_P_RDY` | `ANIMS\M_MERC\M_N2_SDSP_RDY.STI` | `SIDE_STEP_WEAPON_RDY`, `SIDE_STEP_ALTERNATIVE_RDY` |
+| 443 | `BGMSIDESTEP_R_RDY` | `ANIMS\M_MERC\M_R_SDSP_RDY.STI` | `SIDE_STEP_WEAPON_RDY` |
+| 444 | `BGMSIDESTEP_R_RDY2` | `ANIMS\M_MERC\M_R_BDSS_SDSP_RDY.STI` | `SIDE_STEP_WEAPON_RDY` |
+| 445 | `BGMSIDESTEP_D_RDY` | `ANIMS\M_MERC\M_DBL_SDSP_RDY.STI` | `SIDE_STEP_DUAL_RDY` |
+| 446 | `RGFSIDESTEP_P_RDY` | `ANIMS\F_MERC\F_P_RDY_SDSP.STI` | `SIDE_STEP_WEAPON_RDY`, `SIDE_STEP_ALTERNATIVE_RDY` |
+| 447 | `RGFSIDESTEP_R_RDY` | `ANIMS\F_MERC\F_R_RDY_SDSP.STI` | `SIDE_STEP_WEAPON_RDY` |
+| 448 | `RGFSIDESTEP_D_RDY` | `ANIMS\F_MERC\F_DBL_RDY_SDSP.STI` | `SIDE_STEP_DUAL_RDY` |
+| 449 | `RGMSIDESTEP_CROUCH_R_RDY` | `ANIMS\S_MERC\s_rifle_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_RIFLE` |
+| 450 | `RGMSIDESTEP_CROUCH_P_RDY` | `ANIMS\S_MERC\s_pistol_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_PISTOL` |
+| 451 | `RGMSIDESTEP_CROUCH_D_RDY` | `ANIMS\S_MERC\s_dual_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_DUAL` |
+| 452 | `BGMSIDESTEP_CROUCH_R_RDY` | `ANIMS\M_MERC\m_rifle_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_RIFLE` |
+| 453 | `BGMSIDESTEP_CROUCH_P_RDY` | `ANIMS\M_MERC\m_pistol_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_PISTOL` |
+| 454 | `BGMSIDESTEP_CROUCH_D_RDY` | `ANIMS\M_MERC\m_dual_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_DUAL` |
+| 455 | `RGFSIDESTEP_CROUCH_R_RDY` | `ANIMS\F_MERC\f_rifle_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_RIFLE` |
+| 456 | `RGFSIDESTEP_CROUCH_P_RDY` | `ANIMS\F_MERC\f_pistol_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_PISTOL` |
+| 457 | `RGFSIDESTEP_CROUCH_D_RDY` | `ANIMS\F_MERC\f_dual_crouch_sidestep.sti` | `SIDE_STEP_CROUCH_DUAL` |
+| 458 | `RGMWALK_P_RDY` | `ANIMS\S_MERC\S_P_RDY_WALK.sti` | `WALKING_WEAPON_RDY`, `WALKING_ALTERNATIVE_RDY` |
+| 459 | `RGMWALK_R_RDY` | `ANIMS\S_MERC\S_R_RDY_WALK.sti` | `WALKING_WEAPON_RDY` |
+| 460 | `RGMWALK_D_RDY` | `ANIMS\S_MERC\S_DBL_RDY_WALK.STI` | `WALKING_DUAL_RDY` |
+| 461 | `RGMCROUCH_R_RDY` | `ANIMS\S_MERC\s_rifle_crouch_walk_aim.sti` | `CROUCHEDMOVE_RIFLE_READY` |
+| 462 | `RGMCROUCH_P_RDY` | `ANIMS\S_MERC\s_pistol_crouch_walk_aim.sti` | `CROUCHEDMOVE_PISTOL_READY` |
+| 463 | `RGMCROUCH_D_RDY` | `ANIMS\S_MERC\s_dual_crouch_walk_aim.sti` | `CROUCHEDMOVE_DUAL_READY` |
+| 464 | `BGMWALK_P_RDY` | `ANIMS\M_MERC\M_N2_RDY_WALK.STI` | `WALKING_WEAPON_RDY`, `WALKING_ALTERNATIVE_RDY` |
+| 465 | `BGMWALK_R_RDY` | `ANIMS\M_MERC\M_R_RDY_WALK.STI` | `WALKING_WEAPON_RDY` |
+| 466 | `BGMWALK_R_RDY2` | `ANIMS\M_MERC\M_R_RDY_DBASS_WALK.STI` | `WALKING_WEAPON_RDY` |
+| 467 | `BGMWALK_D_RDY` | `ANIMS\M_MERC\M_DBL_RDY_WALK.STI` | `WALKING_DUAL_RDY` |
+| 468 | `BGMCROUCH_R_RDY` | `ANIMS\M_MERC\m_rifle_crouch_walk_aim.sti` | `CROUCHEDMOVE_RIFLE_READY` |
+| 469 | `BGMCROUCH_P_RDY` | `ANIMS\M_MERC\m_pistol_crouch_walk_aim.sti` | `CROUCHEDMOVE_PISTOL_READY` |
+| 470 | `BGMCROUCH_D_RDY` | `ANIMS\M_MERC\m_dual_crouch_walk_aim.sti` | `CROUCHEDMOVE_DUAL_READY` |
+| 471 | `RGFWALK_P_RDY` | `ANIMS\F_MERC\F_P_RDY_WALK.STI` | `WALKING_WEAPON_RDY`, `WALKING_ALTERNATIVE_RDY` |
+| 472 | `RGFWALK_R_RDY` | `ANIMS\F_MERC\F_R_RDY_WALK.STI` | `WALKING_WEAPON_RDY` |
+| 473 | `RGFWALK_D_RDY` | `ANIMS\F_MERC\F_DBL_RDY_WALK.STI` | `WALKING_DUAL_RDY` |
+| 474 | `RGFCROUCH_R_RDY` | `ANIMS\F_MERC\f_rifle_crouch_walk_aim.sti` | `CROUCHEDMOVE_RIFLE_READY` |
+| 475 | `RGFCROUCH_P_RDY` | `ANIMS\F_MERC\f_pistol_crouch_walk_aim.sti` | `CROUCHEDMOVE_PISTOL_READY` |
+| 476 | `RGFCROUCH_D_RDY` | `ANIMS\F_MERC\f_dual_crouch_walk_aim.sti` | `CROUCHEDMOVE_DUAL_READY` |
+| 477 | `RGMMEDICPRN` | `ANIMS\S_MERC\S_PRN_MED.STI` | `START_AID_PRN`, `GIVING_AID_PRN`, `END_AID_PRN` |
+| 478 | `BGMMEDICPRN` | `ANIMS\M_MERC\M_PRN_MED.STI` | `START_AID_PRN`, `GIVING_AID_PRN`, `END_AID_PRN` |
+| 479 | `RGFMEDICPRN` | `ANIMS\F_MERC\F_PRN_MED.STI` | `START_AID_PRN`, `GIVING_AID_PRN`, `END_AID_PRN` |
+| 480 | `RGM_HIP_AIM` | `ANIMS\S_MERC\S_SR_HIP_AIM.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 481 | `RGM_HIP_LOW` | `ANIMS\S_MERC\S_SR_HIP_LOW.STI` | `LOW_SHOT_ALTERNATIVE_STAND`, `LOW_BURST_ALTERNATIVE_STAND`, `LOW_UNJAM_ALTERNATIVE_STAND` |
+| 482 | `BGM_HIP_AIM` | `ANIMS\M_MERC\M_SR_HIP_AIM.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 483 | `RGF_HIP_AIM` | `ANIMS\F_MERC\F_SR_HIP_AIM.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `LOW_SHOT_ALTERNATIVE_STAND`, `LOW_BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND`, `LOW_UNJAM_ALTERNATIVE_STAND` |
+| 484 | `RGM_WATER_HIP_AIM` | `ANIMS\S_MERC\SW_SR_HIP_AIM.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 485 | `BGM_WATER_HIP_AIM` | `ANIMS\M_MERC\MW_SR_HIP_AIM.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 486 | `RGF_WATER_HIP_AIM` | `ANIMS\F_MERC\FW_SR_HIP_AIM.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 487 | `RGM_COWER_PRONE` | `ANIMS\S_MERC\S_PRNCOW.STI` | `START_COWER_PRONE`, `COWERING_PRONE`, `END_COWER_PRONE` |
+| 488 | `BGM_COWER_PRONE` | `ANIMS\M_MERC\M_PRNCOW.STI` | `START_COWER_PRONE`, `COWERING_PRONE`, `END_COWER_PRONE` |
+| 489 | `RGF_COWER_PRONE` | `ANIMS\F_MERC\F_PRNCOW.STI` | `START_COWER_PRONE`, `COWERING_PRONE`, `END_COWER_PRONE` |
+| 490 | `BGMIDLENECK2` | `ANIMS\M_MERC\M_NECK2.STI` | `BIGMERC_IDLE_NECK2` |
+| 491 | `BGMHIPAIMALT` | `ANIMS\M_MERC\M_SR_HIP_AIM_ALT.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 492 | `BGMSRAIMALT` | `ANIMS\M_MERC\M_SR_AM2_ALT.STI` | `READY_RIFLE_STAND`, `AIM_RIFLE_STAND`, `SHOOT_RIFLE_STAND`, `END_RIFLE_STAND`, `STANDING_BURST`, `FIRE_STAND_BURST_SPREAD` |
+| 493 | `RGM_PFSHOT_AIM` | `ANIMS\S_MERC\S_N_SHOT.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 494 | `BGM_PFSHOT_AIM` | `ANIMS\M_MERC\M_N_SHOT.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |
+| 495 | `RGF_PFSHOT_AIM` | `ANIMS\F_MERC\1_HND_N.STI` | `READY_ALTERNATIVE_STAND`, `AIM_ALTERNATIVE_STAND`, `SHOOT_ALTERNATIVE_STAND`, `BURST_ALTERNATIVE_STAND`, `UNREADY_ALTERNATIVE_STAND`, `UNJAM_ALTERNATIVE_STAND` |

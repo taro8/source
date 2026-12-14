@@ -1,0 +1,443 @@
+# JA2 1.13 | 3D tactical characters
+
+**Artist, modder and maintainer handoff · 14 December 2026**
+
+JA2 chooses the action, facing, position and gameplay events. This renderer builds the corresponding character from a posed body and equipment, lights it, renders it into a small image and draws that image into the tactical scene. The result behaves like a sprite. An artist supplies one 3D action for all eight directions.
+
+**New to the project?** Start with [the first test](#1-first-test), then [make a walk override](#2-first-edit). Animators should read [export](#3-blender-export) and [timing](#5-playback). Modders can go straight to [equipment](#7-equipment) and [filters](#8-filters-and-variants). For a vanilla sprite where you expected a model, use [diagnosis](#11-diagnosis). The separate [coverage matrix](MercenaryAnimationCoverage.md#engine-state-and-surface-matrix) lists candidate actions for production.
+
+## 1. First test
+
+Use a build of this branch containing [GltfSoldier.cpp](TileEngine/GltfSoldier.cpp), a working JA2 1.13 installation and the corresponding data pack. A stock executable does not implement these mappings. Blender is needed for authoring only. Python is optional for validation. No conversion tool or preview export is required.
+
+All paths below start at the checkout root unless marked **data-relative**. In this checkout launch `gamedir\JA2.exe` and use `gamedir\Data-1.13` as the data root. A mod may replace files via JA2's virtual file system (VFS). Check which profile is active and which copy of each file it supplies. A higher-priority copy of an XML file should contain the complete table you want loaded. Do not rely on merging individual XML rows.
+
+| File under the data root | Responsibility |
+|---|---|
+| [TableData/CharacterAnimations.xml](gamedir/Data-1.13/TableData/CharacterAnimations.xml) | Game state and surface to action file, timing, offsets and set inheritance |
+| [TableData/CharacterMeshes.xml](gamedir/Data-1.13/TableData/CharacterMeshes.xml) | Mesh IDs, body types, shared images and direct item overrides |
+| [TableData/CharacterEquipment.xml](gamedir/Data-1.13/TableData/CharacterEquipment.xml) | Families, class rules, named conditions and visual variants |
+| [TableData/CharacterEquipmentAssignments.xml](gamedir/Data-1.13/TableData/CharacterEquipmentAssignments.xml) | Mod-specific item numbers and exact names |
+| [ANIMS/Gltf/CharacterRenderSettings.ini](gamedir/Data-1.13/ANIMS/Gltf/CharacterRenderSettings.ini) | Camera, lighting, stylization, cache and preload |
+| `ANIMS\Gltf\Meshes\` | Skinned body and separate equipment GLBs |
+| `ANIMS\Gltf\Animations\` | One GLB per action by convention |
+| `ANIMS\Gltf\Textures\` | Shared artwork such as `gradient palette.png` |
+
+**Baseline in this checkout.** Only `REGMALE` is mapped. Its `regular-male` mesh is `Photobooth_RGM.glb`. The two active actions are `stand rifle walk.glb` and `stand rifle idle.glb`. Both target 183 nodes on the current rig. The older `walk.glb` and `rifle-idle.glb` use a different hierarchy. Leave those out of a fresh pack unless a separate compatible rig needs them. Filenames alone never register an action.
+
+1. With the game closed, verify the files above exist. Run [the rig check](#4-check-the-export) if available.
+2. Start the game and load a tactical save with a healthy regular male on dry, level ground. Equip an item mapped to `GenericRifle` in the main hand. Use the normal standing pose and ordinary walking mode.
+3. Watch idle, take several steps, stop and turn. Both actions should show the same body, palette and equipment. Look at the feet relative to the selected tile and the ground shadow.
+4. Empty the main hand and walk again. The baseline uses the original sprite here. Running, injured movement, water and other unmapped actions can also switch to sprites. This is expected during incremental production.
+5. Exit JA2 completely after changing XML, models, textures or animations and relaunch. Render settings can be edited live as described in [section 9](#9-camera-and-appearance). The configuration, loaded assets and failed lookups can persist for the process lifetime. Reloading a save is insufficient. Data edits require no C++ build.
+
+## 2. First edit
+
+**Goal** — Give the shotgun family a distinct walk while retaining the shared idle. This example introduces a new file. Export it before enabling the mapping.
+
+1. Animate an in-place cycle using the same rig as the body. Export `ANIMS\Gltf\Animations\stand shotgun walk.glb` using [section 3](#3-blender-export). Test the file with the checker.
+2. Open `CharacterAnimations.xml`. Find `<AnimationSet id="shotgun" inherits="rifle-standard" />` and **replace that one element** with the following block inside `<CharacterAnimations>`.
+
+```xml
+<AnimationSet id="shotgun" inherits="rifle-standard">
+  <Animation state="WALKING" surface="RGMBASICWALKING"
+             playback="normalized" speed="1" loop="true"
+             action="Standing - Shotgun - Walk"
+             file="ANIMS\Gltf\Animations\stand shotgun walk.glb" />
+</AnimationSet>
+```
+
+3. Leave `rifle-standard` and the equipment table intact. The existing `GenericShotgun` family selects `shotgun`. Keep the rifle walk inside `rifle-standard`. A top-level `WALKING` entry without a surface can also match empty hands, injury and water.
+4. Restart. Compare two regular males on the same terrain or change one character's equipment. The shotgun should use the new walk and inherited idle. The generic rifle should retain its original walk. Empty hands should still use the original walking sprite.
+5. To roll back, restore the original self-closing set and restart. To add a dedicated idle later, add a second row in the same set for `STANDING` and `RGMSTANDING`.
+
+**Why this works.** A state is what JA2 is doing. A surface is the original sprite sheet JA2 chose for that state and situation. An animation set selects an equipment-specific performance of that same action. Two families can use the same state and surface with different GLBs. Conversely, one sheet can supply several states.
+
+## 3. Blender export
+
+### Preserve one rig contract
+
+Get the editable Blender file that produced the active body, its linked resources and the saved export settings from the artist. The old Photobooth is useful for visual reference. Check the rig before reusing its actions. Use one canonical armature for the body, equipment and actions. There is **no separate skeleton file**. The body GLB carries the hierarchy, rest transforms and skin. Each animation supplies local transforms by node name. Each weighted accessory carries its own skin and inverse bind matrices.
+
+Keep the production rig and its controls in Blender. Work on a copy or use export options to evaluate modifiers. Do not permanently apply a Mirror modifier just to export both sides. Check that the exported mesh still has a skin. Preserve scale, origin, facing, rest pose, axis conversion and armature object settings across exports. If you rebuild Rigify or change bone parenting, recheck every dependent action and accessory.
+
+| Setting | Body or weighted gear | Action |
+|---|---|---|
+| Format | glTF 2.0 binary, `.glb` | Same |
+| Selection | Intended mesh objects and their armature | Animated armature with only the intended action active for export |
+| Armature | Use rest position for the bind pose, export deformation bones only | Same exported hierarchy, bake evaluated motion |
+| Remove armature object | Preserve the wrapper used by the baseline rig, `Human.rigify` | Match the body exactly |
+| Flatten hierarchy / add leaf bones | Off | Off |
+| Skinning | On, normalized weights, at most four effective influences per vertex | Mesh and skin data unnecessary |
+| Animations | Off | On, one clip per file |
+| Materials, normals, UVs | Export named materials, normals and UVs. Images None for shared textures | Unnecessary |
+| Compression and shape keys | Disable Draco, Meshopt and morph targets | No morph-weight tracks |
+
+Exporter labels vary. Verify the resulting file even when the checkboxes look right. Keep custom attachment bones in the exported hierarchy. With deform-only export, mark required custom bones as deforming and check that they survive. The current body includes `weapon.l` and `weapon.r`. Preserve spelling and case.
+
+### Body or clothing
+
+1. Fit the mesh to the canonical rest pose. Bind it to the armature. Use vertex groups named after its deform bones. Normalize weights and eliminate unweighted vertices. Keep a clean ground contact at the origin.
+2. Split parts that may be hidden into separately named mesh objects. A material boundary alone cannot hide an object. Assign [material names](#6-bodies-and-materials) deliberately.
+3. Export the selected mesh and rig together with animations disabled. Use Apply Modifiers in the exporter for procedural geometry such as the mirrored half. Check both sides, normals, UVs and weights.
+4. Register the GLB in `CharacterMeshes.xml`. Use a body binding for a character or a family for wearable gear. A vest can use the same shoulder and torso groups as the body. No special group named after the item is required.
+
+### Action
+
+1. Pose with the Blender controls. Bake or sample the evaluated deform-bone transforms so constraints and IK are represented in the exported keys. JA2 does not run Rigify.
+2. Export a complete in-place cycle for movement. Keep planted feet consistent with game translation. Repeat the first pose at the final key for looping clips. For a one-shot, finish on the intended last pose.
+3. Limit the export to the intended action and range. Check for stray NLA strips or tracks extending the duration. Use LINEAR or STEP interpolation. A clip may animate a subset of nodes. Every animated target must resolve.
+4. Export to its final path. Keep names stable when revising an existing animation. Add or update the XML row only if the mapping or timing changes.
+5. Validate, restart JA2 and observe transitions at normal game scale. If asset size jumps unexpectedly, look for embedded images, unrelated actions, extra mesh data or a full control rig.
+
+### Format limits
+
+Use ordinary triangle primitives. The renderer accepts up to 65,536 positions and 393,216 indices per primitive, with a multiple of three indices. These are rejection limits, not recommended production budgets. UV seams and split normals can increase exported vertex counts. Only `JOINTS_0` and `WEIGHTS_0` are used. Morph targets and cubic spline animation samplers are rejected. Export translation, rotation and scale channels. A body animation target with a matrix transform is unsupported.
+
+The loader accepts at most one buffer and no required glTF extensions. It validates with cgltf. A separate glTF file with a relative binary buffer is possible, but GLB is the working convention. Keep each file read by the renderer within 32 MiB. Relative image and buffer URIs resolve from the asset's directory within `ANIMS\Gltf`. Use local files. XML paths instead start at the data root. Spaces in quoted XML paths work.
+
+## 4. Check the export
+
+The optional [CheckGltfRig.py](tools/CheckGltfRig.py) needs Python 3.8+ and no packages. Run from the checkout root in PowerShell. Use `py -3` in place of `python` if appropriate.
+
+```powershell
+# Compare every mapped GLB action with the configured REGMALE body.
+python tools/CheckGltfRig.py
+
+# Check an unpublished action before editing the XML.
+python tools/CheckGltfRig.py "gamedir\Data-1.13\ANIMS\Gltf\Animations\stand shotgun walk.glb"
+```
+
+Use `--data "path\to\Data-1.13"` for a complete alternative data tree, `--body REGFEMALE` for another registered body, or `--clip "Name"` with an explicit multi-clip GLB. The checker reads physical files. It cannot combine VFS layers. By default it checks **all** XML actions against one body, so select explicit files when rigs intentionally differ.
+
+Expected baseline output includes the following two lines.
+
+```text
+PASS stand rifle walk.glb (183 targets, 0 issues)
+PASS stand rifle idle.glb (183 targets, 0 issues)
+```
+
+A failure returns exit code 1 and prints up to eight example issues per action. Compare the first unexpected parent. For example, `DEF-spine` parented to `root` in an old clip and `Human.rigify` in the current body indicates different exported hierarchies. Re-export from the same armature preset. Renaming a file or removing the parent check cannot convert local coordinates.
+
+A pass checks the selected clip, target names, direct parents and supported channel types and interpolation. It does not evaluate binary key values, skin weights, equipment, bind-pose alignment, XML selection at runtime or visual quality. Always do the game test.
+
+## 5. Playback
+
+Write XML as UTF-8, use decimal points and preserve capitalization. Escape `&` as `&amp;` in values. Keep a single `CharacterAnimations` root with direct `Animation` and `AnimationSet` children. Put set-specific `Animation` rows one level inside that set. Reference parents by `inherits`, never by nesting sets.
+
+### Choose the key
+
+Look up the state in [Animation Control.h](Tactical/Animation%20Control.h) and the resolved surface in [the matrix](MercenaryAnimationCoverage.md#engine-state-and-surface-matrix). Cross-check substitutions in [Animation Control.cpp](Tactical/Animation%20Control.cpp) and sprite filenames in [Animation Data.cpp](Tactical/Animation%20Data.cpp). The XML parser uses the names registered in [BodyTypeDB.cpp](Tactical/LogicalBodyTypes/BodyTypeDB.cpp).
+
+| Regular male example | State | Surface |
+|---|---|---|
+| Ordinary long-gun walk | `WALKING` | `RGMBASICWALKING` |
+| Empty or other hand substitution | `WALKING` | `RGMNOTHING_WALK` |
+| Injured walk | `WALKING` | `RGMHURTWALKINGR` or `RGMHURTWALKINGN` |
+| Wading | `WALKING` | `RGMWATER_R_WALK` or `RGMWATER_N_WALK` |
+| Standing idle | `STANDING` | `RGMSTANDING` |
+| Empty-hand idle | `STANDING` | `RGMNOTHING_STD` |
+| Ordinary run | `RUNNING` | `RGMRUNNING` |
+| Crawl | `CRAWLING` | `RGMPRONE` |
+
+A surface called `NOTHING` may also cover other hand items. To add an empty-hand walk, put a top-level row for `WALKING` plus `RGMNOTHING_WALK` only if all users of that surface should share it. Define more specific equipment overrides when needed. There is no automatic `unarmed` set. A state may use only part of a sheet. Verify actual frame ranges for transitions such as `PRONE_DOWN` and `CRAWLING`.
+
+### Selection order
+
+1. JA2 resolves the body, current state and surface. The renderer collects the equipped visuals and evaluates variants.
+2. Check conditional animation sets first, main hand before other slots. Then check ordinary sets, again main hand first. A variant can override one state and leave the underlying family set available for others.
+3. Within each set, try **state plus exact surface**, then **state alone**, then the parent in the same order. A generic child row can therefore mask an exact parent row. Avoid missing parents and inheritance loops.
+4. Finally try top-level global mappings, exact before generic. Duplicate rows for the same key in one scope overwrite earlier rows. Use one explicit definition per key.
+5. If nothing matches, JA2 continues through its existing sprite path. If a row matches but its file cannot be used, the renderer also falls back to sprites. It does **not** retry a parent after a selected GLB fails. Omit unfinished rows.
+
+### Animation attributes
+
+| Attribute | Meaning |
+|---|---|
+| `state`, `file` | Required registered state and data-relative asset path |
+| `surface` | Optional exact surface. Omit only when every substitution should use that pose |
+| `action` | Human-readable Blender reference. The runtime does not select clips from this text |
+| `clip` | Exact internal animation name. Omit or use `*` for a single animation. Multiple animations require explicit selection |
+| `start` | Optional nonnegative time in seconds. By default the earliest input key across channels supplies the start and the latest supplies the end. No need to enter `0.041666667` manually |
+| `playback` | `normalized`, `independent` or `legacy`. Omission selects legacy |
+| `speed` | Positive multiplier, default 1 for normalized and independent. Omit for legacy or the row is skipped |
+| `fps` | Positive value. Required for legacy. Defaults to 24 for independent. Normalized ignores it for timing |
+| `loop` | `true` by default for normalized and independent. Use `false` for a single progression. Legacy uses JA2's frame directly |
+| `forward`, `right` | Optional facing-relative ground offsets in native pixels. Negative moves backward or left. Each defaults to 0. Keep absolute values at most 128 |
+
+**Normalized** follows the current JA2 frame within its direction. At speed 1, frame `i` of `N` samples fraction `i/N` for a loop, so the repeated last pose is skipped. A non-looping clip uses `i/(N-1)` to reach the final key. A speed of 0.8 advances four visual cycles in five JA2 cycles. Changing the clip length alone does not slow normalized movement. Check foot sliding before adjusting speed.
+
+**Independent** uses elapsed game time multiplied by speed and quantized to `fps`. Use it for breathing or other continuous idle animation. For example, a 2-second source loop at 0.5 takes 4 seconds. A non-looping clip holds its final pose. Changing the selected clip or soldier identity resets the clock. Paused animation stops accumulating time.
+
+**Legacy** samples `start + directionalFrame/fps`. Use this when keys correspond to the existing sheet's frame numbering. JA2 still controls state transitions, movement, action points and events in all modes. Inspect event frames and transitions in game before accepting a new action. Independent playback is a poor choice for a pose that must coincide with a specific JA2 event.
+
+## 6. Bodies and materials
+
+In `CharacterMeshes.xml`, define each file once and bind it by ID. These existing rows illustrate the syntax. Do not duplicate them.
+
+```xml
+<Mesh id="regular-male" file="ANIMS\Gltf\Meshes\Photobooth_RGM.glb" />
+<Body type="REGMALE" mesh="regular-male" />
+<Texture material="gradient palette" file="ANIMS\Gltf\Textures\gradient palette.png" />
+```
+
+To add another body, register a new mesh ID, bind it to `BIGMALE`, `STOCKYMALE` or `REGFEMALE`, then add rows for that body's surfaces. Test all shared gear and clips against it. The animation key has no independent body-type attribute. Regular and stocky male can resolve to the same surface. Plan for a common rig and compatible poses in that case.
+
+### Choose how a part gets its color
+
+| Desired appearance | Authoring rule |
+|---|---|
+| Profile pants | Untextured body material `pants`. Uses the pants palette ramp when available |
+| Profile shirt | Untextured body material `shirt` or `vest` |
+| Profile skin | Untextured body material `skin`, `body` or `face` |
+| Profile hair | Untextured body material `hair` |
+| Shared palette or fabric | Give all participating materials the same exact name and UVs, then add one `Texture` mapping |
+| Fixed solid color | Use an untextured material and `[Material Colors]` in CharacterRenderSettings.ini, or its exported base color |
+
+The profile aliases ignore case and apply to the body. Separate equipment does not automatically inherit those colors. Shared texture keys and fixed material overrides use exact names. Watch for Blender suffixes such as `.001`. A node name and a material name serve different purposes. On the active mesh, the `tshirt` node uses material `shirt`, the head and arms use `body`, and both belt and boots use `gradient palette`. Changing `COLOR_1 = boots 62 48 16` will not recolor a textured object named boots.
+
+**Shared texture workflow.** Export Materials = Export, Images = None and UVs enabled. Preserve the material name. Use the first UV map when no texture slot exists. Put the PNG or JPEG under `ANIMS\Gltf\Textures`. Images may be up to 4096 × 4096. Reuse the same path for shared images. An embedded base-color image or a relative image URI also works.
+
+With usable UVs, the shared image takes priority, followed by the asset's base-color texture. Without a usable texture the renderer checks `[Material Colors]`, the body palette, then the material base color. Vertex colors can modulate the result where no fixed or profile override applies. Export normals for directional lighting. Use simple base colors and alpha masks. Do not depend on Blender shader graphs, normal maps, metallic reflections or translucent layering. A `Texture` mapping is global to its material name. For different artwork per family, use distinct exported material names and mesh bindings. There is no per-family texture attribute.
+
+## 7. Equipment
+
+A **mesh** identifies geometry. A **family** associates a visual with an inventory slot and optionally an animation set. A **rule** or **assignment** maps game items to that family. The game still owns item stats. Many item IDs can share the same family and rendered sprites.
+
+| Current family | Mesh ID | Slot | Animation set |
+|---|---|---|---|
+| `GenericRifle` | `fn-fal` | 5 | `rifle-standard` |
+| `AK` | `ak47` | 5 | `ak` |
+| `MP5` | `MP5` | 5 | `smg` |
+| `GenericShotgun` | `shotgun` | 5 | `shotgun` |
+| `GenericVest` | `kevlar-vest` | 1 | None |
+
+The three child sets currently inherit `rifle-standard`. The base rules map rifle and MG classes to `GenericRifle`, SMGs to `MP5`, shotguns to `GenericShotgun` and vest armour to `GenericVest`. The `AK` and `Krinkov` prefixes select `AK` ahead of class rules. Use explicit assignments for exceptions.
+
+### Add a wearable
+
+The following example assumes a new skinned helmet file. Insert each fragment under the indicated existing root. Family and Gear slots are numeric. Consult [Item Types.h](Tactical/Item%20Types.h) for inventory constants.
+
+```xml
+<!-- CharacterMeshes.xml inside CharacterMeshes -->
+<Mesh id="cloth-cap" file="ANIMS\Gltf\Meshes\cloth cap.glb" />
+```
+
+```xml
+<!-- CharacterEquipment.xml inside CharacterEquipment -->
+<Family id="GenericHelmet" mesh="cloth-cap" slot="0" socket="-" />
+<Rule armourClass="ARMOURCLASS_HELMET" family="GenericHelmet" />
+```
+
+This example affects the whole helmet class. For a single item, omit the class rule and assign one ID. Armour rules support `ARMOURCLASS_HELMET`, `ARMOURCLASS_VEST` and `ARMOURCLASS_LEGGINGS`. Use just one selector per rule, such as `item`, `armourClass`, `weaponClass` or `namePrefix`.
+
+- **Weighted** — Omit `socket` or set it to `-`. Export with the rig. The renderer resolves weighted joints by name on the posed body and uses the accessory's inverse bind matrices. Share the same rest pose and units.
+- **Rigid** — Export an unskinned mesh with its offset authored relative to the socket, then set `socket` to the exact body node name. Its local transform is applied with that node's posed world transform.
+- **Body-space fallback** — For a mesh already placed in body rest space, use `socket="-" rigidFallback="DEF-spine.003"` as in the vest. Only when the asset has no skins does JA2 apply the bone's change from rest. A skinned replacement uses weights. A wrong socket or an incompatible skin can invalidate the entire rendered pose.
+
+### Adapt to another mod
+
+Prefer an assignment file in the mod's `TableData` directory. Keep the shared family definitions unchanged. Read local `uiIndex` values from `TableData\Items\Items.xml` and exact `szWeaponName` strings from `TableData\Items\Weapons.xml`. These numbers and names are examples only.
+
+```xml
+<Assignments>
+  <Group family="AK">
+    <Items>1001, 1002, 1003</Items>
+    <Item id="1004" />
+    <Item szWeaponName="Example Model" />
+  </Group>
+</Assignments>
+```
+
+Use commas, including across lines. Exact names ignore outer whitespace and ASCII case, preserve punctuation and can match more than one item. The last assignment for a repeated ID or name wins. An author maintaining Items.xml can instead add `<VisualFamily>AK</VisualFamily>` inside the item's `ITEM` element.
+
+**Priority within a slot** runs from highest to lowest.
+
+1. Direct item binding in CharacterMeshes.xml, for example `<Gear item="1001" slot="5" mesh="ak47" animationSet="ak" />`.
+2. Inline `VisualFamily` in Items.xml.
+3. Assignment by numeric ID, then an item-specific family `Rule`.
+4. Exact assigned `szWeaponName` for a gun item.
+5. Longest matching case-insensitive `namePrefix` (alias `weaponNamePrefix`). This uses the short game field, limited to 20 bytes in this build. Avoid broad prefixes.
+6. Matching class rule.
+
+The first candidate with a loadable mesh wins per slot. This does not guarantee that its skin will pose correctly. Direct `Gear` bypasses family identity. Give it its own `animationSet` if necessary. Use family assignments when filters should recognize the item. Missing equipment can also remove the animation set that would have selected the action.
+
+## 8. Filters and variants
+
+Put these elements directly inside `CharacterEquipment`. This illustrative rule hides the entire `tshirt` node when the vest and one of two hand families are present. Only enable it if the vest covers the hidden geometry.
+
+```xml
+<Filter name="WearingVest">
+  <EquipmentFamily slot="vest">GenericVest</EquipmentFamily>
+</Filter>
+<Filter name="VestAndLongGun">
+  <AND>
+    <FilterRef name="WearingVest" />
+    <OR>
+      <EquipmentFamily slot="hand">GenericRifle</EquipmentFamily>
+      <EquipmentFamily slot="hand">AK</EquipmentFamily>
+    </OR>
+  </AND>
+</Filter>
+<Variant family="GenericVest" filter="VestAndLongGun" hideBody="tshirt" />
+```
+
+Filters see the original resolved equipment before any changes. Adjacent children of `Filter` imply AND. Use `AND`, `OR` and single-child `NOT`. A `FilterRef` may refer to a definition later in the same file. Unknown families, invalid references, cycles and invalid slot combinations disable the affected variant, including inside `NOT`. Keep names unique.
+
+The optional `EquipmentFamily` slot may be numeric or `helmet` (0), `vest` (1), `legs` (2), `hand` (5), `offhand` (6) or `backpack` (12). Omitting it tests the family's configured slot. A variant requires its target family to be equipped. The first valid matching variant per family wins. Put specific conditions first.
+
+| Optional variant attribute | Effect |
+|---|---|
+| `mesh` | Replace the target's mesh while retaining its socket and rigid fallback |
+| `animationSet` | Try a conditional action set before ordinary family actions |
+| `hideBody` | Hide one exact mesh node on the copied body pose. Other characters keep their own geometry |
+| `extraMesh` | Add one registered mesh to the pose |
+| `extraSocket` | Attach the extra mesh to a named node. Defaults to weighted mode |
+
+Define every referenced ID in its own table. Include all desired effects in the winning variant. Test both outcomes by removing one of the required items.
+
+## 9. Camera and appearance
+
+Edit [CharacterRenderSettings.ini](gamedir/Data-1.13/ANIMS/Gltf/CharacterRenderSettings.ini) and save while viewing the tactical screen. The development configuration enables live reload.
+
+```ini
+[Debug]
+LIVE_RELOAD = TRUE
+RELOAD_INTERVAL_MS = 500
+```
+
+1. Launch the updated executable and load a tactical scene with a visible GLB character. Edit the active data profile's file. Try `PIXEL_SIZE = 1.5` in `[Appearance]` as a visible test, then restore it to 1.
+2. Save the file. The game checks every 500 ms by default (range 100–60000 ms) and waits another 75 ms for stable contents. A valid edit refreshes the tactical view, including the outline and camera-relative animation offsets. An editor that pauses the game in the background may require switching back to JA2 first.
+3. The first draw rebuilds visible sprites on demand. JA2 clears the rendered cache and pending work while retaining loaded meshes, textures, clips and playback clocks. Cache size and direction settings take effect immediately. The preload time budget applies on the next save load or sector entry.
+4. For local adjustments, place an optional `ANIMS\Gltf\CharacterRenderSettings.Override` alongside the INI before starting JA2. It uses the same keys and takes priority. Edit either file while playing. Restart if you add an override that the active VFS profile has not indexed.
+
+Use a semicolon at the start of comment lines. Keep existing scalar keys, including the debug section, and edit their values in place. Malformed numbers, invalid booleans, out-of-range values and missing previously loaded scalar keys can cause the edit to be rejected. The last valid settings stay active. Correct the file and save again. Numbered light and material rows can be added or removed. XML mappings and GLB or image changes still require a restart.
+
+Set `LIVE_RELOAD = FALSE` for distribution. Once polling is off, re-enabling it requires saving TRUE and restarting JA2. The supplied INI enables per-pixel lighting and self-shadowing.
+
+### Start with one change
+
+For a subtle stepped sprite look, try this in CharacterRenderSettings.Override. Leave the other values at their shipped settings.
+
+```ini
+[Lighting]
+SHADING_STEPS = 8
+SHADING_BLEND = 0.5
+```
+
+| If you see… | Try first |
+|---|---|
+| Entire character too dim | Increase `[Color] EXPOSURE` by 0.25 stops |
+| Dark fabric loses folds | Raise `[Tone] TONE_SHADOW` from 0.17333 to 0.22, then check `TONE_DARK` |
+| Lit areas look washed out | Lower `TONE_HIGHLIGHT` and `TONE_WHITE` |
+| Skin alone is too dark | Increase `[Appearance] SKIN_BRIGHTNESS` |
+| Face too dark under a hat | Reduce `[Self Shadows] STRENGTH` or increase `[Lighting] AMBIENT` slightly |
+| Speckles on a lit surface | Raise `[Self Shadows] BIAS` a little. Lower it if cast shadows detach |
+| Movement stutters on a cold cache | Compare `MAP_SIZE = 64` with 128 or disable self shadows for a timing comparison |
+
+### Camera and position
+
+- **Camera** uses orthographic projection. In `[Camera]` increase `SCALE` to zoom in. For 5% larger characters try 30.08955 instead of 28.656716. `NORTH_YAW`, `ELEVATION` and `DIRECTION_STEP` are degrees. The Photobooth reference uses Blender X rotation 60° and orthographic scale 6.7. JA2 uses 30° elevation above the ground. Positive `OFFSET_X` goes right and positive `OFFSET_Y` goes down in native screen pixels.
+- **Alignment** starts with the model origin and feet. Check four opposite-facing pairs. A constant screen displacement suggests a camera anchor issue. A displacement that turns with the actor suggests the pose origin or `forward` and `right` on that clip. These offsets move body and shadow together. The existing idle has `forward="-2.2"` and the walk has no offset. Check the first step before changing every action. Oversized poses can clip against the 256 × 256 native render area.
+
+### Light and color
+
+1. **[Lights]** lists `LIGHT_1` through `LIGHT_32` in order. Each value gives Blender XYZ Euler angles in degrees and a positive strength. The first active light supplies the sun direction for both shadow passes. Later lights remain unshadowed. Keep the sun above the ground. Export mesh normals for lighting.
+2. **[Lighting]** adds `AMBIENT` to the linear brightness after the tone curve and shadow strength. It leaves the curve input unchanged. Start at 0.05 for a subtle lift. A value of 1 adds a full unit of brightness and can wash out highlights. `SHADOW_STRENGTH` controls how far the darker values lie below the midtone. Zero lifts them to the midpoint, 1 preserves them and 2 deepens them. `SHADING_STEPS` at 0 leaves the lighting smooth. Choose 2–64 levels and use `SHADING_BLEND` from 0 to 1 to blend toward fully stepped shading.
+3. **[Tone]** maps light to linear brightness. The seven keys run from `TONE_BLACK` through `TONE_SHADOW`, `TONE_DARK`, `TONE_MIDTONE`, `TONE_LIGHT` and `TONE_HIGHLIGHT` to `TONE_WHITE`. The renderer compresses the directional light sum L (excluding ambient) to `L / (1 + L)` and spaces the points evenly along that range. At L = 1 the midpoint applies. Keep multipliers ascending for a natural progression. The game builds a lookup table once when loading.
+4. **[Color]** adjusts the finished character and gear before pixelation and outlining. `EXPOSURE` uses stops, with 0 neutral. `CONTRAST` pivots around middle gray. Higher `GAMMA` lifts midtones. `SATURATION` at 0 removes color. All three default to 1. These adjustments leave terrain alone.
+5. **[Appearance]** controls `SKIN_BRIGHTNESS` in linear light, `PIXEL_SIZE` from 1 to 256 including decimals such as 1.2, `OUTLINE_WIDTH` in native pixels and `OUTLINE_STRENGTH` from 0 to 1. Set width or strength to 0 to disable outlines. **[Material Colors]** entries `COLOR_1` through `COLOR_128` take an exact untextured material name and three 0–255 sRGB bytes. Quote names containing spaces.
+
+### Two separate shadows
+
+**[Self Shadows]** uses a temporary depth map of the whole pose from the sun, including visible gear and texture cutouts. A nearer surface can block direct sunlight on another part of the same character. `ENABLED = FALSE` skips this pass. `STRENGTH` controls the fraction of direct sun blocked. `SHADOW_SOFTNESS` blends from a hard comparison at 0 to a 3 × 3 filter at 1. `MAP_SIZE` sets the square map resolution from 32 to 256. `BIAS` is a depth offset in map texels. The map is reused as scratch space. A cached sprite already contains the result. Other characters and scenery do not participate.
+
+**[Ground Shadow]** projects the pose onto the ground and shades the existing terrain at soldier level 0. `DARKNESS` ranges from 0 to 2 with 1 using JA2's stock shade. `OPACITY` ranges from 0 to 1. Either value at zero disables the ground shadow independently of self-shadowing.
+
+Compare the same soldier, gear, facing, terrain and animation frame at normal game scale. Change one value at a time and keep the old screenshot for comparison.
+
+## 10. Performance and preload
+
+The CPU skins and rasterizes on demand. A cached sprite contains cropped body pixels and a ground mask. The cache key includes the body asset, animation, sampled time, direction, palette colors, pants ramp and resolved gear. Position on the map is separate. Two soldiers can reuse a sprite when all key fields agree. A new palette, variant, time sample or facing may require new work. Assets and shared images are cached separately by path.
+
+| Setting | Meaning |
+|---|---|
+| `SPRITE_CACHE_MB = 32` | Finished sprite budget in MiB, 0–256. Zero disables reuse and movement preload. This is not a process memory cap |
+| `PRELOAD_BUDGET_MS = 3000` | Soft time budget on sector entry and save load. Defaults to 500 ms when omitted. Zero defers rendering to play. File reads and a job already underway can exceed the budget |
+| `RENDER_ALL_DIRECTIONS = TRUE` | Draw the requested view first, then queue other views for eight-direction actions. FALSE disables speculative turns |
+
+Preload considers living, active, in-sector soldiers with valid positions and registered bodies. It checks current gear and resolved surfaces for these mapped states on both sector entry and save load.
+
+| Group | States |
+|---|---|
+| Movement | `WALKING`, `RUNNING`, `CRAWLING` |
+| Idle | `STANDING`, `CROUCHING`, `PRONE` |
+| Aim | `AIM_RIFLE_STAND`, `AIM_RIFLE_CROUCH`, `AIM_RIFLE_PRONE` |
+| Dual and alternate aim | `AIM_DUAL_STAND`, `AIM_DUAL_CROUCH`, `AIM_DUAL_PRONE`, `AIM_ALTERNATIVE_STAND` |
+
+Only mapped actions qualify. The baseline has walking and standing idle. Add other clips in CharacterAnimations.xml as they become available. Ready and lowering transitions are separate states. Independent clips preload one cycle of FPS samples, including the final held pose for a non-looping clip. Speed changes playback timing without changing the set of samples. For unusually long clips exceeding 4,096 sampled intervals, only the first pose is queued. Other poses remain available on demand.
+
+The renderer works through current facings round-robin before spending spare time on turns. Remaining work can run on light tactical frames. The turn queue tries nearby directions first. Speculative entries cannot evict existing sprites. Normal demands can evict the least recently used entry. Sector reset clears queued work while cached sprites can survive.
+
+Open `GltfPreload.log` beside the executable. The following example uses the current log field names. Older logs label the first queue "pending movement jobs".
+
+```text
+2026-12-14 00:20:20 | Save load A9 level=0 | elapsed=1357.4 ms budget=3000 ms | sprites added=76 total=76 | cache=0.43/32.00 MiB (1.33%) | pending preload jobs=0 turn jobs=0
+```
+
+That load took about 1.36 seconds and added 76 cached views. Neither queue had outstanding jobs. The count measures rendered views, not characters or unique GLBs. Zero new entries can mean reuse, no qualifying mappings, incompatible assets or a disabled/full cache. This log does not diagnose individual asset failures.
+
+For a reproducible comparison, restart the process, load the same save, note the newest log line, then move and turn the same group. If preload jobs remain and there is cache space, try a larger budget. If the cache fills, increasing time alone cannot help. Test more cache or fewer speculative turns. If cold rendering is slow, inspect vertex counts, rig size, texture dimensions and the number of distinct appearances. Compare cold and warm runs separately.
+
+## 11. Diagnosis
+
+Work from the narrowest failing case. Keep one known-good action unchanged as a control.
+
+| Symptom | First checks |
+|---|---|
+| Everything is vanilla | Confirm executable, active data layer, `REGMALE` body mapping, parseable XML and files. Restart the process |
+| Idle works, walk fails | Verify `WALKING`, actual surface, family and inherited set. Run the rig check on the specific walk. Check the selected file has one clip or a matching `clip` |
+| Walk appears with empty hands | Remove unintended generic global `WALKING` entries. Scope the action to the family and appropriate surface |
+| One action fails after editing speed | Check decimal point, positive speed, explicit normalized or independent playback. Legacy rejects a speed attribute |
+| Only one equipped item breaks the body | Remove it and retest. Check weighted versus rigid mode, exact bone names, bind pose, missing joints and unused exported objects |
+| Item missing but body present | Verify actual slot, item ID, direct override, family, mesh path and filter. A higher-priority mapping may win |
+| Wrong colors or pale accessories | Check exported material names, actual UV set, shared image, material suffix and palette precedence. A missing image can leave only the base factor |
+| Body jumps on transition | Compare first and last poses, root placement and per-action offsets in opposite directions |
+| Half a body or missing part | Inspect exported modifiers, skin data, variant `hideBody` and clipping against the render area |
+| All mappings disappear after editing | Check XML syntax, closing tags and escaped ampersands. Unknown enum names or invalid values can silently drop a single row |
+| Checker passes but the sprite still falls back | Inspect mesh primitives, key data, equipment and the real VFS selection. Use the debugger sequence below |
+
+Quick syntax check from the checkout root in PowerShell. This only tests well-formed XML.
+
+```powershell
+foreach ($name in 'CharacterAnimations','CharacterMeshes','CharacterEquipment','CharacterEquipmentAssignments') {
+    $file = "gamedir\Data-1.13\TableData\$name.xml"
+    $xml = [xml](Get-Content -Raw -Encoding UTF8 -ErrorAction Stop $file)
+    "$name -> $($xml.DocumentElement.Name)"
+}
+```
+
+## 12. Maintainer reference and release checklist
+
+[renderworld.cpp](TileEngine/renderworld.cpp) attempts `DrawGltfSoldier` during tactical dynamic merc passes, including bounds measurement. When it declines, Logical Body Types may draw if enabled, followed by the normal sprite path. Enabling Logical Body Types is not required for GLB rendering. The renderer uses its enum registry for XML names.
+
+For debugging, break in [GltfSoldier.cpp](TileEngine/GltfSoldier.cpp) and follow one soldier.
+
+1. `DrawGltfSoldier` — inspect body type, `usAnimState`, numeric surface, frames per direction and facing. Confirm the tactical draw hook ran.
+2. `Config::Equipped` and `FindClip` — inspect resolved slots, mesh paths, family variants and selected row. If absent, inspect `AnimationXml::Start`, `LoadMeshMappings` and `IndexEquipment` at startup.
+3. `MakeSpriteKey` and `Config::Load` — check cgltf validation, selected animation and asset paths. `Config::Range` and `SampleTime` choose the sampled time.
+4. `FacingRenderer::Demand`, `PrepareFrame`, `MakePose` and `PrepareMesh` — check cache misses, parents, sampler return values, body and each accessory separately. A failed component can reject the whole frame.
+5. `DrawFacing` and `FacingRenderer::Render` — inspect projected bounds, normals, textures, pixelation and contour. The final draw combines cropped layers with terrain, clipping, obscuration and the JA2 depth buffer.
+
+[Sector entry](Strategic/strategicmap.cpp) and [save load](Ja2/SaveLoadGame.cpp) call `PreloadGltfMovement`. The [game loop](Ja2/gameloop.cpp) calls `FillGltfSoldierDirection` on light tactical frames. [GltfSoldier.h](TileEngine/GltfSoldier.h) exposes the integration points. For a renderer change, rebuild the JA2 target using the project's configured build tree. In this checkout the existing MSVC developer environment uses `cmake --build build\msvc-debug --target JA2 --parallel 8`.
+
+**Scope boundaries.** The system draws tactical characters. Original animation instructions, sprite metadata and fallback assets remain necessary. Special sprite artwork such as water wakes or animated blood pools is not automatically extracted into the new render. Corpse rendering, portraits and shop previews are separate paths. Preserve the vanilla action where an effect is essential and no replacement exists.
+
+### Before handing off a pack
+
+- [ ] Include the compatible executable or branch revision, data profile name, all four character XML files, CharacterRenderSettings.ini, referenced GLBs, external images and any external binary buffers. Preserve relative paths. Verify the actual archive or clean checkout, since local assets can be untracked or ignored.
+- [ ] Supply the editable Blender rig, actions, linked textures, export preset and Blender version separately for artists. Record any custom bones, nonstandard offsets and intentionally shared actions.
+- [ ] Parse the XML and run the rig check. Test a new game or sector entry and a save load. Check all eight facings, starts, stops, turns, idle transitions, gear swaps and two different profile palettes.
+- [ ] Check an unmapped action, empty hands, a different body, injury, water, roof level and partial occlusion. Record which cases intentionally use original sprites.
+- [ ] Compare cold and warm movement with several distinct characters. Include the last preload line and screenshots for any unresolved issue.
+- [ ] Document new state/surface combinations in the team's coverage notes. Keep the last working data pack so a bad export can be rolled back together with its mappings.

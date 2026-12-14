@@ -27,9 +27,11 @@ Once each action is available, check it in game with the exact body, state, and 
 
 ## What the current renderer covers
 
-- `STANDING` + `RGMSTANDING` uses `Standing - Rifle - Idle`. `WALKING` currently uses a generic `Standing - Rifle - Walk` mapping, so the mere presence of that mapping does not establish coverage for its empty-hand, injured or water surfaces.
-- The current sampler uses the legacy frame index within the resolved surface. Several phases use different parts of a single sheet. For example, standing rifle ready, aim, fire and lower read from the same surface. Keep compatible frame numbering when reusing one GLB, or add explicit phase-to-clip timing when splitting the motion. The end frame in a Photobooth batch file is a reference for that export. Check the actual in-game range, especially on special effects and edited LOBOT actions.
-- Use one action GLB per action and reuse it across mappings where the pose and frame timing agree. Keep the shared skeleton in the body GLB. The current XML keys on state and optional surface. If different poses need the same state and surface, add the missing discriminator, such as body type or hand item, or decide deliberately to share a pose. The same issue can occur with a LOBOT pistol pose that shares an empty-hand surface.
+See the [3D character handoff guide](GltfSoldierGuide.md) for Blender export, XML examples, the rig check and troubleshooting. The matrix below describes potential coverage. The active XML determines which actions are available.
+
+- The regular male `rifle-standard` set maps `STANDING` + `RGMSTANDING` to independent idle and `WALKING` + `RGMBASICWALKING` to normalized walk. The AK, SMG and shotgun sets currently inherit both. Empty-hand, injured and water variants require separate checks.
+- Legacy playback samples the directional frame at the specified FPS. Normalized playback follows progress through the surface. Independent playback uses elapsed game time. Several phases may share a sheet, so check the frame range and event timing for each state.
+- Keep the skeleton in the body GLB. Use a separate action GLB per action and reuse it across compatible mappings. Equipment sets and conditional variants can select different clips for the same state and surface. The animation key has no direct body-type field.
 - The GLB draw hooks into the tactical merc passes. Death-pool and water effects, the separate corpse renderer, and other sprite consumers such as the shopkeeper preview require their own integration if the goal extends to those paths.
 
 [Current animation mappings](gamedir/Data-1.13/TableData/CharacterAnimations.xml) · [GLB renderer](TileEngine/GltfSoldier.cpp) · [Shopkeeper sprite draw](Tactical/ShopKeeper%20Interface.cpp#L1473)

@@ -528,6 +528,7 @@ struct Gear
     std::string animationSet;
     std::string family;
     int armourClass = -1;
+    int lbeClass = -1;
     const Gear* base = nullptr;
     std::string hideBody;
     std::string rigidFallback;
@@ -906,7 +907,23 @@ struct MeshXml
             entry.weaponNamePrefix = attribute("weaponNamePrefix");
             if (entry.weaponNamePrefix.empty())
                 entry.weaponNamePrefix = attribute("namePrefix");
-            if (!entry.weaponNamePrefix.empty())
+            const char* lbe = attribute("lbeClass");
+            if (*lbe)
+            {
+                if (*attribute("item") || *className || *armour || !entry.weaponNamePrefix.empty())
+                    return;
+                if (std::strcmp(lbe, "BACKPACK") == 0)
+                    entry.lbeClass = BACKPACK;
+                else if (std::strcmp(lbe, "COMBAT_PACK") == 0)
+                    entry.lbeClass = COMBAT_PACK;
+                else if (std::strcmp(lbe, "VEST_PACK") == 0)
+                    entry.lbeClass = VEST_PACK;
+                else if (std::strcmp(lbe, "THIGH_PACK") == 0)
+                    entry.lbeClass = THIGH_PACK;
+                else
+                    return;
+            }
+            else if (!entry.weaponNamePrefix.empty())
             {
                 if (*attribute("item") || *className || *armour ||
                     entry.weaponNamePrefix.size() > MAX_WEAPON_NAME_LENGTH)
@@ -986,6 +1003,7 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
             const auto old = std::find_if(equipment.begin(), equipment.end(), [&entry](const Gear& other) {
                 return other.family.empty() && other.item == entry.item && other.slot == entry.slot &&
                        other.weaponClass == entry.weaponClass && other.armourClass == entry.armourClass &&
+                       other.lbeClass == entry.lbeClass &&
                        _stricmp(other.weaponNamePrefix.c_str(), entry.weaponNamePrefix.c_str()) == 0;
             });
             if (old == equipment.end())
@@ -1370,7 +1388,13 @@ struct Config : RenderSettings
             const Gear& visual = rule.family.empty() ? rule : families.at(rule.family);
             for (unsigned id = 1; id < MAXITEMS; ++id)
             {
-                if (rule.armourClass >= 0)
+                if (rule.lbeClass >= 0)
+                {
+                    if (Item[id].usItemClass == IC_LBEGEAR && Item[id].ubClassIndex < LoadBearingEquipment.size() &&
+                        LoadBearingEquipment[Item[id].ubClassIndex].lbeClass == rule.lbeClass)
+                        add(id, visual);
+                }
+                else if (rule.armourClass >= 0)
                 {
                     if (Item[id].usItemClass == IC_ARMOUR && Item[id].ubClassIndex < MAXITEMS &&
                         Armour[Item[id].ubClassIndex].ubArmourClass == rule.armourClass)
@@ -1423,6 +1447,22 @@ struct Config : RenderSettings
                 if (!variant.extra.path.empty())
                     result.push_back(&variant.extra);
             }
+        }
+        // Linked combat and full packs can share one fallback mesh. Resolve
+        // variants first so filters still see both equipped families.
+        const Gear* backpack = nullptr;
+        for (const auto* gear : result)
+            if (gear->slot == BPACKPOCKPOS)
+                backpack = gear;
+        if (backpack)
+        {
+            const auto combat = std::find_if(result.begin(), result.end(), [backpack](const Gear* gear) {
+                return gear->slot == CPACKPOCKPOS && gear->path == backpack->path &&
+                       gear->socket == backpack->socket && gear->rigidFallback == backpack->rigidFallback &&
+                       gear->animationSet.empty() && gear->hideBody.empty();
+            });
+            if (combat != result.end())
+                result.erase(combat);
         }
         return result;
     }

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CharacterAnimations>
+  <!-- state names come from Tactical/Animation Control.h.
+       surface is optional and wins over the generic row for a state.
+       action is the Blender Action to export. file is relative to the JA2 data root.
+       The GLB normally contains one clip. Use clip="Name" to select a named clip.
+       forward and right are optional ground offsets in native pixels relative to the facing.
+       Negative values move backward and left respectively. Both default to zero.
+       start optionally overrides the first GLB key in seconds.
+       playback="legacy" (default) samples the JA2 frame number at the required fps.
+       playback="normalized" follows JA2 frame advances, ignoring fps. speed defaults to 1.
+       At speed="0.8" four visual strides span five JA2 cycles. Movement and events are unchanged.
+       playback="independent" uses game time. speed defaults to 1 and fps to 24 for sprite caching.
+       Both new modes default to loop="true" for clips with a repeated closing pose.
+       loop="false" includes the last pose in normalized mode or holds it in independent mode. -->
+  
+  <!-- Top-level animations are global defaults. Each set needs only its overrides.
+       The main hand is checked first, followed by other equipped slots, then global defaults.
+       Within a set, a surface match wins over a general state. Missing states use the parent set.
+       Example override inside an AnimationSet:
+       <Animation state="STANDING" surface="RGMSTANDING" playback="independent"
+                  action="Alternate Idle" file="ANIMS\Gltf\Animations\alternate-idle.glb" fps="24" /> -->
+  <AnimationSet id="rifle-standard">
+	<Animation state="PRONE" surface="RGMPRONE"
+           playback="independent" speed="0.2" loop="true"
+           action="Prone - Rifle - Idle"
+           file="ANIMS\Gltf\Animations\prone rifle idle.glb"
+           fps="24" />
+    <Animation state="CRAWLING" surface="RGMPRONE"
+			playback="normalized" speed="1" loop="true"
+			action="Prone - Rifle - Crawl"
+			file="ANIMS\Gltf\Animations\prone rifle crawl.glb"
+			fps="24" />
+    <Animation state="WALKING" surface="RGMBASICWALKING"
+			playback="normalized" speed="1" loop="true"
+			action="Standing - Rifle - Walk"
+			file="ANIMS\Gltf\Animations\stand rifle walk.glb"
+			fps="24" />
+	<Animation state="STANDING" surface="RGMSTANDING"
+			playback="independent" speed="0.6" loop="true"
+			action="Standing - Rifle - Idle" forward="-2.2" right="0"
+			file="ANIMS\Gltf\Animations\stand rifle idle.glb"
+			fps="24" />
+	<Animation state="RUNNING" surface="RGMRUNNING"
+			playback="normalized" speed="1" loop="true"
+			action="Standing - Rifle - Run"
+			file="ANIMS\Gltf\Animations\stand rifle run.glb"
+			fps="24" />
+  </AnimationSet>
+  <AnimationSet id="ak" inherits="rifle-standard" />
+  <AnimationSet id="smg" inherits="rifle-standard" />
+  <AnimationSet id="shotgun" inherits="rifle-standard" />
+</CharacterAnimations>

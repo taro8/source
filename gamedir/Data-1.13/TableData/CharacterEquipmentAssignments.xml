@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Assignments>
+  <!-- Place a copy in the mod's TableData folder. Use uiIndex values from that mod's Items.xml.
+       Assign only items needing an override. Each group uses a family id from CharacterEquipment.xml.
+       Items accepts comma-separated ids across multiple lines. You can mix Items and Item.
+       Use either id or szWeaponName per Item. Copy the full name from Weapons.xml, including
+       punctuation. ASCII case and outer whitespace are ignored. Escape & as &amp; in XML.
+       All matching items share the family. An id overrides a name in the same slot.
+       For a repeated id or name the last assignment wins. Illustrative examples:
+       <Group family="AK">
+         <Item id="1001" />
+         <Items>1002, 1003, 1004</Items>
+         <Item szWeaponName="Example Model" />
+       </Group>
+       Alternatively, put <VisualFamily>AK</VisualFamily> directly inside an ITEM in Items.xml.
+       Restart JA2 after editing these tables. -->
+</Assignments>
