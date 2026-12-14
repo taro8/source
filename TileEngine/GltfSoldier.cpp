@@ -3074,20 +3074,34 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
 
 // The vanilla STI may still be unloaded. Its animation script already lists
 // the one-based sprite frames, interspersed with event and loop instructions.
-unsigned SurfaceFrames(UINT16 state, UINT16 surface)
+struct FrameSpan
+{
+    unsigned first, count;
+};
+
+FrameSpan PlaybackFrames(UINT16 state, UINT16 surface, const Clip& clip)
 {
     const auto count = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
-    if (count)
-        return count;
-    unsigned frames = 0;
+    // The prone sheet also contains transitions, idle and aim. Only the
+    // contiguous crawl sequence should drive a normalized crawl cycle.
+    const bool crawl = state == CRAWLING && clip.playback == Playback::Normalized;
+    if (count && !crawl)
+        return {0, count};
+    unsigned first = 0, frames = 0;
     for (const auto code : gusAnimInst[state])
     {
         if (!code || code == 999)
             break;
-        if (code < 399 && code > frames)
-            frames = code;
+        if (code < 399)
+        {
+            if (!frames || code - 1u < first)
+                first = code - 1u;
+            frames = (std::max)(frames, static_cast<unsigned>(code));
+        }
     }
-    return frames;
+    if (crawl && frames && (!count || frames <= count))
+        return {first, frames - first};
+    return {0, count ? count : frames};
 }
 }
 
@@ -3125,7 +3139,7 @@ void PreloadGltfMovement(const char* source)
             if (!clip)
                 continue;
             if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
-                renderer.QueuePreload(std::move(*key), *clip, SurfaceFrames(state, surface),
+                renderer.QueuePreload(std::move(*key), *clip, PlaybackFrames(state, surface, *clip).count,
                                        gAnimSurfaceDatabase[surface].uiNumDirections == 8);
         }
     }
@@ -3149,7 +3163,7 @@ void FillGltfSoldierDirection()
 bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                      int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,
                      UINT32 pitch, UINT16 z, bool testZ, bool writeZ, bool obscured,
-                     bool measureOnly, SGPRect& bounds)
+                     bool measureOnly, SGPRect& bounds, int zStripIndex)
 {
     auto& config = SoldierConfig();
     if (!config.bodies.count(soldier.ubBodyType))
@@ -3177,13 +3191,15 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     if (!key)
         return false;
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
-    unsigned poseFrame = frame % framesPerDirection;
+    const auto span = PlaybackFrames(soldier.usAnimState, surface, *clipConfig);
+    const unsigned sheetFrame = frame % framesPerDirection;
+    unsigned poseFrame = std::clamp(sheetFrame, span.first, span.first + span.count - 1) - span.first;
     if (slot < clocks.size() && clipConfig->playback == Playback::Normalized && clipConfig->speed != 1.0)
-        poseFrame = clocks[slot].PoseFrame(poseFrame, framesPerDirection);
+        poseFrame = clocks[slot].PoseFrame(poseFrame, span.count);
     const unsigned direction = soldier.ubDirection;
     if (direction >= clipConfig->shiftX.size())
         return false;
-    key->time = SampleTime(*clipConfig, config.Range(*key->animation), poseFrame, framesPerDirection, elapsed);
+    key->time = SampleTime(*clipConfig, config.Range(*key->animation), poseFrame, span.count, elapsed);
     const auto* sprite = SoldierRenderer().Demand(std::move(*key), gAnimSurfaceDatabase[surface].uiNumDirections == 8);
     if (!sprite)
         return false;
@@ -3214,6 +3230,32 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     if (measureOnly)
         return true;
 
+    // Multi-tile soldiers use the vanilla direction's depth strips. Anchor
+    // them to the STI frame origin even when the GLB has different bounds.
+    std::array<UINT16, imageSize> columnZ;
+    const auto* object = gAnimSurfaceDatabase[surface].hVideoObject;
+    const auto* strips = zStripIndex >= 0 && object && object->ppZStripInfo &&
+                         zStripIndex < object->usNumberOfObjects && frame < object->usNumberOfObjects
+                       ? object->ppZStripInfo[zStripIndex] : nullptr;
+    if (strips && strips->ubNumberOfZChanges && strips->pbZChange)
+    {
+        int next = imageOrigin - clipConfig->shiftX[direction] + object->pETRLEObject[frame].sOffsetX
+                 + strips->ubFirstZStripWidth;
+        int level = z + strips->bInitialZChange * Z_SUBLAYERS * 10;
+        unsigned change = 0;
+        for (int col = 0; col < imageSize; ++col)
+        {
+            while (col >= next && change < strips->ubNumberOfZChanges)
+            {
+                level += strips->pbZChange[change++] * Z_SUBLAYERS;
+                next += 20;
+            }
+            columnZ[col] = static_cast<UINT16>(level);
+        }
+    }
+    else
+        strips = nullptr;
+    const auto depthAt = [&](int px) { return strips ? columnZ[px - x] : z; };
     const auto stride = pitch / sizeof(UINT16);
     if (drawGroundShadow)
     {
@@ -3221,7 +3263,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             for (int px = shadowBounds.iLeft; px < shadowBounds.iRight; ++px)
             {
                 const auto offset = py * stride + px;
-                if (shadowLayer.At(px - x, py - y) && (!testZ || depth[offset] < z))
+                if (shadowLayer.At(px - x, py - y) && (!testZ || depth[offset] < depthAt(px)))
                     color[offset] = GroundShadowColor(color[offset], config.shadowDarkness, config.shadowOpacity);
             }
     }
@@ -3232,7 +3274,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             if (pixel == RenderedSprite::transparent)
                 continue;
             const auto offset = py * stride + px;
-            if (testZ && depth[offset] > z)
+            if (testZ && depth[offset] > depthAt(px))
             {
                 if (obscured && ((px + py) & 1) == 0)
                     color[offset] = static_cast<UINT16>(pixel);
@@ -3240,7 +3282,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             }
             color[offset] = static_cast<UINT16>(pixel);
             if (testZ && writeZ)
-                depth[offset] = z;
+                depth[offset] = depthAt(px);
         }
     return true;
 }

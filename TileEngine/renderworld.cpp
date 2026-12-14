@@ -2226,12 +2226,14 @@ static void RenderTiles(UINT32 uiFlags, INT32 iStartPointX_M, INT32 iStartPointY
 
 								SGPRect gltfBounds{};
 								const bool gltfDrawn = !fTileInvisible &&
-									(uiRowFlags == TILES_DYNAMIC_MERCS || uiRowFlags == TILES_DYNAMIC_HIGHMERCS) &&
+									(uiRowFlags == TILES_DYNAMIC_MERCS || uiRowFlags == TILES_DYNAMIC_HIGHMERCS ||
+									 (uiRowFlags == TILES_DYNAMIC_STRUCT_MERCS && fMultiTransShadowZBlitter)) &&
 									!(uiLevelNodeFlags & (LEVELNODE_DISPLAY_AP | LEVELNODE_ERASEZ | LEVELNODE_LASTDYNAMIC)) &&
 									DrawGltfSoldier(*pSoldier, usAnimSurface, usImageIndex, sXPos, sYPos,
 										gClippingRect, reinterpret_cast<UINT16*>(pDestBuf), gpZBuffer,
-										uiDestPitchBYTES, sZLevel, fZBlitter, fZWrite, fObscuredBlitter,
-										(uiFlags & TILES_DIRTY) != 0, gltfBounds);
+										uiDestPitchBYTES, sZLevel, fZBlitter, fZWrite || fMultiTransShadowZBlitter, fObscuredBlitter,
+										(uiFlags & TILES_DIRTY) != 0, gltfBounds,
+										fMultiTransShadowZBlitter ? sMultiTransShadowZBlitterIndex : -1);
 
 								using namespace LogicalBodyTypes;
 								static BodyTypeDB * bodyTypeDB = &BodyTypeDB::Instance();
