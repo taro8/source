@@ -47,7 +47,6 @@ namespace
 {
 using namespace DirectX;
 
-constexpr auto configPath = "ANIMS\\Gltf\\Soldiers.txt";
 constexpr UINT32 maxFileSize = 32 * 1024 * 1024;
 constexpr int imageSize = 256;
 constexpr int imageOrigin = imageSize / 2;
@@ -995,24 +994,8 @@ struct DirectionalLight
     float strength;
 };
 
-struct LightingTone
-{
-    float shadow = 0.30f;
-    float midtone = 0.65f;
-    float highlight = 1.f;
-
-    float Evaluate(float incoming) const
-    {
-        const float amount = 1.f - 1.f / (1.f + incoming);
-        if (amount <= 0.5f)
-            return shadow + (midtone - shadow) * (2.f * amount);
-        return midtone + (highlight - midtone) * (2.f * amount - 1.f);
-    }
-};
-
 struct SpriteLighting
 {
-    bool enabled = false;
     float ambient = 0, shadowStrength = 1, blend = 0.5f;
     int steps = 0, mapSize = 128;
     float occlusion = 0, softness = 0.5f, bias = 1.25f;
@@ -1024,7 +1007,6 @@ struct SpriteLighting
 
     void Build(const std::array<float, 7>& points, float exposure, float contrast, float gamma)
     {
-        enabled = true;
         for (size_t i = 0; i < curve.size(); ++i)
         {
             float t = static_cast<float>(i) / (curve.size() - 1);
@@ -1059,17 +1041,11 @@ struct Config
 
     Config()
     {
-        char iniPath[] = "ANIMS\\Gltf\\Soldiers.ini";
+        char iniPath[] = "ANIMS\\Gltf\\CharacterRenderSettings.ini";
         if (FileExists(iniPath))
         {
             CIniReader ini(iniPath);
             LoadIni(ini);
-        }
-        else
-        {
-            const auto bytes = ReadFile(configPath);
-            std::istringstream input(std::string(bytes.begin(), bytes.end()));
-            LoadLegacy(input);
         }
         LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
         LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
@@ -1117,7 +1093,6 @@ struct Config
         lighting.Build(points, read("Color", "EXPOSURE", 0, -5, 5),
                        read("Color", "CONTRAST", 1, 0, 4), read("Color", "GAMMA", 1, 0.1f, 4));
 
-        // Numbered entries share the same validation and Euler convention as TXT.
         const auto entries = [&](const char* section, const char* prefix, int count, auto parse) {
             for (int i = 1; i <= count; ++i)
             {
@@ -1158,147 +1133,6 @@ struct Config
             lights.push_back({{std::cos(z) * bx - std::sin(z) * by,
                                std::cos(y) * std::cos(x),
                               -std::sin(z) * bx - std::cos(z) * by}, strength});
-        }
-    }
-
-    void LoadLegacy(std::istream& input)
-    {
-        for (std::string line; std::getline(input, line);)
-        {
-            std::istringstream row(line);
-            std::string kind;
-            row >> kind;
-            if (kind == "camera")
-            {
-                float newScale, newYaw, newElevation, newX, newY;
-                if (row >> newScale >> newYaw >> newElevation >> newX >> newY &&
-                    newScale > 0 && newScale <= 2000 &&
-                    std::isfinite(newYaw) && std::isfinite(newElevation) &&
-                    std::abs(newX) < imageOrigin && std::abs(newY) < imageOrigin)
-                {
-                    scale = newScale;
-                    yaw = XMConvertToRadians(newYaw);
-                    elevation = XMConvertToRadians(newElevation);
-                    offsetX = newX;
-                    offsetY = newY;
-                    float newDirectionStep;
-                    if (row >> newDirectionStep && std::isfinite(newDirectionStep))
-                        directionStep = XMConvertToRadians(newDirectionStep);
-                }
-            }
-            else if (kind == "render_all_directions")
-            {
-                int enabled;
-                if (row >> enabled && (enabled == 0 || enabled == 1))
-                    renderAllDirections = enabled != 0;
-            }
-            else if (kind == "preload_budget_ms")
-            {
-                int ms;
-                if (row >> ms && ms >= 0 && ((row >> std::ws).eof() || row.peek() == '#'))
-                    preloadBudget = std::chrono::milliseconds(ms);
-            }
-            else if (kind == "sprite_cache_mb")
-            {
-                int megabytes;
-                if (row >> megabytes && megabytes >= 0 && megabytes <= 256)
-                    spriteCacheBytes = static_cast<size_t>(megabytes) * 1024 * 1024;
-            }
-            else if (kind == "pixel_size")
-            {
-                float size;
-                if (row >> size && std::isfinite(size) && size >= 1.f && size <= imageSize)
-                    pixelSize = size;
-            }
-            else if (kind == "outline")
-            {
-                float widthOrStrength;
-                if (!(row >> widthOrStrength) || !std::isfinite(widthOrStrength))
-                    continue;
-
-                row >> std::ws;
-                if (row.eof() || row.peek() == '#')
-                {
-                    // Older manifests supply only the strength of the one-pixel outline.
-                    outlineWidth = 1.f;
-                    outlineStrength = std::clamp(widthOrStrength, 0.f, 1.f);
-                }
-                else
-                {
-                    float strength;
-                    if (!(row >> strength) || !std::isfinite(strength))
-                        continue;
-                    outlineWidth = std::clamp(widthOrStrength, 0.f, static_cast<float>(imageSize));
-                    outlineStrength = std::clamp(strength, 0.f, 1.f);
-                }
-            }
-            else if (kind == "tone")
-            {
-                LightingTone candidate;
-                if (row >> candidate.shadow >> candidate.midtone >> candidate.highlight &&
-                    candidate.shadow >= 0.f && candidate.midtone >= candidate.shadow &&
-                    candidate.highlight >= candidate.midtone && std::isfinite(candidate.highlight))
-                    lightingTone = candidate;
-            }
-            else if (kind == "skin_brightness")
-            {
-                float multiplier;
-                if (row >> multiplier && multiplier > 0.f && std::isfinite(multiplier))
-                    skinBrightness = std::pow(multiplier, 1.f / 2.2f);
-            }
-            else if (kind == "material_color")
-                ReadMaterialColor(row);
-            else if (kind == "ground_shadow")
-            {
-                float darkness, opacity;
-                if (row >> darkness >> opacity && std::isfinite(darkness) && std::isfinite(opacity))
-                {
-                    shadowDarkness = std::clamp(darkness, 0.f, 2.f);
-                    shadowOpacity = std::clamp(opacity, 0.f, 1.f);
-                }
-            }
-            else if (kind == "light")
-                ReadLight(row);
-            else if (kind == "body")
-            {
-                unsigned id;
-                std::string path;
-                if (row >> id >> std::quoted(path, '"', '|') && id <= REGFEMALE && !path.empty())
-                    bodies[id] = path;
-            }
-            else if (kind == "clip")
-            {
-                unsigned state;
-                Clip clip;
-                if (row >> state >> std::quoted(clip.path, '"', '|') >> std::quoted(clip.name) >>
-                    clip.samplesPerSecond && state < NUMANIMATIONSTATES &&
-                    clip.samplesPerSecond > 0 && std::isfinite(clip.samplesPerSecond))
-                {
-                    float startTime;
-                    if (row >> startTime)
-                    {
-                        if (startTime < 0 || !std::isfinite(startTime))
-                            continue;
-                        clip.startTime = startTime;
-                        row >> std::ws;
-                        if (!row.eof() && row.peek() != '#')
-                        {
-                            unsigned surface;
-                            if (!(row >> surface) || surface >= NUMANIMATIONSURFACETYPES)
-                                continue;
-                            clip.surface = static_cast<UINT16>(surface);
-                        }
-                    }
-                    clips[ClipKey(state, clip.surface)] = std::move(clip);
-                }
-            }
-            else if (kind == "gear")
-            {
-                Gear gear{};
-                if (row >> gear.slot >> gear.item >> std::quoted(gear.path, '"', '|') >>
-                    std::quoted(gear.socket) && gear.item && !gear.path.empty())
-                    equipment.push_back(std::move(gear));
-            }
         }
     }
 
@@ -1554,7 +1388,6 @@ struct Config
     size_t spriteCacheBytes = 32 * 1024 * 1024;
     float outlineWidth = 1.f;
     float outlineStrength = 0;
-    LightingTone lightingTone;
     float skinBrightness = 1.f;
     float shadowDarkness = 0.f;
     float shadowOpacity = 0.f;
@@ -2281,7 +2114,6 @@ struct PosedPart
     const Texture* texture = nullptr;
     const cgltf_sampler* sampler = nullptr;
     float alphaCutoff = 0;
-    float skinBrightness = 1;
     UINT16 color = 0;
     bool pants = false;
 };
@@ -2504,7 +2336,14 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                 }
             }
             part.color = color;
-            part.skinBrightness = skinBrightness;
+            // Skin brightness is independent of the viewing direction.
+            if (skinBrightness != 1.f)
+            {
+                const float multiplier = texture ? std::pow(skinBrightness, 2.2f) : skinBrightness;
+                for (auto& vertex : vertexColors)
+                    for (auto& component : vertex)
+                        component *= multiplier;
+            }
             part.texture = texture;
             if (texture)
             {
@@ -2657,16 +2496,14 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
         const auto* paletteRamp = part.pants ? &*frame.pantsRamp : nullptr;
         std::vector<XMFLOAT3> vertices(part.positions.size());
         std::vector<XMFLOAT3> shadowVertices(projectShadow ? vertices.size() : 0);
-        auto vertexColors = part.colors;
-        std::vector<XMFLOAT2> contributions(config.lighting.enabled && !part.normals.empty()
+        const auto& vertexColors = part.colors;
+        std::vector<XMFLOAT2> contributions(!part.normals.empty()
             ? vertices.size() : 0, XMFLOAT2{0, 0});
         for (size_t v = 0; v < vertices.size(); ++v)
         {
-            float illumination = 1.f;
             if (!part.normals.empty())
             {
                 const auto skinnedNormal = XMLoadFloat3(&part.normals[v]);
-                float incoming = 0;
                 const float lengthSquared = XMVectorGetX(XMVector3LengthSq(skinnedNormal));
                 if (std::isfinite(lengthSquared) && lengthSquared > 1.e-8f)
                 {
@@ -2676,23 +2513,12 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
                         const auto& light = viewLights[i];
                         const float value = light.strength * (std::max)(0.f, XMVectorGetX(
                             XMVector3Dot(viewNormal, XMLoadFloat3(&light.towardLight))));
-                        if (!i && !contributions.empty())
+                        if (i == 0)
                             contributions[v].x = value;
                         else
-                            incoming += value;
+                            contributions[v].y += value;
                     }
                 }
-                if (contributions.empty())
-                    illumination = std::pow(config.lightingTone.Evaluate(incoming), 1.f / 2.2f);
-                else
-                    contributions[v].y = incoming;
-            }
-            if (!vertexColors.empty())
-            {
-                const float brightness = part.skinBrightness * illumination;
-                const float multiplier = part.texture ? std::pow(brightness, 2.2f) : brightness;
-                for (auto& component : vertexColors[v])
-                    component *= multiplier;
             }
             const auto result = XMLoadFloat3(&part.positions[v]);
             XMStoreFloat3(&vertices[v], XMVector3TransformNormal(result, rotation));
