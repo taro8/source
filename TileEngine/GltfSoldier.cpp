@@ -392,11 +392,15 @@ struct AnimationSet
 };
 using AnimationSets = std::unordered_map<std::string, AnimationSet>;
 
+// NO_PROFILE and item zero are wildcards in override keys.
+using AnimationOverrides = std::map<std::pair<unsigned, unsigned>, std::string>;
+
 struct AnimationXml
 {
     ClipMap clips;
     float yaw, directionStep, elevation;
     AnimationSets sets;
+    AnimationOverrides overrides;
     AnimationSet* current = nullptr;
     unsigned depth = 0;
     bool validRoot = false;
@@ -409,6 +413,21 @@ struct AnimationXml
             table.validRoot = std::strcmp(name, "CharacterAnimations") == 0;
         if (!table.validRoot)
             return;
+        if (table.depth == 2 && std::strcmp(name, "Override") == 0)
+        {
+            const char* set = XmlAttribute(attributes, "animationSet");
+            unsigned profile = NO_PROFILE, item = 0;
+            const auto readId = [](const char* value, unsigned& id, unsigned limit, unsigned reserved) {
+                if (!*value)
+                    return true;
+                std::istringstream input(value);
+                return (input >> id) && (input >> std::ws).eof() && id < limit && id != reserved;
+            };
+            if (*set && readId(XmlAttribute(attributes, "profile"), profile, NUM_PROFILES, NO_PROFILE) &&
+                readId(XmlAttribute(attributes, "item"), item, MAXITEMS, 0) && (profile != NO_PROFILE || item))
+                table.overrides[{profile, item}] = set;
+            return;
+        }
         if (table.depth == 2 && std::strcmp(name, "AnimationSet") == 0)
         {
             const char* id = XmlAttribute(attributes, "id");
@@ -506,7 +525,7 @@ struct AnimationXml
     }
 };
 
-void LoadAnimationMappings(ClipMap& clips, AnimationSets& sets, float yaw, float directionStep, float elevation)
+void LoadAnimationMappings(ClipMap& clips, AnimationSets& sets, AnimationOverrides& overrides, float yaw, float directionStep, float elevation)
 {
     // Construction registers enum names even when Logical Body Types aren't enabled.
     LogicalBodyTypes::BodyTypeDB::Instance();
@@ -514,6 +533,7 @@ void LoadAnimationMappings(ClipMap& clips, AnimationSets& sets, float yaw, float
     if (ReadMappingXml("TableData\\CharacterAnimations.xml", table))
     {
         sets = std::move(table.sets);
+        overrides = std::move(table.overrides);
         for (auto& entry : table.clips)
             clips[entry.first] = std::move(entry.second);
     }
@@ -1315,7 +1335,7 @@ struct Config : RenderSettings
             if (liveReload)
                 watch.seen = SettingsWatch::Capture();
         }
-        LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
+        LoadAnimationMappings(clips, sets, overrides, yaw, directionStep, elevation);
         LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
         IndexEquipment();
     }
@@ -1480,7 +1500,7 @@ struct Config : RenderSettings
         return false;
     }
 
-    const Clip* FindClip(unsigned state, UINT16 surface, const std::vector<const Gear*>& worn) const
+    const Clip* FindClip(const SOLDIERTYPE& soldier, unsigned state, UINT16 surface, const std::vector<const Gear*>& worn) const
     {
         const auto find = [&](const ClipMap& map) -> const Clip* {
             auto it = map.find(ClipKey(state, surface));
@@ -1488,10 +1508,10 @@ struct Config : RenderSettings
                 it = map.find(ClipKey(state, std::nullopt));
             return it == map.end() ? nullptr : &it->second;
         };
-        const auto findSet = [&](const Gear* gear) -> const Clip* {
-            if (gear->animationSet.empty())
+        const auto findSet = [&](const std::string& id) -> const Clip* {
+            if (id.empty())
                 return nullptr;
-            auto set = sets.find(gear->animationSet);
+            auto set = sets.find(id);
             for (size_t depth = 0; set != sets.end() && depth < sets.size(); ++depth)
             {
                 if (const auto* clip = find(set->second.clips))
@@ -1502,6 +1522,26 @@ struct Config : RenderSettings
             }
             return nullptr;
         };
+        // Resolve against the actual main hand even when it has no mesh binding.
+        if (!overrides.empty())
+        {
+            const auto& inventory = soldier.inv.get();
+            const unsigned item = inventory.size() > HANDPOS ? inventory[HANDPOS].usItem : 0;
+            const unsigned profile = soldier.ubProfile;
+            const auto lookup = [&](unsigned who, unsigned what) -> const Clip* {
+                const auto it = overrides.find({who, what});
+                return it == overrides.end() ? nullptr : findSet(it->second);
+            };
+            if (profile != NO_PROFILE && item)
+                if (const auto* clip = lookup(profile, item))
+                    return clip;
+            if (item)
+                if (const auto* clip = lookup(NO_PROFILE, item))
+                    return clip;
+            if (profile != NO_PROFILE)
+                if (const auto* clip = lookup(profile, 0))
+                    return clip;
+        }
         // Conditional sets override only the states they define. Main hand wins ties.
         for (bool variant : {true, false})
             for (bool hand : {true, false})
@@ -1509,7 +1549,7 @@ struct Config : RenderSettings
                 {
                     if ((gear->slot == HANDPOS) != hand || (variant && !gear->base))
                         continue;
-                    if (const auto* clip = findSet(!variant && gear->base ? gear->base : gear))
+                    if (const auto* clip = findSet((!variant && gear->base ? gear->base : gear)->animationSet))
                         return clip;
                 }
         return find(clips);
@@ -1600,6 +1640,7 @@ struct Config : RenderSettings
     std::unordered_map<unsigned, std::string> bodies;
     ClipMap clips;
     AnimationSets sets;
+    AnimationOverrides overrides;
     Families families;
     EquipmentFilters filters;
     std::vector<Gear> equipment;
@@ -3175,7 +3216,7 @@ void PreloadGltfMovement(const char* source)
             if (surface >= NUMANIMATIONSURFACETYPES)
                 continue;
             auto equipment = config.Equipped(*soldier);
-            const auto* clip = config.FindClip(state, surface, equipment);
+            const auto* clip = config.FindClip(*soldier, state, surface, equipment);
             if (!clip)
                 continue;
             if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
@@ -3209,7 +3250,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     if (!config.bodies.count(soldier.ubBodyType))
         return false;
     auto equipment = config.Equipped(soldier);
-    const auto* clipConfig = config.FindClip(soldier.usAnimState, surface, equipment);
+    const auto* clipConfig = config.FindClip(soldier, soldier.usAnimState, surface, equipment);
     // Bounds measurement and drawing must see the same clock, even across a timer tick.
     static UINT32 cycle = guiGameCycleCounter;
     static UINT32 now = GetJA2Clock();

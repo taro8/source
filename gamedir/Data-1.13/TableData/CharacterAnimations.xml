@@ -50,4 +50,27 @@
   <AnimationSet id="ak" inherits="rifle-standard" />
   <AnimationSet id="smg" inherits="rifle-standard" />
   <AnimationSet id="shotgun" inherits="rifle-standard" />
+  <!-- Optional animation-only overrides. Use a merc profile ID and/or the main-hand
+       Items.xml uiIndex. The last row for an identical pair wins. For each state and
+       surface JA2 tries both IDs together, item alone, profile alone, then equipment
+       and global defaults. Each set searches its parents before falling through.
+       Leave out inherits for a one-action override. Mesh selection is unchanged.
+       Example IDs and file names below are placeholders. Restart after editing.
+
+       <Override profile="12" animationSet="personal-idle" />
+       <Override item="123" animationSet="custom-walk" />
+       <Override profile="12" item="123" animationSet="personal-walk" />
+       <AnimationSet id="personal-idle">
+         <Animation state="STANDING" surface="RGMSTANDING" playback="independent"
+                    file="ANIMS\Gltf\Animations\personal idle.glb" />
+       </AnimationSet>
+       <AnimationSet id="custom-walk">
+         <Animation state="WALKING" surface="RGMBASICWALKING" playback="normalized"
+                    file="ANIMS\Gltf\Animations\custom walk.glb" />
+       </AnimationSet>
+       <AnimationSet id="personal-walk">
+         <Animation state="WALKING" surface="RGMBASICWALKING" playback="normalized"
+                    file="ANIMS\Gltf\Animations\personal walk.glb" />
+       </AnimationSet>
+  -->
 </CharacterAnimations>
