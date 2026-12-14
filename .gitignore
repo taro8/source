@@ -12,7 +12,15 @@
 
 # AddressSanitizer reports (see SANITIZERS.md)
 /gamedir/asan.report.*
-gamedir/Data-1.13/ANIMS/Gltf/walk.glb
-#/gamedir
-gamedir/Data-1.13/Ja2_Options.INI
-gamedir/Ja2.ini
+# Ignore everything directly inside gamedir, except Data-1.13
+gamedir/*
+!gamedir/Data-1.13/
+
+# Ignore everything inside Data-1.13, except TableData and ANIMS
+gamedir/Data-1.13/*
+!gamedir/Data-1.13/TableData/
+!gamedir/Data-1.13/ANIMS/
+
+# Ignore everything inside ANIMS, except Gltf
+gamedir/Data-1.13/ANIMS/*
+!gamedir/Data-1.13/ANIMS/Gltf/

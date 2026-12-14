@@ -232,6 +232,7 @@ struct Clip
 {
     std::string path;
     std::string name;
+    std::string action;
     Playback playback = Playback::Legacy;
     float samplesPerSecond = 0;
     double speed = 1.0;
@@ -453,8 +454,7 @@ struct AnimationXml
         Clip clip;
         clip.path = attribute("file");
         clip.name = attribute("clip");
-        if (clip.name.empty())
-            clip.name = "*";
+        clip.action = attribute("action");
         const char* surfaceName = attribute("surface");
         if (*surfaceName)
         {
@@ -3115,6 +3115,31 @@ FacingRenderer& SoldierRenderer()
     return renderer;
 }
 
+const cgltf_animation* SelectAnimation(const cgltf_data& asset, const Clip& clip)
+{
+    // A named clip is authoritative. Automatic selection keeps single-action
+    // exports working even when Blender names their only clip "Animation".
+    const bool automatic = clip.name.empty() || clip.name == "*";
+    if (automatic && asset.animations_count == 1)
+        return asset.animations;
+
+    const auto& name = automatic ? clip.action : clip.name;
+    if (name.empty())
+        return nullptr;
+    const cgltf_animation* match = nullptr;
+    for (size_t i = 0; i < asset.animations_count; ++i)
+    {
+        const auto& candidate = asset.animations[i];
+        if (candidate.name && name == candidate.name)
+        {
+            if (match)
+                return nullptr; // Ambiguous names cannot identify a unique action.
+            match = &candidate;
+        }
+    }
+    return match;
+}
+
 std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldier, const Clip& clip,
                                        std::vector<const Gear*> equipment)
 {
@@ -3125,22 +3150,7 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
     const auto* animations = config.Load(clip.path);
     if (!model || !model->nodes_count || !animations)
         return std::nullopt;
-    const cgltf_animation* animation = nullptr;
-    if (clip.name == "*")
-    {
-        if (animations->animations_count == 1)
-            animation = &animations->animations[0];
-    }
-    else
-    {
-        for (size_t i = 0; i < animations->animations_count; ++i)
-            if (animations->animations[i].name &&
-                clip.name == animations->animations[i].name)
-            {
-                animation = &animations->animations[i];
-                break;
-            }
-    }
+    const auto* animation = SelectAnimation(*animations, clip);
     if (!animation)
         return std::nullopt;
 

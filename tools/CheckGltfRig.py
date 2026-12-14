@@ -21,10 +21,14 @@ def parents(nodes):
     return {child: node.get('name', '') for node in nodes for child in node.get('children', [])}
 
 
-def check(rig, path, clip_name):
+def check(rig, path, clip_name, action=''):
     data = read_glb(path)
     clips = data.get('animations', [])
-    if clip_name != '*':
+    if clip_name == '*':
+        clip_name = action if len(clips) > 1 else ''
+        if len(clips) > 1 and not clip_name:
+            raise ValueError('multiple animations require an action or explicit clip name')
+    if clip_name:
         clips = [a for a in clips if a.get('name') == clip_name]
     if len(clips) != 1:
         raise ValueError(f'expected one matching clip for {clip_name}, found {len(clips)}')
@@ -50,7 +54,7 @@ def check(rig, path, clip_name):
     if not targets:
         errors.add('empty animation')
     status = 'FAIL' if errors else 'PASS'
-    print(f'{status} {path.name} ({len(targets)} targets, {len(errors)} issues)')
+    print(f"{status} {path.name} [{clip.get('name') or 'unnamed'}] ({len(targets)} targets, {len(errors)} issues)")
     for issue in sorted(errors)[:8]:
         print('  ', issue)
     return bool(errors)
@@ -79,17 +83,17 @@ def main():
         if name and 'skin' not in node:
             rig[name] = None if name in rig or 'matrix' in node else parent.get(idx)
     print(args.body, path)
-    jobs = [(p, args.clip) for p in args.files]
+    jobs = [(p, args.clip, '') for p in args.files]
     if not jobs:
         mappings = ET.parse(tables / 'CharacterAnimations.xml')
-        jobs = [(args.data / a.attrib['file'].replace('\\', '/'), a.get('clip') or '*')
+        jobs = [(args.data / a.attrib['file'].replace('\\', '/'), a.get('clip') or '*', a.get('action', ''))
                 for a in mappings.iter('Animation')]
     if not jobs:
         raise ValueError('no mapped animations')
     failed = False
-    for filename, clip in dict.fromkeys(jobs):
+    for filename, clip, action in dict.fromkeys(jobs):
         try:
-            failed |= check(rig, filename, clip)
+            failed |= check(rig, filename, clip, action)
         except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error) as error:
             print('FAIL', filename, error)
             failed = True

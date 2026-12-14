@@ -64,12 +64,12 @@ Keep the production rig and its controls in Blender. Work on a copy or use expor
 | Setting | Body or weighted gear | Action |
 |---|---|---|
 | Format | glTF 2.0 binary, `.glb` | Same |
-| Selection | Intended mesh objects and their armature | Animated armature with only the intended action active for export |
+| Selection | Intended mesh objects and their armature | Animated armature with the intended actions selected for export |
 | Armature | Use rest position for the bind pose, export deformation bones only | Same exported hierarchy, bake evaluated motion |
 | Remove armature object | Preserve the wrapper used by the baseline rig, `Human.rigify` | Match the body exactly |
 | Flatten hierarchy / add leaf bones | Off | Off |
 | Skinning | On, normalized weights, at most four effective influences per vertex | Mesh and skin data unnecessary |
-| Animations | Off | On, one clip per file |
+| Animations | Off | On, one or more clips per file |
 | Materials, normals, UVs | Export named materials, normals and UVs. Images None for shared textures | Unnecessary |
 | Compression and shape keys | Disable Draco, Meshopt and morph targets | No morph-weight tracks |
 
@@ -86,7 +86,7 @@ Exporter labels vary. Verify the resulting file even when the checkboxes look ri
 
 1. Pose with the Blender controls. Bake or sample the evaluated deform-bone transforms so constraints and IK are represented in the exported keys. JA2 does not run Rigify.
 2. Export a complete in-place cycle for movement. Keep planted feet consistent with game translation. Repeat the first pose at the final key for looping clips. For a one-shot, finish on the intended last pose.
-3. Limit the export to the intended action and range. Check for stray NLA strips or tracks extending the duration. Use LINEAR or STEP interpolation. A clip may animate a subset of nodes. Every animated target must resolve.
+3. Check the range of each exported action. Check for stray NLA strips or tracks extending the duration. Use LINEAR or STEP interpolation. A clip may animate a subset of nodes. Every animated target must resolve.
 4. Export to its final path. Keep names stable when revising an existing animation. Add or update the XML row only if the mapping or timing changes.
 5. Validate, restart JA2 and observe transitions at normal game scale. If asset size jumps unexpectedly, look for embedded images, unrelated actions, extra mesh data or a full control rig.
 
@@ -156,8 +156,8 @@ A surface called `NOTHING` may also cover other hand items. To add an empty-hand
 |---|---|
 | `state`, `file` | Required registered state and data-relative asset path |
 | `surface` | Optional exact surface. Omit only when every substitution should use that pose |
-| `action` | Human-readable Blender reference. The runtime does not select clips from this text |
-| `clip` | Exact internal animation name. Omit or use `*` for a single animation. Multiple animations require explicit selection |
+| `action` | Blender action name. For a multi-animation GLB, JA2 uses this exact name unless you specify a named `clip` |
+| `clip` | Exact internal animation name, overriding `action`. Omit or use `*` for automatic selection. A single animation is selected regardless of its name. Named matches must be unique and case-sensitive |
 | `start` | Optional nonnegative time in seconds. By default the earliest input key across channels supplies the start and the latest supplies the end. No need to enter `0.041666667` manually |
 | `playback` | `normalized`, `independent` or `legacy`. Omission selects legacy |
 | `speed` | Positive multiplier, default 1 for normalized and independent. Omit for legacy or the row is skipped |
@@ -396,7 +396,7 @@ Work from the narrowest failing case. Keep one known-good action unchanged as a 
 | Symptom | First checks |
 |---|---|
 | Everything is vanilla | Confirm executable, active data layer, `REGMALE` body mapping, parseable XML and files. Restart the process |
-| Idle works, walk fails | Verify `WALKING`, actual surface, family and inherited set. Run the rig check on the specific walk. Check the selected file has one clip or a matching `clip` |
+| Idle works, walk fails | Verify `WALKING`, actual surface, family and inherited set. Run the rig check on the specific walk. Check the selected file has one clip or a unique matching `action` or `clip` |
 | Walk appears with empty hands | Remove unintended generic global `WALKING` entries. Scope the action to the family and appropriate surface |
 | One action fails after editing speed | Check decimal point, positive speed, explicit normalized or independent playback. Legacy rejects a speed attribute |
 | Only one equipped item breaks the body | Remove it and retest. Check weighted versus rigid mode, exact bone names, bind pose, missing joints and unused exported objects |

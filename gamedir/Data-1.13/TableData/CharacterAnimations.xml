@@ -3,7 +3,8 @@
   <!-- state names come from Tactical/Animation Control.h.
        surface is optional and wins over the generic row for a state.
        action is the Blender Action to export. file is relative to the JA2 data root.
-       The GLB normally contains one clip. Use clip="Name" to select a named clip.
+       A named clip="Name" takes priority. With clip omitted or "*", a single animation
+       is automatic. Multiple animations require an exact, case-sensitive action match.
        forward and right are optional ground offsets in native pixels relative to the facing.
        Negative values move backward and left respectively. Both default to zero.
        start optionally overrides the first GLB key in seconds.

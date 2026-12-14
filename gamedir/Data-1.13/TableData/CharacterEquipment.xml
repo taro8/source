@@ -9,9 +9,10 @@
   <Family id="GenericRifle" mesh="fn-fal" slot="5" animationSet="rifle-standard" />
   <Family id="GenericShotgun" mesh="shotgun" slot="5" animationSet="shotgun" />
   <!-- Worn LBE slots: 7 vest, 8/9 thigh, 10 combat pack, 11 backpack. -->
-  <Family id="GenericCombatPack" mesh="big-backpack" slot="10" rigidFallback="DEF-spine.003" />
+  <Family id="GenericCombatPack" mesh="combat-backpack" slot="10" rigidFallback="DEF-spine.003" />
   <Family id="GenericBackpack" mesh="big-backpack" slot="11" rigidFallback="DEF-spine.003" />
   <Family id="GenericVest" mesh="kevlar-vest" slot="1" rigidFallback="DEF-spine.003" />
+  <Family id="GenericHelmet" mesh="kevlar-helmet" slot="0" rigidFallback="DEF-spine.006" />
 
   <!-- Priority within each slot, highest first:
        Gear item override, Items.xml VisualFamily, item id, exact szWeaponName, longest prefix, class.
@@ -27,6 +28,7 @@
   <Rule lbeClass="COMBAT_PACK" family="GenericCombatPack" />
   <Rule lbeClass="BACKPACK" family="GenericBackpack" />
   <Rule armourClass="ARMOURCLASS_VEST" family="GenericVest" />
+  <Rule armourClass="ARMOURCLASS_HELMET" family="GenericHelmet" />
 
   <!-- Optional example. Filters test the original equipped families before any variants.
        Combine conditions with AND, OR or single-child NOT. FilterRef reuses a named filter.
