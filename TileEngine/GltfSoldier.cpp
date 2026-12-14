@@ -25,6 +25,7 @@
 #pragma pop_macro("CINTERFACE")
 
 #include "GltfSoldier.h"
+#include "INIReader.h"
 #include "ItemVisualFamily.h"
 #include "Animation Control.h"
 #include "Animation Data.h"
@@ -1009,12 +1010,159 @@ struct LightingTone
     }
 };
 
+struct SpriteLighting
+{
+    bool enabled = false;
+    float ambient = 0, shadowStrength = 1, blend = 0.5f;
+    int steps = 0, mapSize = 128;
+    float occlusion = 0, softness = 0.5f, bias = 1.25f;
+    float saturation = 1;
+    bool grade = false;
+    // x is linear light for texture multipliers, y is display light for palette colors.
+    std::array<XMFLOAT2, 1025> curve{};
+    std::array<float, 256> channel{};
+
+    void Build(const std::array<float, 7>& points, float exposure, float contrast, float gamma)
+    {
+        enabled = true;
+        for (size_t i = 0; i < curve.size(); ++i)
+        {
+            float t = static_cast<float>(i) / (curve.size() - 1);
+            if (steps > 1)
+                t += blend * (std::round(t * (steps - 1)) / (steps - 1) - t);
+            const float p = t * 6;
+            const int j = (std::min)(5, static_cast<int>(p));
+            float light = points[j] + (p - j) * (points[j + 1] - points[j]);
+            if (light < points[3])
+                light = (std::max)(0.f, points[3] + shadowStrength * (light - points[3]));
+            curve[i] = {light, std::pow(light, 1.f / 2.2f)};
+        }
+        grade = exposure != 0 || contrast != 1 || gamma != 1 || saturation != 1;
+        const float gain = std::exp2(exposure / 2.2f);
+        for (size_t i = 0; i < channel.size(); ++i)
+        {
+            const float value = (i / 255.f * gain - 0.5f) * contrast + 0.5f;
+            channel[i] = std::pow(std::clamp(value, 0.f, 1.f), 1.f / gamma);
+        }
+    }
+
+    XMFLOAT2 Evaluate(float incoming) const
+    {
+        const float t = 1.f - 1.f / (1.f + incoming + ambient);
+        return curve[static_cast<size_t>(std::clamp(t, 0.f, 1.f) * (curve.size() - 1) + 0.5f)];
+    }
+};
+
 struct Config
 {
+    SpriteLighting lighting;
+
     Config()
     {
-        const auto bytes = ReadFile(configPath);
-        std::istringstream input(std::string(bytes.begin(), bytes.end()));
+        char iniPath[] = "ANIMS\\Gltf\\Soldiers.ini";
+        if (FileExists(iniPath))
+        {
+            CIniReader ini(iniPath);
+            LoadIni(ini);
+        }
+        else
+        {
+            const auto bytes = ReadFile(configPath);
+            std::istringstream input(std::string(bytes.begin(), bytes.end()));
+            LoadLegacy(input);
+        }
+        LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
+        LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
+        IndexEquipment();
+    }
+
+    void LoadIni(CIniReader& ini)
+    {
+        const auto read = [&](const char* section, const char* key, float fallback, float low, float high) {
+            const float value = ini.ReadFloat(section, key, fallback, low, high);
+            return std::isfinite(value) ? value : fallback;
+        };
+        scale = read("Camera", "SCALE", scale, 0.01f, 2000);
+        yaw = XMConvertToRadians(read("Camera", "NORTH_YAW", 45, -360, 360));
+        elevation = XMConvertToRadians(read("Camera", "ELEVATION", XMConvertToDegrees(elevation), -90, 90));
+        directionStep = XMConvertToRadians(read("Camera", "DIRECTION_STEP", 45, -360, 360));
+        offsetX = read("Camera", "OFFSET_X", 0, -127, 127);
+        offsetY = read("Camera", "OFFSET_Y", 0, -127, 127);
+        pixelSize = read("Appearance", "PIXEL_SIZE", 1, 1, imageSize);
+        outlineWidth = read("Appearance", "OUTLINE_WIDTH", 1, 0, imageSize);
+        outlineStrength = read("Appearance", "OUTLINE_STRENGTH", 0, 0, 1);
+        skinBrightness = std::pow(read("Appearance", "SKIN_BRIGHTNESS", 1, 0.01f, 32), 1.f / 2.2f);
+        shadowDarkness = read("Ground Shadow", "DARKNESS", 0, 0, 2);
+        shadowOpacity = read("Ground Shadow", "OPACITY", 0, 0, 1);
+        spriteCacheBytes = size_t(ini.ReadInteger("Performance", "SPRITE_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
+        preloadBudget = std::chrono::milliseconds(ini.ReadInteger("Performance", "PRELOAD_BUDGET_MS", 500, 0, INT_MAX));
+        renderAllDirections = ini.ReadBoolean("Performance", "RENDER_ALL_DIRECTIONS", true, false) != 0;
+
+        lighting.ambient = read("Lighting", "AMBIENT", 0, 0, 10);
+        lighting.shadowStrength = read("Lighting", "SHADOW_STRENGTH", 1, 0, 2);
+        lighting.steps = ini.ReadInteger("Lighting", "SHADING_STEPS", 0, 0, 64);
+        lighting.blend = read("Lighting", "SHADING_BLEND", 0.5f, 0, 1);
+        lighting.saturation = read("Color", "SATURATION", 1, 0, 4);
+        if (ini.ReadBoolean("Self Shadows", "ENABLED", false, false))
+            lighting.occlusion = read("Self Shadows", "STRENGTH", 0.85f, 0, 1);
+        lighting.softness = read("Self Shadows", "SHADOW_SOFTNESS", 0.5f, 0, 1);
+        lighting.mapSize = ini.ReadInteger("Self Shadows", "MAP_SIZE", 128, 32, imageSize);
+        lighting.bias = read("Self Shadows", "BIAS", 1.25f, 0, 8);
+
+        const char* keys[] = {"TONE_BLACK", "TONE_SHADOW", "TONE_DARK", "TONE_MIDTONE",
+                              "TONE_LIGHT", "TONE_HIGHLIGHT", "TONE_WHITE"};
+        std::array<float, 7> points{0.01f, 0.17333333f, 0.33666667f, 0.5f, 1.33333333f, 2.16666667f, 3};
+        for (size_t i = 0; i < points.size(); ++i)
+            points[i] = read("Tone", keys[i], points[i], 0, 32);
+        lighting.Build(points, read("Color", "EXPOSURE", 0, -5, 5),
+                       read("Color", "CONTRAST", 1, 0, 4), read("Color", "GAMMA", 1, 0.1f, 4));
+
+        // Numbered entries share the same validation and Euler convention as TXT.
+        const auto entries = [&](const char* section, const char* prefix, int count, auto parse) {
+            for (int i = 1; i <= count; ++i)
+            {
+                char value[512]{};
+                ini.ReadString(section, (prefix + std::to_string(i)).c_str(), "", value, sizeof(value));
+                if (*value)
+                {
+                    std::istringstream row(value);
+                    (this->*parse)(row);
+                }
+            }
+        };
+        entries("Lights", "LIGHT_", 32, &Config::ReadLight);
+        entries("Material Colors", "COLOR_", 128, &Config::ReadMaterialColor);
+    }
+
+    void ReadMaterialColor(std::istream& row)
+    {
+        std::string name;
+        unsigned red, green, blue;
+        if (row >> std::quoted(name) >> red >> green >> blue &&
+            !name.empty() && red <= 255 && green <= 255 && blue <= 255)
+            materialColors[name] = FROMRGB(red, green, blue);
+    }
+
+    void ReadLight(std::istream& row)
+    {
+        float x, y, z, strength;
+        if (row >> x >> y >> z >> strength && std::isfinite(x) && std::isfinite(y) &&
+            std::isfinite(z) && std::isfinite(strength) && strength > 0)
+        {
+            x = XMConvertToRadians(x);
+            y = XMConvertToRadians(y);
+            z = XMConvertToRadians(z);
+            // Blender XYZ Euler rotates the Sun's local +Z toward the source.
+            const float bx = std::sin(y) * std::cos(x);
+            const float by = -std::sin(x);
+            lights.push_back({{std::cos(z) * bx - std::sin(z) * by,
+                               std::cos(y) * std::cos(x),
+                              -std::sin(z) * bx - std::cos(z) * by}, strength});
+        }
+    }
+
+    void LoadLegacy(std::istream& input)
+    {
         for (std::string line; std::getline(input, line);)
         {
             std::istringstream row(line);
@@ -1099,13 +1247,7 @@ struct Config
                     skinBrightness = std::pow(multiplier, 1.f / 2.2f);
             }
             else if (kind == "material_color")
-            {
-                std::string name;
-                unsigned red, green, blue;
-                if (row >> std::quoted(name) >> red >> green >> blue &&
-                    !name.empty() && red <= 255 && green <= 255 && blue <= 255)
-                    materialColors[name] = FROMRGB(red, green, blue);
-            }
+                ReadMaterialColor(row);
             else if (kind == "ground_shadow")
             {
                 float darkness, opacity;
@@ -1116,22 +1258,7 @@ struct Config
                 }
             }
             else if (kind == "light")
-            {
-                float x, y, z, strength;
-                if (row >> x >> y >> z >> strength && std::isfinite(x) && std::isfinite(y) &&
-                    std::isfinite(z) && std::isfinite(strength) && strength > 0)
-                {
-                    x = XMConvertToRadians(x);
-                    y = XMConvertToRadians(y);
-                    z = XMConvertToRadians(z);
-                    // Blender XYZ Euler rotates the Sun's local +Z toward the source.
-                    const float bx = std::sin(y) * std::cos(x);
-                    const float by = -std::sin(x);
-                    lights.push_back({{std::cos(z) * bx - std::sin(z) * by,
-                                       std::cos(y) * std::cos(x),
-                                      -std::sin(z) * bx - std::cos(z) * by}, strength});
-                }
-            }
+                ReadLight(row);
             else if (kind == "body")
             {
                 unsigned id;
@@ -1173,9 +1300,6 @@ struct Config
                     equipment.push_back(std::move(gear));
             }
         }
-        LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
-        LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
-        IndexEquipment();
     }
 
     void IndexEquipment()
@@ -1959,13 +2083,13 @@ float Edge(const XMFLOAT3& a, const XMFLOAT3& b, float x, float y)
 }
 
 template<class Visit>
-void VisitTrianglePixels(const XMFLOAT3& a, const XMFLOAT3& b, const XMFLOAT3& c, Visit visit)
+void VisitTrianglePixels(const XMFLOAT3& a, const XMFLOAT3& b, const XMFLOAT3& c, Visit visit, int limit = imageSize)
 {
     const float area = Edge(a, b, c.x, c.y);
     if (!std::isfinite(area) || std::abs(area) < 0.001f)
         return;
-    const auto bound = [](float coordinate) {
-        return static_cast<int>(std::clamp(coordinate, 0.f, static_cast<float>(imageSize)));
+    const auto bound = [limit](float coordinate) {
+        return static_cast<int>(std::clamp(coordinate, 0.f, static_cast<float>(limit)));
     };
     const int left = bound(std::floor((std::min)({a.x, b.x, c.x})));
     const int right = bound(std::ceil((std::max)({a.x, b.x, c.x})));
@@ -2016,9 +2140,60 @@ float TextureChannel(UINT8 value, float multiplier)
     return DisplayColor(linear[value] * multiplier);
 }
 
+// Temporary per-facing depth data. Only the finished sprite goes into the cache.
+struct SunDepth
+{
+    std::vector<XMFLOAT3> projected;
+    std::vector<float> depth;
+
+    float Blocked(const SpriteLighting& light, const XMFLOAT3* points, const size_t* tri,
+                  float a, float b, float c) const
+    {
+        const auto& p = points[tri[0]];
+        const auto& q = points[tri[1]];
+        const auto& r = points[tri[2]];
+        const int x = static_cast<int>(a * p.x + b * q.x + c * r.x);
+        const int y = static_cast<int>(a * p.y + b * q.y + c * r.y);
+        const int size = light.mapSize;
+        if (x < 1 || y < 1 || x >= size - 1 || y >= size - 1)
+            return 0;
+        const float z = a * p.z + b * q.z + c * r.z + light.bias;
+        const float* center = &depth[y * size + x];
+        const float hard = *center > z ? 1.f : 0.f;
+        if (!light.softness)
+            return hard;
+        // Filter comparisons rather than averaging depths across unrelated surfaces.
+        float sum = 0;
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx)
+                sum += center[dy * size + dx] > z ? 1.f : 0.f;
+        return hard + (sum / 9.f - hard) * light.softness;
+    }
+};
+
+struct TriangleLight
+{
+    const SpriteLighting& settings;
+    const SunDepth& sun;
+    const XMFLOAT3* projected;
+    const XMFLOAT2* contributions;
+    const size_t* indices;
+
+    XMFLOAT2 Sample(float a, float b, float c) const
+    {
+        const auto& p = contributions[indices[0]];
+        const auto& q = contributions[indices[1]];
+        const auto& r = contributions[indices[2]];
+        float direct = a * p.x + b * q.x + c * r.x;
+        if (projected && direct > 0)
+            direct *= 1.f - settings.occlusion * sun.Blocked(settings, projected, indices, a, b, c);
+        return settings.Evaluate(direct + a * p.y + b * q.y + c * r.y);
+    }
+};
+
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                     const XMFLOAT3& c, UINT16 color, const Rgb* colors, const PaletteRamp* paletteRamp,
-                    const TriangleTexture* texture)
+                    const TriangleTexture* texture, const TriangleLight* lighting)
 {
     VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
             const float z = a.z * wa + b.z * wb + c.z * wc;
@@ -2032,6 +2207,12 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                 for (size_t component = 0; component < interpolated.size(); ++component)
                     interpolated[component] = wa * colors[0][component] + wb * colors[1][component] +
                                               wc * colors[2][component];
+                if (lighting)
+                {
+                    const auto light = lighting->Sample(wa, wb, wc);
+                    for (auto& channel : interpolated)
+                        channel *= texture ? light.x : light.y;
+                }
                 if (texture)
                 {
                     const auto& texel = texture->Sample(wa, wb, wc);
@@ -2350,8 +2531,97 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
     return hasMesh;
 }
 
+TriangleTexture MapTexture(const PosedPart& part, const size_t* triangle)
+{
+    TriangleTexture mapped;
+    if (part.texture)
+    {
+        mapped.image = part.texture;
+        mapped.sampler = part.sampler;
+        mapped.alphaCutoff = part.alphaCutoff;
+        for (size_t corner = 0; corner < 3; ++corner)
+        {
+            mapped.uv[corner] = part.uvs[triangle[corner]];
+            mapped.alpha[corner] = part.alphas[triangle[corner]];
+        }
+    }
+    return mapped;
+}
+
+bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, int size)
+{
+    const auto up = std::abs(XMVectorGetY(towardSun)) > 0.95f ? XMVectorSet(1, 0, 0, 0) : XMVectorSet(0, 1, 0, 0);
+    const auto basis = XMMatrixLookToLH(XMVectorZero(), towardSun, up);
+    // Fit the whole pose, including held gear, independently of screen zoom.
+    XMVECTOR low = XMVectorReplicate(FLT_MAX), high = XMVectorReplicate(-FLT_MAX);
+    map.projected.clear();
+    for (const auto& part : frame.parts)
+        for (const auto& position : part.positions)
+        {
+            const auto point = XMVector3TransformNormal(XMLoadFloat3(&position), basis);
+            if (XMVector3IsNaN(point) || XMVector3IsInfinite(point))
+                return false;
+            low = XMVectorMin(low, point);
+            high = XMVectorMax(high, point);
+            XMStoreFloat3(&map.projected.emplace_back(), point);
+        }
+    const auto span = XMVectorSubtract(high, low);
+    const float extent = (std::max)(XMVectorGetX(span), XMVectorGetY(span));
+    if (extent <= 1.e-6f || !std::isfinite(extent))
+        return false;
+    const float scale = (size - 4.f) / extent;
+    for (auto& point : map.projected)
+    {
+        point.x = 2.f + (point.x - XMVectorGetX(low)) * scale;
+        point.y = 2.f + (point.y - XMVectorGetY(low)) * scale;
+        point.z = (point.z - XMVectorGetZ(low)) * scale;
+        if (!std::isfinite(point.z))
+            return false;
+    }
+    map.depth.assign(size * size, -std::numeric_limits<float>::infinity());
+    const auto* points = map.projected.data();
+    for (const auto& part : frame.parts)
+    {
+        for (size_t t = 0; t < part.indices.size(); t += 3)
+        {
+            const auto* tri = part.indices.data() + t;
+            const auto& a = points[tri[0]];
+            const auto& b = points[tri[1]];
+            const auto& c = points[tri[2]];
+            const bool masked = part.texture && part.alphaCutoff > 0;
+            const auto texture = masked ? MapTexture(part, tri) : TriangleTexture{};
+            VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
+                if (masked && !texture.Covers(texture.Sample(wa, wb, wc), wa, wb, wc))
+                    return;
+                float& z = map.depth[y * size + x];
+                z = (std::max)(z, wa * a.z + wb * b.z + wc * c.z);
+            }, size);
+        }
+        points += part.positions.size();
+    }
+    return true;
+}
+
+void GradeSprite(Image& image, const SpriteLighting& settings)
+{
+    for (int y = image.top; y < image.bottom; ++y)
+        for (int x = image.left; x < image.right; ++x)
+        {
+            auto& pixel = image.pixels[y * imageSize + x];
+            if (!std::isfinite(pixel.depth))
+                continue;
+            const auto rgb = GetRGBColor(pixel.color);
+            Rgb color{settings.channel[SGPGetRValue(rgb)], settings.channel[SGPGetGValue(rgb)],
+                      settings.channel[SGPGetBValue(rgb)]};
+            const float gray = color[0] * 0.2126f + color[1] * 0.7152f + color[2] * 0.0722f;
+            for (float& channel : color)
+                channel = gray + settings.saturation * (channel - gray);
+            pixel.color = PackColor(color);
+        }
+}
+
 bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
-                const Config& config, unsigned direction)
+                const Config& config, unsigned direction, SunDepth& sunDepth)
 {
     const auto rotation = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
                           XMMatrixRotationX(config.elevation);
@@ -2361,6 +2631,15 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
     std::vector<DirectionalLight> viewLights = config.lights;
     for (auto& light : viewLights)
         XMStoreFloat3(&light.towardLight, XMVector3TransformNormal(XMLoadFloat3(&light.towardLight), lightView));
+
+    const XMFLOAT3* projected = nullptr;
+    if (config.lighting.occlusion > 0 && !viewLights.empty())
+    {
+        const auto sun = XMVector3TransformNormal(XMLoadFloat3(&viewLights.front().towardLight),
+                                                  XMMatrixTranspose(rotation));
+        if (BuildSunDepth(sunDepth, frame, sun, config.lighting.mapSize))
+            projected = sunDepth.projected.data();
+    }
 
     // The first directional light is the fixed Photobooth sun. Project the posed geometry onto y = 0.
     const bool projectShadow = shadow && !viewLights.empty() && config.lights.front().towardLight.y > 0.001f;
@@ -2379,6 +2658,8 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
         std::vector<XMFLOAT3> vertices(part.positions.size());
         std::vector<XMFLOAT3> shadowVertices(projectShadow ? vertices.size() : 0);
         auto vertexColors = part.colors;
+        std::vector<XMFLOAT2> contributions(config.lighting.enabled && !part.normals.empty()
+            ? vertices.size() : 0, XMFLOAT2{0, 0});
         for (size_t v = 0; v < vertices.size(); ++v)
         {
             float illumination = 1.f;
@@ -2390,12 +2671,21 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
                 if (std::isfinite(lengthSquared) && lengthSquared > 1.e-8f)
                 {
                     const auto viewNormal = XMVector3Normalize(XMVector3TransformNormal(skinnedNormal, rotation));
-                    for (const auto& light : viewLights)
-                        incoming += light.strength * (std::max)(0.f, XMVectorGetX(
+                    for (size_t i = 0; i < viewLights.size(); ++i)
+                    {
+                        const auto& light = viewLights[i];
+                        const float value = light.strength * (std::max)(0.f, XMVectorGetX(
                             XMVector3Dot(viewNormal, XMLoadFloat3(&light.towardLight))));
+                        if (!i && !contributions.empty())
+                            contributions[v].x = value;
+                        else
+                            incoming += value;
+                    }
                 }
-                const float linear = config.lightingTone.Evaluate(incoming);
-                illumination = std::pow(linear, 1.f / 2.2f);
+                if (contributions.empty())
+                    illumination = std::pow(config.lightingTone.Evaluate(incoming), 1.f / 2.2f);
+                else
+                    contributions[v].y = incoming;
             }
             if (!vertexColors.empty())
             {
@@ -2426,24 +2716,17 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
             if (!vertexColors.empty())
                 for (size_t corner = 0; corner < 3; ++corner)
                     colors[corner] = vertexColors[triangle[corner]];
-            TriangleTexture mapped;
-            if (texture)
-            {
-                mapped.image = texture;
-                mapped.sampler = part.sampler;
-                mapped.alphaCutoff = part.alphaCutoff;
-                for (size_t corner = 0; corner < 3; ++corner)
-                {
-                    mapped.uv[corner] = part.uvs[triangle[corner]];
-                    mapped.alpha[corner] = part.alphas[triangle[corner]];
-                }
-            }
+            const auto mapped = MapTexture(part, triangle);
+            const TriangleLight light{config.lighting, sunDepth, projected, contributions.data(), triangle};
             RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
-                           part.color, vertexColors.empty() ? nullptr : colors, paletteRamp, texture ? &mapped : nullptr);
+                           part.color, vertexColors.empty() ? nullptr : colors, paletteRamp,
+                           texture ? &mapped : nullptr, contributions.empty() ? nullptr : &light);
             if (projectShadow)
                 RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
                              shadowVertices[triangle[2]], texture ? &mapped : nullptr);
         }
+        if (projected)
+            projected += part.positions.size();
     }
     return true;
 }
@@ -2507,6 +2790,7 @@ class FacingRenderer
     SpriteCache cache;
     Image image;
     ShadowMask shadow;
+    SunDepth sunDepth;
     std::list<PendingFrame> pending;
     struct PreloadJob
     {
@@ -2527,9 +2811,11 @@ class FacingRenderer
         image.left = image.top = imageSize;
         image.right = image.bottom = 0;
         const bool shadows = config.shadowDarkness > 0 && config.shadowOpacity > 0;
-        if (!DrawFacing(image, shadows ? &shadow : nullptr, frame, config, key.direction) ||
+        if (!DrawFacing(image, shadows ? &shadow : nullptr, frame, config, key.direction, sunDepth) ||
             image.left >= image.right)
             return nullptr;
+        if (config.lighting.grade)
+            GradeSprite(image, config.lighting);
         if (config.pixelSize > 1)
             Pixelate(image, config.pixelSize);
         if (config.outlineWidth > 0 && config.outlineStrength > 0)
