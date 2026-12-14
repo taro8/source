@@ -246,6 +246,13 @@ struct ClipRange
     float last = 0.f;
 };
 
+// Use identical float cache keys for the game clock and the preload queue.
+// Speed changes when an independent pose is seen, not its time in the GLB.
+float IndependentSample(float start, double sample, float fps)
+{
+    return static_cast<float>(start + sample / fps);
+}
+
 // Visual playback never advances the tactical instruction stream.
 float SampleTime(const Clip& clip, ClipRange range, unsigned frame, unsigned count, UINT32 elapsedMs)
 {
@@ -284,7 +291,7 @@ float SampleTime(const Clip& clip, ClipRange range, unsigned frame, unsigned cou
     const double phase = clip.loop ? std::fmod(seconds, duration) : seconds;
     // Quantize within the clip so repeated cycles reuse the same cached sprites.
     const double sample = std::floor(phase * clip.samplesPerSecond);
-    return static_cast<float>(start + sample / clip.samplesPerSecond);
+    return IndependentSample(start, sample, clip.samplesPerSecond);
 }
 
 struct PlaybackClock
@@ -2501,7 +2508,7 @@ class FacingRenderer
     Image image;
     ShadowMask shadow;
     std::list<PendingFrame> pending;
-    struct MovementJob
+    struct PreloadJob
     {
         SpriteKey key;
         const Clip* clip;
@@ -2510,7 +2517,7 @@ class FacingRenderer
         bool fillDirections;
         unsigned next = 0;
     };
-    std::list<MovementJob> movement;
+    std::list<PreloadJob> preload;
     size_t queuedBytes = 0;
 
     const RenderedSprite* Render(const SpriteKey& key, const PosedFrame& frame, bool speculative)
@@ -2603,54 +2610,72 @@ public:
             << " | sprites added=" << cache.Count() - before << " total=" << cache.Count()
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
             << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
-            << " | pending movement jobs=" << movement.size() << " turn jobs=" << pending.size() << '\n';
+            << " | pending preload jobs=" << preload.size() << " turn jobs=" << pending.size() << '\n';
     }
 
     void ResetSector()
     {
         pending.clear();
         queuedBytes = 0;
-        movement.clear();
+        preload.clear();
     }
 
-    void QueueMovement(SpriteKey key, const Clip& clip, unsigned count, bool fillDirections)
+    void QueuePreload(SpriteKey key, const Clip& clip, unsigned count, bool fillDirections)
     {
-        if (!config.spriteCacheBytes || !count)
+        if (!config.spriteCacheBytes)
             return;
         const auto range = config.Range(*key.animation);
-        movement.push_back({std::move(key), &clip, range, count, fillDirections});
+        if (clip.playback == Playback::Independent)
+        {
+            // Cover [start, end) once, plus the held end pose for a one-shot.
+            // Limit speculative work for extreme durations or FPS values.
+            const double duration = static_cast<double>(range.last) - clip.startTime.value_or(range.first);
+            const double samples = std::ceil(duration * clip.samplesPerSecond);
+            count = 1;
+            if (duration > 0 && samples <= 4096)
+                count = static_cast<unsigned>(samples) + (clip.loop ? 0u : 1u);
+        }
+        if (count)
+            preload.push_back({std::move(key), &clip, range, count, fillDirections});
     }
 
     // Round-robin so everyone gets a first step before anyone gets a second.
     // Keep only sprite keys here, never soldier pointers or live playback clocks.
     bool WarmOne()
     {
-        if (movement.empty())
+        if (preload.empty())
             return false;
-        auto& job = movement.front();
+        auto& job = preload.front();
         auto& key = job.key;
-        key.time = SampleTime(*job.clip, job.range, job.next, job.count, 0);
+        if (job.clip->playback == Playback::Independent)
+        {
+            const float start = job.clip->startTime.value_or(job.range.first);
+            key.time = !job.clip->loop && job.next && job.next + 1 == job.count
+                ? job.range.last : IndependentSample(start, job.next, job.clip->samplesPerSecond);
+        }
+        else
+            key.time = SampleTime(*job.clip, job.range, job.next, job.count, 0);
         if (!cache.Contains(key))
         {
             PosedFrame frame;
             if (!PrepareFrame(config, key, frame))
             {
-                movement.pop_front();
+                preload.pop_front();
                 return true;
             }
             if (!Render(key, frame, true))
             {
-                movement.clear();
+                preload.clear();
                 return false;
             }
-            // A movement order often turns the soldier before the first step.
+            // Queue nearby facings for the first pose of each action.
             if (!job.next && job.fillDirections)
                 QueueDirections(key, std::move(frame));
         }
-        if (++job.next == job.count || job.clip->playback == Playback::Independent)
-            movement.pop_front();
+        if (++job.next == job.count)
+            preload.pop_front();
         else
-            movement.splice(movement.end(), movement, movement.begin());
+            preload.splice(preload.end(), preload, preload.begin());
         return true;
     }
 
@@ -2743,9 +2768,9 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
                      bodyColors, pantsPalette, std::move(equipment)};
 }
 
-// The vanilla STI may still be unloaded. Its movement script already lists
+// The vanilla STI may still be unloaded. Its animation script already lists
 // the one-based sprite frames, interspersed with event and loop instructions.
-unsigned MovementFrames(UINT16 state, UINT16 surface)
+unsigned SurfaceFrames(UINT16 state, UINT16 surface)
 {
     const auto count = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
     if (count)
@@ -2776,7 +2801,9 @@ void PreloadGltfMovement(const char* source)
     }
 
     const auto until = std::chrono::steady_clock::now() + config.preloadBudget;
-    for (const UINT16 state : {WALKING, RUNNING, CRAWLING})
+    for (const UINT16 state : {WALKING, RUNNING, CRAWLING, STANDING, CROUCHING, PRONE,
+                               AIM_RIFLE_STAND, AIM_RIFLE_CROUCH, AIM_RIFLE_PRONE,
+                               AIM_DUAL_STAND, AIM_DUAL_CROUCH, AIM_DUAL_PRONE, AIM_ALTERNATIVE_STAND})
     {
         if (!config.HasState(state))
             continue;
@@ -2794,7 +2821,7 @@ void PreloadGltfMovement(const char* source)
             if (!clip)
                 continue;
             if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
-                renderer.QueueMovement(std::move(*key), *clip, MovementFrames(state, surface),
+                renderer.QueuePreload(std::move(*key), *clip, SurfaceFrames(state, surface),
                                        gAnimSurfaceDatabase[surface].uiNumDirections == 8);
         }
     }

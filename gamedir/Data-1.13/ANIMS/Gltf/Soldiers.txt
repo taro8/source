@@ -5,7 +5,7 @@ camera 28.656716 135.40665 30 1.6 1.8 -45
 pixel_size 1
 # Shared rendered bodies and ground masks in MiB (0 disables reuse, maximum 256).
 sprite_cache_mb 32
-# Soft movement preload budget in milliseconds on sector entry and save load.
+# Soft movement, idle and aim preload budget in milliseconds on sector entry and save load.
 # Stops early when done. 0 defers rendering to gameplay. Omitted defaults to 500.
 preload_budget_ms 3000
 # Fill other views of eight-direction poses after light tactical frames (0 = on demand only).
