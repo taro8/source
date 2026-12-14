@@ -399,6 +399,7 @@ void GameLoop(void)
 	// sevenfm: update tactical ambients
 	if (guiCurrentScreen == GAME_SCREEN)
 	{
+		PollGltfRenderSettings();
 		UpdateFireAmbient();
 	}
 

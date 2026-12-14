@@ -14,6 +14,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -42,6 +43,7 @@
 #include "himage.h"
 #include "shading.h"
 #include "vobject.h"
+#include "renderworld.h"
 
 namespace
 {
@@ -235,9 +237,25 @@ struct Clip
     double speed = 1.0;
     bool loop = true;
     std::optional<float> startTime;
+    float forward = 0, right = 0;
     std::array<int, 8> shiftX{};
     std::array<int, 8> shiftY{};
     std::optional<UINT16> surface;
+
+    void ProjectOffsets(float yaw, float directionStep, float elevation)
+    {
+        if (forward == 0.f && right == 0.f)
+            return;
+        const float tilt = std::sin(elevation);
+        for (size_t d = 0; d < shiftX.size(); ++d)
+        {
+            const float angle = yaw + d * directionStep;
+            const float sine = std::sin(angle);
+            const float cosine = std::cos(angle);
+            shiftX[d] = static_cast<int>(std::lround(forward * sine - right * cosine));
+            shiftY[d] = static_cast<int>(std::lround((forward * cosine + right * sine) * tilt));
+        }
+    }
 };
 
 struct ClipRange
@@ -472,20 +490,9 @@ struct AnimationXml
             const auto* text = attribute(axis);
             return *text && readNumber(text, value) && std::abs(value) <= imageOrigin ? value : 0.f;
         };
-        const float forward = readOffset("forward");
-        const float right = readOffset("right");
-        if (forward != 0.f || right != 0.f)
-        {
-            const float tilt = std::sin(table.elevation);
-            for (size_t d = 0; d < clip.shiftX.size(); ++d)
-            {
-                const float angle = table.yaw + d * table.directionStep;
-                const float sine = std::sin(angle);
-                const float cosine = std::cos(angle);
-                clip.shiftX[d] = static_cast<int>(std::lround(forward * sine - right * cosine));
-                clip.shiftY[d] = static_cast<int>(std::lround((forward * cosine + right * sine) * tilt));
-            }
-        }
+        clip.forward = readOffset("forward");
+        clip.right = readOffset("right");
+        clip.ProjectOffsets(table.yaw, table.directionStep, table.elevation);
         auto& mappings = table.current ? table.current->clips : table.clips;
         mappings[ClipKey(state, clip.surface)] = std::move(clip);
     }
@@ -1035,54 +1042,94 @@ struct SpriteLighting
     }
 };
 
-struct Config
+constexpr auto renderIni = "ANIMS\\Gltf\\CharacterRenderSettings.ini";
+constexpr auto renderOverride = "ANIMS\\Gltf\\CharacterRenderSettings.Override";
+
+// Read the effective values through JA2's INI reader. During a live edit we must
+// distinguish a malformed value from an intentionally omitted optional setting.
+struct RenderSettings
 {
     SpriteLighting lighting;
+    bool liveReload = false;
+    std::chrono::milliseconds reloadInterval{500};
+    std::set<std::string> scalarKeys;
+    float scale = 40;
+    float yaw = XM_PIDIV4;
+    float elevation = std::atan(0.5f);
+    float directionStep = XM_PIDIV4;
+    float offsetX = 0;
+    float offsetY = 0;
+    float pixelSize = 1.f;
+    std::chrono::milliseconds preloadBudget{500};
+    bool renderAllDirections = true;
+    size_t spriteCacheBytes = 32 * 1024 * 1024;
+    float outlineWidth = 1.f;
+    float outlineStrength = 0;
+    float skinBrightness = 1.f;
+    float shadowDarkness = 0.f;
+    float shadowOpacity = 0.f;
+    std::vector<DirectionalLight> lights;
+    std::unordered_map<std::string, UINT32> materialColors;
 
-    Config()
+    bool LoadIni(CIniReader& ini)
     {
-        char iniPath[] = "ANIMS\\Gltf\\CharacterRenderSettings.ini";
-        if (FileExists(iniPath))
-        {
-            CIniReader ini(iniPath);
-            LoadIni(ini);
-        }
-        LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
-        LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
-        IndexEquipment();
-    }
-
-    void LoadIni(CIniReader& ini)
-    {
-        const auto read = [&](const char* section, const char* key, float fallback, float low, float high) {
-            const float value = ini.ReadFloat(section, key, fallback, low, high);
-            return std::isfinite(value) ? value : fallback;
+        bool valid = true;
+        const auto read = [&](const char* section, const char* key, auto fallback, auto low, auto high) {
+            char text[512]{};
+            ini.ReadString(section, key, "", text, sizeof(text));
+            if (!*text)
+                return fallback;
+            scalarKeys.insert(std::string(section) + "/" + key);
+            decltype(fallback) value{};
+            std::istringstream row(text);
+            if (!(row >> value) || !(row >> std::ws).eof() || !std::isfinite(value) ||
+                value < low || value > high)
+            {
+                valid = false;
+                return fallback;
+            }
+            return value;
         };
+        const auto flag = [&](const char* section, const char* key, bool fallback) {
+            char text[32]{};
+            ini.ReadString(section, key, "", text, sizeof(text));
+            if (!*text)
+                return fallback;
+            scalarKeys.insert(std::string(section) + "/" + key);
+            if (_stricmp(text, "TRUE") == 0)
+                return true;
+            if (_stricmp(text, "FALSE") == 0)
+                return false;
+            valid = false;
+            return fallback;
+        };
+        liveReload = flag("Debug", "LIVE_RELOAD", false);
+        reloadInterval = std::chrono::milliseconds(read("Debug", "RELOAD_INTERVAL_MS", 500, 100, 60000));
         scale = read("Camera", "SCALE", scale, 0.01f, 2000);
-        yaw = XMConvertToRadians(read("Camera", "NORTH_YAW", 45, -360, 360));
+        yaw = XMConvertToRadians(read("Camera", "NORTH_YAW", 45.f, -360, 360));
         elevation = XMConvertToRadians(read("Camera", "ELEVATION", XMConvertToDegrees(elevation), -90, 90));
-        directionStep = XMConvertToRadians(read("Camera", "DIRECTION_STEP", 45, -360, 360));
-        offsetX = read("Camera", "OFFSET_X", 0, -127, 127);
-        offsetY = read("Camera", "OFFSET_Y", 0, -127, 127);
-        pixelSize = read("Appearance", "PIXEL_SIZE", 1, 1, imageSize);
-        outlineWidth = read("Appearance", "OUTLINE_WIDTH", 1, 0, imageSize);
-        outlineStrength = read("Appearance", "OUTLINE_STRENGTH", 0, 0, 1);
-        skinBrightness = std::pow(read("Appearance", "SKIN_BRIGHTNESS", 1, 0.01f, 32), 1.f / 2.2f);
-        shadowDarkness = read("Ground Shadow", "DARKNESS", 0, 0, 2);
-        shadowOpacity = read("Ground Shadow", "OPACITY", 0, 0, 1);
-        spriteCacheBytes = size_t(ini.ReadInteger("Performance", "SPRITE_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
-        preloadBudget = std::chrono::milliseconds(ini.ReadInteger("Performance", "PRELOAD_BUDGET_MS", 500, 0, INT_MAX));
-        renderAllDirections = ini.ReadBoolean("Performance", "RENDER_ALL_DIRECTIONS", true, false) != 0;
+        directionStep = XMConvertToRadians(read("Camera", "DIRECTION_STEP", 45.f, -360, 360));
+        offsetX = read("Camera", "OFFSET_X", 0.f, -127, 127);
+        offsetY = read("Camera", "OFFSET_Y", 0.f, -127, 127);
+        pixelSize = read("Appearance", "PIXEL_SIZE", 1.f, 1, imageSize);
+        outlineWidth = read("Appearance", "OUTLINE_WIDTH", 1.f, 0, imageSize);
+        outlineStrength = read("Appearance", "OUTLINE_STRENGTH", 0.f, 0, 1);
+        skinBrightness = std::pow(read("Appearance", "SKIN_BRIGHTNESS", 1.f, 0.01f, 32), 1.f / 2.2f);
+        shadowDarkness = read("Ground Shadow", "DARKNESS", 0.f, 0, 2);
+        shadowOpacity = read("Ground Shadow", "OPACITY", 0.f, 0, 1);
+        spriteCacheBytes = size_t(read("Performance", "SPRITE_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
+        preloadBudget = std::chrono::milliseconds(read("Performance", "PRELOAD_BUDGET_MS", 500, 0, INT_MAX));
+        renderAllDirections = flag("Performance", "RENDER_ALL_DIRECTIONS", true);
 
-        lighting.ambient = read("Lighting", "AMBIENT", 0, 0, 10);
-        lighting.shadowStrength = read("Lighting", "SHADOW_STRENGTH", 1, 0, 2);
-        lighting.steps = ini.ReadInteger("Lighting", "SHADING_STEPS", 0, 0, 64);
+        lighting.ambient = read("Lighting", "AMBIENT", 0.f, 0, 10);
+        lighting.shadowStrength = read("Lighting", "SHADOW_STRENGTH", 1.f, 0, 2);
+        lighting.steps = read("Lighting", "SHADING_STEPS", 0, 0, 64);
         lighting.blend = read("Lighting", "SHADING_BLEND", 0.5f, 0, 1);
-        lighting.saturation = read("Color", "SATURATION", 1, 0, 4);
-        if (ini.ReadBoolean("Self Shadows", "ENABLED", false, false))
-            lighting.occlusion = read("Self Shadows", "STRENGTH", 0.85f, 0, 1);
+        lighting.saturation = read("Color", "SATURATION", 1.f, 0, 4);
+        const float strength = read("Self Shadows", "STRENGTH", 0.85f, 0, 1);
+        lighting.occlusion = flag("Self Shadows", "ENABLED", false) ? strength : 0.f;
         lighting.softness = read("Self Shadows", "SHADOW_SOFTNESS", 0.5f, 0, 1);
-        lighting.mapSize = ini.ReadInteger("Self Shadows", "MAP_SIZE", 128, 32, imageSize);
+        lighting.mapSize = read("Self Shadows", "MAP_SIZE", 128, 32, imageSize);
         lighting.bias = read("Self Shadows", "BIAS", 1.25f, 0, 8);
 
         const char* keys[] = {"TONE_BLACK", "TONE_SHADOW", "TONE_DARK", "TONE_MIDTONE",
@@ -1090,8 +1137,8 @@ struct Config
         std::array<float, 7> points{0.01f, 0.17333333f, 0.33666667f, 0.5f, 1.33333333f, 2.16666667f, 3};
         for (size_t i = 0; i < points.size(); ++i)
             points[i] = read("Tone", keys[i], points[i], 0, 32);
-        lighting.Build(points, read("Color", "EXPOSURE", 0, -5, 5),
-                       read("Color", "CONTRAST", 1, 0, 4), read("Color", "GAMMA", 1, 0.1f, 4));
+        lighting.Build(points, read("Color", "EXPOSURE", 0.f, -5, 5),
+                       read("Color", "CONTRAST", 1.f, 0, 4), read("Color", "GAMMA", 1.f, 0.1f, 4));
 
         const auto entries = [&](const char* section, const char* prefix, int count, auto parse) {
             for (int i = 1; i <= count; ++i)
@@ -1101,24 +1148,30 @@ struct Config
                 if (*value)
                 {
                     std::istringstream row(value);
-                    (this->*parse)(row);
+                    if (!(this->*parse)(row) || !(row >> std::ws).eof())
+                        valid = false;
                 }
             }
         };
-        entries("Lights", "LIGHT_", 32, &Config::ReadLight);
-        entries("Material Colors", "COLOR_", 128, &Config::ReadMaterialColor);
+        entries("Lights", "LIGHT_", 32, &RenderSettings::ReadLight);
+        entries("Material Colors", "COLOR_", 128, &RenderSettings::ReadMaterialColor);
+        return valid;
     }
 
-    void ReadMaterialColor(std::istream& row)
+    bool ReadMaterialColor(std::istream& row)
     {
         std::string name;
         unsigned red, green, blue;
         if (row >> std::quoted(name) >> red >> green >> blue &&
             !name.empty() && red <= 255 && green <= 255 && blue <= 255)
+        {
             materialColors[name] = FROMRGB(red, green, blue);
+            return true;
+        }
+        return false;
     }
 
-    void ReadLight(std::istream& row)
+    bool ReadLight(std::istream& row)
     {
         float x, y, z, strength;
         if (row >> x >> y >> z >> strength && std::isfinite(x) && std::isfinite(y) &&
@@ -1133,7 +1186,133 @@ struct Config
             lights.push_back({{std::cos(z) * bx - std::sin(z) * by,
                                std::cos(y) * std::cos(x),
                               -std::sin(z) * bx - std::cos(z) * by}, strength});
+            return true;
         }
+        return false;
+    }
+};
+
+// Compare the files visible through the active VFS profile, including same-size edits.
+// Wait for a second stable read so an editor's truncate/write cannot flash defaults.
+struct SettingsWatch
+{
+    using Clock = std::chrono::steady_clock;
+    using Snapshot = std::array<std::vector<BYTE>, 2>;
+    Snapshot seen;
+    bool settling = false;
+    Clock::time_point next{};
+
+    static Snapshot Capture()
+    {
+        return {ReadFile(renderIni), ReadFile(renderOverride)};
+    }
+
+    static bool WellFormed(const std::vector<BYTE>& bytes)
+    {
+        std::istringstream input(std::string(bytes.begin(), bytes.end()));
+        bool section = false;
+        for (std::string line; std::getline(input, line);)
+        {
+            if (line.compare(0, 3, "\xef\xbb\xbf") == 0)
+                line.erase(0, 3);
+            line = TrimXmlText(line);
+            if (line.empty() || line[0] == ';' || line[0] == '#' || line[0] == '!')
+                continue;
+            if (line[0] == '[')
+            {
+                if (line.size() < 3 || line.back() != ']')
+                    return false;
+                section = true;
+                continue;
+            }
+            const auto eq = line.find('=');
+            if (!section || !eq || eq == std::string::npos || eq + 1 == line.size())
+                return false;
+        }
+        return true;
+    }
+
+    bool Poll(RenderSettings& current)
+    {
+        if (!current.liveReload)
+            return false;
+        const auto now = Clock::now();
+        if (now < next)
+            return false;
+        next = now + current.reloadInterval;
+        try
+        {
+            auto files = Capture();
+            if (files[0].empty())
+                return false;
+            if (files != seen)
+            {
+                seen = std::move(files);
+                settling = true;
+                next = now + std::chrono::milliseconds(75);
+                return false;
+            }
+            if (!settling)
+                return false;
+            if (!WellFormed(seen[0]) || !WellFormed(seen[1]))
+            {
+                settling = false;
+                return false;
+            }
+            CIniReader ini(renderIni);
+            RenderSettings candidate;
+            const bool valid = candidate.LoadIni(ini);
+            if (Capture() != seen)
+                return false;
+            settling = false;
+            // Do not accept a truncated main file. Numbered material and light
+            // entries may be added or removed without replacing the base keys.
+            if (!valid || !std::includes(candidate.scalarKeys.begin(), candidate.scalarKeys.end(),
+                                         current.scalarKeys.begin(), current.scalarKeys.end()))
+                return false;
+            current = std::move(candidate);
+            return true;
+        }
+        catch (const std::exception&)
+        {
+            // The editor may have temporarily locked or replaced a VFS file.
+            return false;
+        }
+    }
+};
+
+struct Config : RenderSettings
+{
+    SettingsWatch watch;
+
+    Config()
+    {
+        std::string path(renderIni);
+        if (FileExists(path.data()))
+        {
+            CIniReader ini(renderIni);
+            LoadIni(ini);
+            if (liveReload)
+                watch.seen = SettingsWatch::Capture();
+        }
+        LoadAnimationMappings(clips, sets, yaw, directionStep, elevation);
+        LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
+        IndexEquipment();
+    }
+
+    bool ReloadSettings()
+    {
+        if (!watch.Poll(*this))
+            return false;
+        // PlaybackClock holds Clip pointers. Reproject in place to keep time and identity.
+        const auto project = [&](ClipMap& map) {
+            for (auto& entry : map)
+                entry.second.ProjectOffsets(yaw, directionStep, elevation);
+        };
+        project(clips);
+        for (auto& entry : sets)
+            project(entry.second.clips);
+        return true;
     }
 
     void IndexEquipment()
@@ -1376,23 +1555,6 @@ struct Config
         return range;
     }
 
-    float scale = 40;
-    float yaw = XM_PIDIV4;
-    float elevation = std::atan(0.5f);
-    float directionStep = XM_PIDIV4;
-    float offsetX = 0;
-    float offsetY = 0;
-    float pixelSize = 1.f;
-    std::chrono::milliseconds preloadBudget{500};
-    bool renderAllDirections = true;
-    size_t spriteCacheBytes = 32 * 1024 * 1024;
-    float outlineWidth = 1.f;
-    float outlineStrength = 0;
-    float skinBrightness = 1.f;
-    float shadowDarkness = 0.f;
-    float shadowOpacity = 0.f;
-    std::vector<DirectionalLight> lights;
-    std::unordered_map<std::string, UINT32> materialColors;
     std::unordered_map<unsigned, std::string> bodies;
     ClipMap clips;
     AnimationSets sets;
@@ -1719,11 +1881,20 @@ class SpriteCache
     std::unordered_map<SpriteKey, Entry, SpriteHash> entries;
     Recency recency;
     size_t used = 0;
-    const size_t budget;
+    size_t budget;
     std::optional<RenderedSprite> uncached;
 
 public:
     explicit SpriteCache(size_t bytes) : budget(bytes) {}
+
+    void Reset(size_t bytes)
+    {
+        entries.clear();
+        recency.clear();
+        uncached.reset();
+        used = 0;
+        budget = bytes;
+    }
 
     size_t Count() const { return entries.size(); }
     size_t UsedBytes() const { return used; }
@@ -2617,6 +2788,14 @@ class FacingRenderer
     Image image;
     ShadowMask shadow;
     SunDepth sunDepth;
+    std::array<UINT8, 256> fullRamp{}, fringeRamp{};
+
+    void UpdateOutline()
+    {
+        fullRamp = MakeOutlineRamp(config.outlineStrength);
+        const float fraction = config.outlineWidth - std::floor(config.outlineWidth);
+        fringeRamp = MakeOutlineRamp(config.outlineStrength * fraction);
+    }
     std::list<PendingFrame> pending;
     struct PreloadJob
     {
@@ -2648,8 +2827,6 @@ class FacingRenderer
         {
             const int wholePixels = static_cast<int>(config.outlineWidth);
             const float fringe = config.outlineWidth - wholePixels;
-            static const auto fullRamp = MakeOutlineRamp(config.outlineStrength);
-            static const auto fringeRamp = MakeOutlineRamp(config.outlineStrength * fringe);
             ApplyOutline(image, wholePixels, fullRamp, fringeRamp, fringe > 0);
         }
         return cache.Store(key, RenderedSprite(image, shadow), speculative);
@@ -2672,7 +2849,20 @@ class FacingRenderer
     }
 
 public:
-    explicit FacingRenderer(Config& settings) : config(settings), cache(settings.spriteCacheBytes) {}
+    explicit FacingRenderer(Config& settings) : config(settings), cache(settings.spriteCacheBytes)
+    {
+        UpdateOutline();
+    }
+
+    bool ReloadSettings()
+    {
+        if (!config.ReloadSettings())
+            return false;
+        ResetSector();
+        cache.Reset(config.spriteCacheBytes);
+        UpdateOutline();
+        return true;
+    }
 
     const RenderedSprite* Demand(SpriteKey key, bool fillDirections)
     {
@@ -2940,6 +3130,12 @@ void PreloadGltfMovement(const char* source)
     // Soft loading budget. Remaining work runs one pose at a time on light tactical frames.
     renderer.WarmUntil(until);
     renderer.LogPreload(source, start, before);
+}
+
+void PollGltfRenderSettings()
+{
+    if (activeRenderer && activeRenderer->ReloadSettings())
+        SetRenderFlags(RENDER_FLAG_FULL);
 }
 
 void FillGltfSoldierDirection()

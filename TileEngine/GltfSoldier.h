@@ -6,6 +6,9 @@ class SOLDIERTYPE;
 
 void PreloadGltfMovement(const char* source);
 
+// Poll once per tactical frame, outside the draw and bounds passes.
+void PollGltfRenderSettings();
+
 // Process at most one queued view after presenting a tactical frame.
 void FillGltfSoldierDirection();
 
