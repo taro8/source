@@ -1,17 +1,44 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Assignments>
-  <!-- Place a copy in the mod's TableData folder. Use uiIndex values from that mod's Items.xml.
-       Assign only items needing an override. Each group uses a family id from CharacterEquipment.xml.
-       Items accepts comma-separated ids across multiple lines. You can mix Items and Item.
-       Use either id or szWeaponName per Item. Copy the full name from Weapons.xml, including
-       punctuation. ASCII case and outer whitespace are ignored. Escape & as &amp; in XML.
-       All matching items share the family. An id overrides a name in the same slot.
-       For a repeated id or name the last assignment wins. Illustrative examples:
-       <Group family="AK">
-         <Item id="1001" />
-         <Items>1002, 1003, 1004</Items>
-         <Item szWeaponName="Example Model" />
-       </Group>
-       Alternatively, put <VisualFamily>AK</VisualFamily> directly inside an ITEM in Items.xml.
-       Restart JA2 after editing these tables. -->
+  <!-- OPTIONAL MOD COMPATIBILITY TABLE
+    Use this file when a mod has different item IDs or names. Place it in
+    that mod's TableData folder. A Group refers to an existing Family id
+    in CharacterModels.xml. The family supplies the slot and the mesh.
+    Direct Gear rows have higher priority. Restart JA2 after editing.
+
+    Copy a Group below outside this comment, before the closing Assignments
+    tag. Replace the sample numbers and names with values from the mod.
+
+    <Group family="GenericHelmet">
+      <Item id="1001" />
+      <Items>1002, 1003,
+             1004</Items>
+    </Group>
+
+    <Group family="GenericHelmet">
+      <Item szLongItemName="Red Beret" />
+      <Item szItemName="Beret" />
+    </Group>
+
+    <Group family="AK">
+      <Item szWeaponName="Example Model" />
+      <Item szWeaponName="Example &amp; Co" />
+    </Group>
+
+    Item id and comma-separated Items use Items.xml uiIndex. You may mix
+    numeric and name entries in one Group. Give each Item just one attribute.
+    Copy szLongItemName or szItemName from the localized Items.xml. The
+    long example selects red. The short example also matches blue and green.
+    Remove the direct Gear row for 288 in CharacterModels.xml to test red.
+    Exact name priority is long item name, short item name, then weapon name.
+    For guns, copy Weapons.xml szWeaponName including punctuation. ASCII case
+    and surrounding spaces are ignored. Write &amp; for a literal ampersand.
+    Numeric IDs win over names. Repeating an ID or name uses its last Group.
+
+    Alternatively, inside an ITEM in Items.xml, add this element:
+      <VisualFamily>GenericHelmet</VisualFamily>
+    That overrides Group assignments for the same slot. For a single local
+    family rule use <Rule item="1001" family="GenericHelmet" /> in
+    CharacterModels.xml. The attribute names item and id are case-sensitive.
+  -->
 </Assignments>

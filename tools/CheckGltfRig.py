@@ -63,15 +63,17 @@ def check(rig, path, clip_name, action=''):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--data', type=Path, default=Path(__file__).resolve().parents[1] / 'gamedir' / 'Data-1.13')
-    parser.add_argument('--body', default='REGMALE', help='Body type in CharacterMeshes.xml')
+    parser.add_argument('--body', default='REGMALE', help='Body type in CharacterModels.xml')
     parser.add_argument('--clip', default='*', help='Named clip for explicit GLB paths')
     parser.add_argument('files', nargs='*', type=Path, help='Action GLBs, otherwise all mapped actions')
     args = parser.parse_args()
     tables = args.data / 'TableData'
-    meshes = ET.parse(tables / 'CharacterMeshes.xml')
-    bodies = {b.attrib['type']: b.attrib['mesh'] for b in meshes.findall('Body')}
+    meshes = ET.parse(tables / 'CharacterModels.xml')
+    bodies = {b.attrib['type']: b for b in meshes.findall('Body') if bool(b.get('file')) != bool(b.get('mesh'))}
     paths = {m.attrib['id']: m.attrib['file'] for m in meshes.findall('Mesh')}
-    path = args.data / paths[bodies[args.body]].replace('\\', '/')
+    binding = bodies[args.body]
+    file = binding.get('file') or paths[binding.attrib['mesh']]
+    path = args.data / file.replace('\\', '/')
     body = read_glb(path)
     nodes = body['nodes']
     if not any('skin' in n and 'mesh' in n for n in nodes):

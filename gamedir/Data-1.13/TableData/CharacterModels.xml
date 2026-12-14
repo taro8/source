@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<CharacterModels>
+  <!-- BODIES AND SHARED ASSETS
+    For a single item, skip to QUICK START below. For a body, use file
+    directly or reference a shared mesh. Choose one form per body type.
+       <Body type="BIGMALE" file="ANIMS\Gltf\Meshes\large male.glb" />
+
+    To share a mesh across bodies, equipment families or variants:
+
+    1. Register a file under a unique id. Paths start at the data root.
+    2. Use that exact id in mesh. For example, to add another body:
+       <Mesh id="large-male" file="ANIMS\Gltf\Meshes\large male.glb" />
+       <Body type="BIGMALE" mesh="large-male" />
+    Body types are REGMALE, BIGMALE, STOCKYMALE and REGFEMALE.
+    The body GLB supplies the skeleton. Each action needs compatible bones.
+
+    Reuse a registered mesh in a Family or Gear row.
+       <Family id="SpareHelmet" slot="helmet" mesh="kevlar-helmet" />
+       <Gear item="123" slot="hand" mesh="ak47" animationSet="ak" />
+    For duplicate Gear rows with the same selector and slot, the last wins.
+
+    For a shared image, match the exact Blender material name in Texture below.
+    Export materials and UVs with Images=None. JA2 uses UV map 0 for an
+    untextured slot and falls back to the GLB texture or color if needed.
+    Restart JA2 after edits.
+  -->
+  <Texture material="gradient palette" file="ANIMS\Gltf\Textures\gradient palette.png" />
+  <Mesh id="regular-male" file="ANIMS\Gltf\Meshes\Photobooth_RGM.glb" />
+
+  <Mesh id="big-backpack" file="ANIMS\Gltf\Meshes\equipment backpack big.glb" />
+  <Mesh id="combat-backpack" file="ANIMS\Gltf\Meshes\equipment backpack combat.glb" />
+  <Mesh id="kevlar-helmet" file="ANIMS\Gltf\Meshes\helmet kevlar.glb" />
+  <Mesh id="kevlar-vest" file="ANIMS\Gltf\Meshes\vest kevlar.glb" />
+  <Mesh id="fn-fal" file="ANIMS\Gltf\Meshes\weapon fn-fal.glb" />
+  <Mesh id="shotgun" file="ANIMS\Gltf\Meshes\weapon shotgun.glb" />
+  <Mesh id="ak47" file="ANIMS\Gltf\Meshes\weapon AK47.glb" />
+  <Mesh id="MP5" file="ANIMS\Gltf\Meshes\weapon MP5.glb" />
+
+  <Body type="REGMALE" mesh="regular-male" />
+
+  <!-- QUICK START
+    Put a GLB in ANIMS\Gltf\Meshes and add one Gear row below this comment.
+    Copy the live Red Beret row and change item, slot and file. Restart JA2.
+    item = uiIndex in your active Items.xml. The item must be worn in this slot.
+    file = path relative to the data root. No other XML entry is needed.
+
+    Slot names and numbers
+      helmet 0, vest 1 (armour), legs 2, hand 5, offhand 6, backpack 11.
+      Other slots use numbers. LBE vest 7, thigh packs 8 and 9, combat pack 10.
+    Skinned GLBs use their own weights. For an unskinned mesh positioned on
+    the rest body, add rigidFallback="DEF-spine.006" for the current head.
+    For an object authored relative to a bone, use socket="BoneName" instead.
+    Add animationSet="rifle-standard" to select a set from CharacterAnimations.xml.
+    Direct Gear bypasses family filters and the family's animation set.
+  -->
+  <Gear item="288" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />
+
+  <!-- ASSIGN BY NAME
+    Choose ONE selector per Gear or Rule. Use a numeric item for a specific
+    ID or match a full name across mods. These examples are alternatives.
+    Remove the live Gear for 288 before testing a name-based replacement.
+
+    <Gear szLongItemName="Red Beret" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />
+    <Gear szItemName="Beret" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />
+
+    The first targets only Red Beret. The second matches all items named
+    Beret, including the green and blue versions in the stock 1.13 data.
+    Copy szLongItemName or szItemName from the active, localized Items.xml.
+    Use szWeaponName for guns only, copied from Weapons.xml. Matching ignores
+    ASCII case and outer whitespace. Keep punctuation and non-ASCII case.
+    Write &amp; for a literal ampersand. A match still requires the correct slot.
+  -->
+
+  <!-- SHARED MODELS
+    Use a Family when several items share a model or a filter needs its name.
+    The following is an alternative to the live Gear row. Remove that row
+    before trying this example or it will win over the family rule.
+
+    <Family id="RedBeret" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />
+    <Rule item="288" family="RedBeret" />
+
+    Alternative rules referencing a Family in this file:
+    <Rule szLongItemName="Red Beret" family="RedBeret" />
+    <Rule szItemName="Beret" family="RedBeret" />
+    <Rule szWeaponName="Example Model" family="AK" />
+
+    To assign multiple IDs or names per mod, see CharacterEquipmentAssignments.xml.
+
+    Family id is a name you choose. Copy it exactly, including capitals and
+    punctuation. A Rule uses item="288". Only a Group in the assignments
+    file uses <Item id="288" />. To use a shared
+    Mesh id, replace file with mesh, e.g. mesh="kevlar-helmet".
+    Use exactly one of file or mesh. A mesh ID is never a filename.
+  -->
+  <Family id="AK" mesh="ak47" slot="5" animationSet="ak" />
+  <Family id="MP5" mesh="MP5" slot="5" animationSet="smg" />
+  <Family id="GenericRifle" mesh="fn-fal" slot="5" animationSet="rifle-standard" />
+  <Family id="GenericShotgun" mesh="shotgun" slot="5" animationSet="shotgun" />
+  <!-- Worn LBE slots: 7 vest, 8/9 thigh, 10 combat pack, 11 backpack. -->
+  <Family id="GenericCombatPack" mesh="combat-backpack" slot="10" rigidFallback="DEF-spine.003" />
+  <Family id="GenericBackpack" mesh="big-backpack" slot="11" rigidFallback="DEF-spine.003" />
+  <Family id="GenericVest" mesh="kevlar-vest" slot="1" rigidFallback="DEF-spine.003" />
+  <Family id="GenericHelmet" mesh="kevlar-helmet" slot="0" rigidFallback="DEF-spine.006" />
+
+  <!-- MATCHING RULES, highest priority first in each slot
+    1. Direct Gear item. For duplicate item and slot, the last Gear wins.
+    2. Items.xml VisualFamily.
+    3. CharacterEquipmentAssignments.xml numeric ID, then Rule item.
+    4. Exact szLongItemName, then szItemName, then szWeaponName.
+       Within each field, mod assignments precede local rows in file order.
+    5. Longest namePrefix on Weapons.xml szWeaponName (first 20 bytes,
+       case insensitive). Use one Rule per prefix. weaponNamePrefix is an alias.
+    6. Class defaults below. Use one selector per Rule. First loadable mesh wins.
+
+    weaponClass applies to guns. HANDGUNCLASS is another possible value.
+    armourClass also accepts ARMOURCLASS_LEGGINGS for slot 2.
+    For example, after defining a family with id="LegArmour" and slot="legs",
+    <Rule armourClass="ARMOURCLASS_LEGGINGS" family="LegArmour" />
+    A family can also be selected by a mod's assignment table without a Rule.
+  -->
+  <Rule namePrefix="AK" family="AK" />
+  <Rule namePrefix="Krinkov" family="AK" />
+  <Rule weaponClass="RIFLECLASS" family="GenericRifle" />
+  <Rule weaponClass="SMGCLASS" family="MP5" />
+  <Rule weaponClass="SHOTGUNCLASS" family="GenericShotgun" />
+  <Rule weaponClass="MGCLASS" family="GenericRifle" />
+  <!-- lbeClass accepts BACKPACK, COMBAT_PACK, VEST_PACK and THIGH_PACK. -->
+  <Rule lbeClass="COMBAT_PACK" family="GenericCombatPack" />
+  <Rule lbeClass="BACKPACK" family="GenericBackpack" />
+  <Rule armourClass="ARMOURCLASS_VEST" family="GenericVest" />
+  <Rule armourClass="ARMOURCLASS_HELMET" family="GenericHelmet" />
+
+  <!-- Optional example. Filters test the original equipped families before any variants.
+       Combine conditions with AND, OR or single-child NOT. FilterRef reuses a named filter.
+       Slot is optional and accepts a slot number or helmet, vest, legs, hand, offhand, backpack.
+       <Filter name="WearingVest">
+         <EquipmentFamily slot="vest">GenericVest</EquipmentFamily>
+       </Filter>
+       <Filter name="VestWithLongGun">
+         <AND>
+           <FilterRef name="WearingVest" />
+           <OR>
+             <EquipmentFamily slot="hand">AK</EquipmentFamily>
+             <EquipmentFamily slot="hand">GenericRifle</EquipmentFamily>
+           </OR>
+         </AND>
+       </Filter>
+       <Variant family="GenericVest" filter="VestWithLongGun" mesh="alternate-vest"
+                animationSet="armoured" hideBody="tshirt" extraMesh="shoulder-pads" />
+
+       First valid matching Variant per family wins. Include only the effects you need.
+       Define example mesh and animationSet ids in their respective tables before use.
+       mesh keeps the family socket. extraMesh uses skin weights unless extraSocket names a bone.
+       hideBody is one exact body GLB node name. To invert a test use
+       <Filter name="NoVest"><NOT><FilterRef name="WearingVest" /></NOT></Filter>
+       Filters and variants go directly inside CharacterModels. Restart after edits. -->
+</CharacterModels>

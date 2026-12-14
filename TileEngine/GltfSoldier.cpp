@@ -539,16 +539,21 @@ void LoadAnimationMappings(ClipMap& clips, AnimationSets& sets, AnimationOverrid
     }
 }
 
+enum class ItemNameField { None, Long, Short, Weapon };
+
 struct Gear
 {
     unsigned slot;
     unsigned item;
     int weaponClass = NOGUNCLASS;
+    ItemNameField nameField = ItemNameField::None;
+    std::string exactName;
     std::string weaponNamePrefix;
     std::string animationSet;
     std::string family;
     int armourClass = -1;
     int lbeClass = -1;
+    bool directFile = false;
     const Gear* base = nullptr;
     std::string hideBody;
     std::string rigidFallback;
@@ -580,10 +585,40 @@ std::string TrimXmlText(const std::string& value)
     return value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
 }
 
+// Expat supplies UTF-8. Item names are held in localized UTF-16 buffers.
+template<size_t N>
+std::string ItemNameKey(const wchar_t (&value)[N])
+{
+    char bytes[4 * N + 1]{};
+    const int length = static_cast<int>(std::find(value, value + N, L'\0') - value);
+    if (!length || !WideCharToMultiByte(CP_UTF8, 0, value, length, bytes, 4 * N, nullptr, nullptr))
+        return {};
+    return VisualNameKey(bytes);
+}
+
+bool ReadNameSelector(const XML_Char** attributes, ItemNameField& field, std::string& key)
+{
+    for (const auto& selector : {std::make_pair("szLongItemName", ItemNameField::Long),
+                                 std::make_pair("szItemName", ItemNameField::Short),
+                                 std::make_pair("szWeaponName", ItemNameField::Weapon)})
+    {
+        const auto* value = XmlAttribute(attributes, selector.first);
+        if (!*value)
+            continue;
+        if (field != ItemNameField::None)
+            return false;
+        field = selector.second;
+        key = VisualNameKey(value);
+        if (key.empty())
+            return false;
+    }
+    return true;
+}
+
 struct AssignmentXml
 {
     std::unordered_map<unsigned, std::string> items;
-    std::unordered_map<std::string, std::string> names;
+    std::map<ItemNameField, std::unordered_map<std::string, std::string>> names;
     std::string group;
     std::string list;
     bool readingList = false;
@@ -621,12 +656,14 @@ struct AssignmentXml
         if (table.depth == 3 && !table.group.empty() && std::strcmp(name, "Item") == 0)
         {
             const char* number = XmlAttribute(attributes, "id");
-            const char* weapon = XmlAttribute(attributes, "szWeaponName");
-            if (*weapon)
+            ItemNameField field = ItemNameField::None;
+            std::string key;
+            if (!ReadNameSelector(attributes, field, key))
+                return;
+            if (field != ItemNameField::None)
             {
-                const auto key = VisualNameKey(weapon);
-                if (!*number && !key.empty())
-                    table.names[key] = table.group;
+                if (!*number)
+                    table.names[field][key] = table.group;
                 return;
             }
             table.Assign(number);
@@ -708,16 +745,20 @@ struct EquipmentFilters
         stack.push_back(index);
     }
 
-    static bool SlotMatches(const std::string& slot, unsigned expected)
+    static std::optional<unsigned> ParseSlot(const std::string& slot)
     {
-        if (slot.empty())
-            return true;
         static const std::unordered_map<std::string, unsigned> names{
             {"helmet", HELMETPOS}, {"vest", VESTPOS}, {"legs", LEGPOS},
             {"hand", HANDPOS}, {"offhand", SECONDHANDPOS}, {"backpack", BPACKPOCKPOS}
         };
         const auto found = names.find(VisualNameKey(slot.c_str()));
-        return found != names.end() ? found->second == expected : slot == std::to_string(expected);
+        if (found != names.end())
+            return found->second;
+        std::istringstream input(slot);
+        unsigned value;
+        if ((input >> value) && (input >> std::ws).eof())
+            return value;
+        return std::nullopt;
     }
 
     bool Bind(size_t index, const Families& families, unsigned depth = 0)
@@ -740,7 +781,7 @@ struct EquipmentFilters
             if (node.op == Op::Family)
             {
                 const auto family = families.find(key);
-                if (family == families.end() || !SlotMatches(node.slot, family->second.slot))
+                if (family == families.end() || (!node.slot.empty() && ParseSlot(node.slot) != family->second.slot))
                     return false;
                 node.family = &family->second;
             }
@@ -826,7 +867,7 @@ struct MeshXml
     std::vector<Gear> gear;
     Families families;
     EquipmentFilters filters;
-    bool equipmentFile = false;
+    std::unordered_map<unsigned, std::string> bodyFiles;
 
     static void XMLCALL Text(void* data, const XML_Char* value, int length)
     {
@@ -846,8 +887,8 @@ struct MeshXml
         auto& table = *static_cast<MeshXml*>(data);
         ++table.depth;
         if (table.depth == 1)
-            table.validRoot = std::strcmp(name, table.equipmentFile ? "CharacterEquipment" : "CharacterMeshes") == 0;
-        if (table.equipmentFile && (!table.filters.stack.empty() ||
+            table.validRoot = std::strcmp(name, "CharacterModels") == 0;
+        if (table.validRoot && (!table.filters.stack.empty() ||
             (table.depth == 2 && std::strcmp(name, "Filter") == 0)))
         {
             table.filters.Start(name, attributes);
@@ -856,7 +897,7 @@ struct MeshXml
         if (!table.validRoot || table.depth != 2)
             return;
         const auto attribute = [attributes](const char* key) { return XmlAttribute(attributes, key); };
-        if (table.equipmentFile && std::strcmp(name, "Variant") == 0)
+        if (std::strcmp(name, "Variant") == 0)
         {
             auto& variant = table.filters.variants.emplace_back();
             variant.filter = attribute("filter");
@@ -891,14 +932,26 @@ struct MeshXml
                 return std::strcmp(type, value) == 0;
             });
             const char* mesh = attribute("mesh");
-            if (body != names.end() && *mesh)
-                table.bodies[static_cast<unsigned>(body - names.begin())] = mesh;
+            const char* file = attribute("file");
+            if (body == names.end() || (*file != 0) == (*mesh != 0))
+                return;
+            const auto typeIndex = static_cast<unsigned>(body - names.begin());
+            if (*file)
+            {
+                table.bodies.erase(typeIndex);
+                table.bodyFiles[typeIndex] = file;
+            }
+            else
+            {
+                table.bodyFiles.erase(typeIndex);
+                table.bodies[typeIndex] = mesh;
+            }
         }
         else if (std::strcmp(name, "Gear") == 0 || std::strcmp(name, "Family") == 0 ||
                  std::strcmp(name, "Rule") == 0)
         {
             Gear entry{};
-            std::istringstream slot(attribute("slot")), item(attribute("item"));
+            std::istringstream item(attribute("item"));
             entry.path = attribute("mesh");
             entry.socket = attribute("socket");
             entry.rigidFallback = attribute("rigidFallback");
@@ -911,8 +964,16 @@ struct MeshXml
             }
             else
             {
-                if (!(slot >> entry.slot) || !(slot >> std::ws).eof() || entry.path.empty())
+                const auto slot = EquipmentFilters::ParseSlot(attribute("slot"));
+                const char* file = attribute("file");
+                if (!slot || (*file && !entry.path.empty()) || (!*file && entry.path.empty()))
                     return;
+                entry.slot = *slot;
+                if (*file)
+                {
+                    entry.path = file;
+                    entry.directFile = true;
+                }
                 if (entry.socket.empty())
                     entry.socket = "-";
                 if (std::strcmp(name, "Family") == 0)
@@ -928,7 +989,14 @@ struct MeshXml
             if (entry.weaponNamePrefix.empty())
                 entry.weaponNamePrefix = attribute("namePrefix");
             const char* lbe = attribute("lbeClass");
-            if (*lbe)
+            if (!ReadNameSelector(attributes, entry.nameField, entry.exactName))
+                return;
+            if (entry.nameField != ItemNameField::None)
+            {
+                if (*attribute("item") || *className || *armour || *lbe || !entry.weaponNamePrefix.empty())
+                    return;
+            }
+            else if (*lbe)
             {
                 if (*attribute("item") || *className || *armour || !entry.weaponNamePrefix.empty())
                     return;
@@ -989,41 +1057,42 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
                       std::unordered_map<std::string, std::string>& materialTextures, EquipmentFilters& filters)
 {
     MeshXml table;
-    if (!ReadMappingXml("TableData\\CharacterMeshes.xml", table))
+    if (!ReadMappingXml("TableData\\CharacterModels.xml", table, MeshXml::Text))
         return;
 
-    MeshXml definitions;
-    definitions.equipmentFile = true;
-    if (ReadMappingXml("TableData\\CharacterEquipment.xml", definitions, MeshXml::Text))
-    {
-        for (auto& pair : definitions.families)
-        {
-            auto& family = pair.second;
-            const auto mesh = table.meshes.find(family.path);
-            if (mesh == table.meshes.end())
-                continue;
-            family.path = mesh->second;
-            families.emplace(pair.first, std::move(family));
-        }
-        filters = std::move(definitions.filters);
-        filters.Compile(families, table.meshes);
-        for (auto& rule : definitions.gear)
-            if (families.count(rule.family))
-                equipment.push_back(std::move(rule));
-    }
+    const auto resolve = [&](Gear& gear) {
+        if (gear.directFile)
+            return true;
+        const auto mesh = table.meshes.find(gear.path);
+        if (mesh == table.meshes.end())
+            return false;
+        gear.path = mesh->second;
+        return true;
+    };
+    for (auto& pair : table.families)
+        if (resolve(pair.second))
+            families.emplace(pair.first, std::move(pair.second));
+    filters = std::move(table.filters);
+    filters.Compile(families, table.meshes);
+    bodies = std::move(table.bodyFiles);
     materialTextures = std::move(table.materialTextures);
     for (const auto& entry : table.bodies)
         if (const auto mesh = table.meshes.find(entry.second); mesh != table.meshes.end())
             bodies[entry.first] = mesh->second;
 
     for (auto& entry : table.gear)
-        if (const auto mesh = table.meshes.find(entry.path); mesh != table.meshes.end())
+        if (!entry.family.empty())
         {
-            entry.path = mesh->second;
+            if (families.count(entry.family))
+                equipment.push_back(std::move(entry));
+        }
+        else if (resolve(entry))
+        {
             const auto old = std::find_if(equipment.begin(), equipment.end(), [&entry](const Gear& other) {
                 return other.family.empty() && other.item == entry.item && other.slot == entry.slot &&
                        other.weaponClass == entry.weaponClass && other.armourClass == entry.armourClass &&
-                       other.lbeClass == entry.lbeClass &&
+                       other.lbeClass == entry.lbeClass && other.nameField == entry.nameField &&
+                       other.exactName == entry.exactName &&
                        _stricmp(other.weaponNamePrefix.c_str(), entry.weaponNamePrefix.c_str()) == 0;
             });
             if (old == equipment.end())
@@ -1388,22 +1457,38 @@ struct Config : RenderSettings
         for (const auto& rule : equipment)
             if (rule.item && !rule.family.empty())
                 addFamily(rule.item, rule.family);
-        // Exact names sit below numeric overrides and above prefix/class rules.
-        // Match every item sharing a name, once during initialization.
-        if (!assignments.names.empty())
+        // Resolve names once at startup. Keep distinct candidates for each slot.
+        for (auto field : {ItemNameField::Long, ItemNameField::Short, ItemNameField::Weapon})
         {
+            const auto group = assignments.names.find(field);
+            std::unordered_map<std::string, std::vector<const Gear*>> named;
+            for (const auto& rule : equipment)
+                if (rule.nameField == field)
+                    named[rule.exactName].push_back(rule.family.empty() ? &rule : &families.at(rule.family));
+            if (named.empty() && group == assignments.names.end())
+                continue;
             for (unsigned id = 1; id < MAXITEMS; ++id)
             {
-                if (Item[id].usItemClass != IC_GUN)
+                const auto& item = Item[id];
+                if (!item.usItemClass || (field == ItemNameField::Weapon && item.usItemClass != IC_GUN))
                     continue;
-                const auto match = assignments.names.find(VisualNameKey(VisualWeaponName(id)));
-                if (match != assignments.names.end())
-                    addFamily(id, match->second);
+                const auto key = field == ItemNameField::Long ? ItemNameKey(item.szLongItemName)
+                               : field == ItemNameField::Short ? ItemNameKey(item.szItemName)
+                               : VisualNameKey(VisualWeaponName(id));
+                if (group != assignments.names.end())
+                {
+                    const auto match = group->second.find(key);
+                    if (match != group->second.end())
+                        addFamily(id, match->second);
+                }
+                if (const auto match = named.find(key); match != named.end())
+                    for (const auto* visual : match->second)
+                        add(id, *visual);
             }
         }
         for (const auto& rule : equipment)
         {
-            if (rule.item)
+            if (rule.item || rule.nameField != ItemNameField::None)
                 continue;
             const Gear& visual = rule.family.empty() ? rule : families.at(rule.family);
             for (unsigned id = 1; id < MAXITEMS; ++id)

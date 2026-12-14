@@ -15,8 +15,7 @@ All paths below start at the checkout root unless marked **data-relative**. In t
 | File under the data root | Responsibility |
 |---|---|
 | [TableData/CharacterAnimations.xml](gamedir/Data-1.13/TableData/CharacterAnimations.xml) | Game state and surface to action file, timing, offsets and set inheritance |
-| [TableData/CharacterMeshes.xml](gamedir/Data-1.13/TableData/CharacterMeshes.xml) | Mesh IDs, body types, shared images and direct item overrides |
-| [TableData/CharacterEquipment.xml](gamedir/Data-1.13/TableData/CharacterEquipment.xml) | Families, class rules, named conditions and visual variants |
+| [TableData/CharacterModels.xml](gamedir/Data-1.13/TableData/CharacterModels.xml) | Bodies, textures, meshes, gear, families, fallback rules, filters and variants |
 | [TableData/CharacterEquipmentAssignments.xml](gamedir/Data-1.13/TableData/CharacterEquipmentAssignments.xml) | Mod-specific item numbers and exact names |
 | [ANIMS/Gltf/CharacterRenderSettings.ini](gamedir/Data-1.13/ANIMS/Gltf/CharacterRenderSettings.ini) | Camera, lighting, stylization, cache and preload |
 | `ANIMS\Gltf\Meshes\` | Skinned body and separate equipment GLBs |
@@ -47,7 +46,7 @@ All paths below start at the checkout root unless marked **data-relative**. In t
 </AnimationSet>
 ```
 
-3. Leave `rifle-standard` and the equipment table intact. The existing `GenericShotgun` family selects `shotgun`. Keep the rifle walk inside `rifle-standard`. A top-level `WALKING` entry without a surface can also match empty hands, injury and water.
+3. Leave `rifle-standard` and the model table intact. The existing `GenericShotgun` family selects `shotgun`. Keep the rifle walk inside `rifle-standard`. A top-level `WALKING` entry without a surface can also match empty hands, injury and water.
 4. Restart. Compare two regular males on the same terrain or change one character's equipment. The shotgun should use the new walk and inherited idle. The generic rifle should retain its original walk. Empty hands should still use the original walking sprite.
 5. To roll back, restore the original self-closing set and restart. To add a dedicated idle later, add a second row in the same set for `STANDING` and `RGMSTANDING`.
 
@@ -80,7 +79,7 @@ Exporter labels vary. Verify the resulting file even when the checkboxes look ri
 1. Fit the mesh to the canonical rest pose. Bind it to the armature. Use vertex groups named after its deform bones. Normalize weights and eliminate unweighted vertices. Keep a clean ground contact at the origin.
 2. Split parts that may be hidden into separately named mesh objects. A material boundary alone cannot hide an object. Assign [material names](#6-bodies-and-materials) deliberately.
 3. Export the selected mesh and rig together with animations disabled. Use Apply Modifiers in the exporter for procedural geometry such as the mirrored half. Check both sides, normals, UVs and weights.
-4. Register the GLB in `CharacterMeshes.xml`. Use a body binding for a character or a family for wearable gear. A vest can use the same shoulder and torso groups as the body. No special group named after the item is required.
+4. Register the GLB in `CharacterModels.xml`. Use a body binding for a character or a family for wearable gear. A vest can use the same shoulder and torso groups as the body. No special group named after the item is required.
 
 ### Action
 
@@ -173,7 +172,9 @@ A surface called `NOTHING` may also cover other hand items. To add an empty-hand
 
 ## 6. Bodies and materials
 
-In `CharacterMeshes.xml`, define each file once and bind it by ID. These existing rows illustrate the syntax. Do not duplicate them.
+For one item, add a single row in `CharacterModels.xml`. The live Red Beret example is `<Gear item="288" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />`. For a shared model, use `file` directly on a `Family` and assign items to its exact ID. Both elements accept numeric slots or `helmet`, `vest`, `legs`, `hand`, `offhand` and `backpack`.
+
+For a body with its own file, use `<Body type="BIGMALE" file="ANIMS\Gltf\Meshes\large male.glb" />`. For reusable mesh IDs, define each file once in `CharacterModels.xml` and bind it by ID. These existing rows illustrate the syntax. Do not duplicate them.
 
 ```xml
 <Mesh id="regular-male" file="ANIMS\Gltf\Meshes\Photobooth_RGM.glb" />
@@ -216,15 +217,10 @@ The three child sets currently inherit `rifle-standard`. The base rules map rifl
 
 ### Add a wearable
 
-The following example assumes a new skinned helmet file. Insert each fragment under the indicated existing root. Family and Gear slots are numeric. Consult [Item Types.h](Tactical/Item%20Types.h) for inventory constants.
+For a new skinned helmet, edit the existing helmet family in `CharacterModels.xml`. This example uses a shared mesh ID. You can also put `file` directly on `Family` and omit the mesh registration. Named and numeric slots are supported. See [Item Types.h](Tactical/Item%20Types.h) for inventory constants.
 
 ```xml
-<!-- CharacterMeshes.xml inside CharacterMeshes -->
 <Mesh id="cloth-cap" file="ANIMS\Gltf\Meshes\cloth cap.glb" />
-```
-
-```xml
-<!-- CharacterEquipment.xml inside CharacterEquipment -->
 <Family id="GenericHelmet" mesh="cloth-cap" slot="0" socket="-" />
 <Rule armourClass="ARMOURCLASS_HELMET" family="GenericHelmet" />
 ```
@@ -234,6 +230,17 @@ This example affects the whole helmet class. For a single item, omit the class r
 - **Weighted** — Omit `socket` or set it to `-`. Export with the rig. The renderer resolves weighted joints by name on the posed body and uses the accessory's inverse bind matrices. Share the same rest pose and units.
 - **Rigid** — Export an unskinned mesh with its offset authored relative to the socket, then set `socket` to the exact body node name. Its local transform is applied with that node's posed world transform.
 - **Body-space fallback** — For a mesh already placed in body rest space, use `socket="-" rigidFallback="DEF-spine.003"` as in the vest. Only when the asset has no skins does JA2 apply the bone's change from rest. A skinned replacement uses weights. A wrong socket or an incompatible skin can invalidate the entire rendered pose.
+
+### Match items by name
+
+Use one selector per row. These alternatives illustrate different scopes. Remove the active numeric Gear for 288 before trying a name override for that item.
+
+```xml
+<Gear szLongItemName="Red Beret" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />
+<Rule szItemName="Beret" family="GenericHelmet" />
+```
+
+The first targets the full name. The second matches every item with the short name Beret, including the green and blue versions. Both fields use the active localized item names. A translated game or another mod can change those names. Choose a numeric ID when several items share both names. To assign a family by name in a mod, put `<Item szLongItemName="Red Beret" />` or `<Item szItemName="Beret" />` inside its `Group` in `CharacterEquipmentAssignments.xml`. These attributes also work on `Gear` and `Rule`, as does `szWeaponName` for guns. Escape an ampersand as `&amp;` in XML.
 
 ### Adapt to another mod
 
@@ -253,10 +260,10 @@ Use commas, including across lines. Exact names ignore outer whitespace and ASCI
 
 **Priority within a slot** runs from highest to lowest.
 
-1. Direct item binding in CharacterMeshes.xml, for example `<Gear item="1001" slot="5" mesh="ak47" animationSet="ak" />`.
+1. Direct item binding in CharacterModels.xml, for example `<Gear item="1001" slot="5" mesh="ak47" animationSet="ak" />`.
 2. Inline `VisualFamily` in Items.xml.
 3. Assignment by numeric ID, then an item-specific family `Rule`.
-4. Exact assigned `szWeaponName` for a gun item.
+4. Exact `szLongItemName`, then `szItemName`, then `szWeaponName` for a gun. Within a field, assignments from the mod table precede model rows in file order.
 5. Longest matching case-insensitive `namePrefix` (alias `weaponNamePrefix`). This uses the short game field, limited to 20 bytes in this build. Avoid broad prefixes.
 6. Matching class rule.
 
@@ -264,7 +271,7 @@ The first candidate with a loadable mesh wins per slot. This does not guarantee 
 
 ## 8. Filters and variants
 
-Put these elements directly inside `CharacterEquipment`. This illustrative rule hides the entire `tshirt` node when the vest and one of two hand families are present. Only enable it if the vest covers the hidden geometry.
+Put these elements directly inside `CharacterModels`. This illustrative rule hides the entire `tshirt` node when the vest and one of two hand families are present. Only enable it if the vest covers the hidden geometry.
 
 ```xml
 <Filter name="WearingVest">
@@ -284,7 +291,7 @@ Put these elements directly inside `CharacterEquipment`. This illustrative rule 
 
 Filters see the original resolved equipment before any changes. Adjacent children of `Filter` imply AND. Use `AND`, `OR` and single-child `NOT`. A `FilterRef` may refer to a definition later in the same file. Unknown families, invalid references, cycles and invalid slot combinations disable the affected variant, including inside `NOT`. Keep names unique.
 
-The optional `EquipmentFamily` slot may be numeric or `helmet` (0), `vest` (1), `legs` (2), `hand` (5), `offhand` (6) or `backpack` (12). Omitting it tests the family's configured slot. A variant requires its target family to be equipped. The first valid matching variant per family wins. Put specific conditions first.
+The optional `EquipmentFamily` slot may be numeric or `helmet` (0), `vest` (1), `legs` (2), `hand` (5), `offhand` (6) or `backpack` (11). Omitting it tests the family's configured slot. A variant requires its target family to be equipped. The first valid matching variant per family wins. Put specific conditions first.
 
 | Optional variant attribute | Effect |
 |---|---|
@@ -410,7 +417,7 @@ Work from the narrowest failing case. Keep one known-good action unchanged as a 
 Quick syntax check from the checkout root in PowerShell. This only tests well-formed XML.
 
 ```powershell
-foreach ($name in 'CharacterAnimations','CharacterMeshes','CharacterEquipment','CharacterEquipmentAssignments') {
+foreach ($name in 'CharacterAnimations','CharacterModels','CharacterEquipmentAssignments') {
     $file = "gamedir\Data-1.13\TableData\$name.xml"
     $xml = [xml](Get-Content -Raw -Encoding UTF8 -ErrorAction Stop $file)
     "$name -> $($xml.DocumentElement.Name)"
@@ -435,7 +442,7 @@ For debugging, break in [GltfSoldier.cpp](TileEngine/GltfSoldier.cpp) and follow
 
 ### Before handing off a pack
 
-- [ ] Include the compatible executable or branch revision, data profile name, all four character XML files, CharacterRenderSettings.ini, referenced GLBs, external images and any external binary buffers. Preserve relative paths. Verify the actual archive or clean checkout, since local assets can be untracked or ignored.
+- [ ] Include the compatible executable or branch revision, data profile name, CharacterModels.xml, CharacterAnimations.xml, any custom CharacterEquipmentAssignments.xml, CharacterRenderSettings.ini, referenced GLBs, external images and any external binary buffers. Preserve relative paths. Verify the actual archive or clean checkout, since local assets can be untracked or ignored.
 - [ ] Supply the editable Blender rig, actions, linked textures, export preset and Blender version separately for artists. Record any custom bones, nonstandard offsets and intentionally shared actions.
 - [ ] Parse the XML and run the rig check. Test a new game or sector entry and a save load. Check all eight facings, starts, stops, turns, idle transitions, gear swaps and two different profile palettes.
 - [ ] Check an unmapped action, empty hands, a different body, injury, water, roof level and partial occlusion. Record which cases intentionally use original sprites.

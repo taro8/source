@@ -24,3 +24,5 @@ gamedir/Data-1.13/*
 # Ignore everything inside ANIMS, except Gltf
 gamedir/Data-1.13/ANIMS/*
 !gamedir/Data-1.13/ANIMS/Gltf/
+gamedir/Data-1.13/Ja2_Options.INI
+gamedir/Ja2.ini
