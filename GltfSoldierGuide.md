@@ -347,12 +347,21 @@ SHADING_BLEND = 0.5
 - **Camera** uses orthographic projection. In `[Camera]` increase `SCALE` to zoom in. For 5% larger characters try 30.08955 instead of 28.656716. `NORTH_YAW`, `ELEVATION` and `DIRECTION_STEP` are degrees. The Photobooth reference uses Blender X rotation 60° and orthographic scale 6.7. JA2 uses 30° elevation above the ground. Positive `OFFSET_X` goes right and positive `OFFSET_Y` goes down in native screen pixels.
 - **Alignment** starts with the model origin and feet. Check four opposite-facing pairs. A constant screen displacement suggests a camera anchor issue. A displacement that turns with the actor suggests the pose origin or `forward` and `right` on that clip. These offsets move body and shadow together. The existing idle has `forward="-2.2"` and the walk has no offset. Check the first step before changing every action. Oversized poses can clip against the 256 × 256 native render area.
 
+### Equipment lighting
+
+Set `[Equipment Lighting] ENABLED = TRUE` to tune all equipped meshes independently, including variant extras. Clothing exported as part of the body GLB still uses the body settings. Older INIs without this section keep the original shared lighting.
+
+1. To check a palette, set `LIGHTING_STRENGTH = 0` and keep `[Equipment Color]` neutral (exposure 0, contrast, gamma and saturation 1). The material is unlit. JA2 still applies texture or material tint, 16-bit color conversion, pixelation and outlines. Compare interior pixels against an unlit Blender view.
+2. Raise `LIGHTING_STRENGTH` toward 1 to restore shading. The supplied 0.65 mixes 65% of the equipment lighting with 35% unlit color in linear space. Adjust `[Equipment Tone]` and the equipment `AMBIENT` and `SHADOW_STRENGTH` controls as for the body.
+3. `SELF_SHADOW_STRENGTH` controls direct sun blocked on gear. The body uses `[Self Shadows] STRENGTH`. Both share the master self-shadow switch, map, light directions and shading steps. Even unlit gear casts shadows. Ground shadows are independent.
+4. Save the INI with live reload active to refresh cached sprites. Toggle `[Equipment Lighting] ENABLED` to compare against the original shared settings.
+
 ### Light and color
 
 1. **[Lights]** lists `LIGHT_1` through `LIGHT_32` in order. Each value gives Blender XYZ Euler angles in degrees and a positive strength. The first active light supplies the sun direction for both shadow passes. Later lights remain unshadowed. Keep the sun above the ground. Export mesh normals for lighting.
 2. **[Lighting]** adds `AMBIENT` to the linear brightness after the tone curve and shadow strength. It leaves the curve input unchanged. Start at 0.05 for a subtle lift. A value of 1 adds a full unit of brightness and can wash out highlights. `SHADOW_STRENGTH` controls how far the darker values lie below the midtone. Zero lifts them to the midpoint, 1 preserves them and 2 deepens them. `SHADING_STEPS` at 0 leaves the lighting smooth. Choose 2–64 levels and use `SHADING_BLEND` from 0 to 1 to blend toward fully stepped shading.
 3. **[Tone]** maps light to linear brightness. The seven keys run from `TONE_BLACK` through `TONE_SHADOW`, `TONE_DARK`, `TONE_MIDTONE`, `TONE_LIGHT` and `TONE_HIGHLIGHT` to `TONE_WHITE`. The renderer compresses the directional light sum L (excluding ambient) to `L / (1 + L)` and spaces the points evenly along that range. At L = 1 the midpoint applies. Keep multipliers ascending for a natural progression. The game builds a lookup table once when loading.
-4. **[Color]** adjusts the finished character and gear before pixelation and outlining. `EXPOSURE` uses stops, with 0 neutral. `CONTRAST` pivots around middle gray. Higher `GAMMA` lifts midtones. `SATURATION` at 0 removes color. All three default to 1. These adjustments leave terrain alone.
+4. **[Color]** grades the body before pixelation and outlining. Gear shares this grade when separate equipment lighting is disabled. `EXPOSURE` uses stops, with 0 neutral. `CONTRAST` pivots around middle gray. Higher `GAMMA` lifts midtones. `SATURATION` at 0 removes color. All three default to 1. These adjustments leave terrain alone.
 5. **[Appearance]** controls `SKIN_BRIGHTNESS` in linear light, `PIXEL_SIZE` from 1 to 256 including decimals such as 1.2, `OUTLINE_WIDTH` in native pixels and `OUTLINE_STRENGTH` from 0 to 1. Set width or strength to 0 to disable outlines. **[Material Colors]** entries `COLOR_1` through `COLOR_128` take an exact untextured material name and three 0–255 sRGB bytes. Quote names containing spaces.
 
 ### Two separate shadows

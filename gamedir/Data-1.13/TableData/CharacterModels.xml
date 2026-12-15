@@ -54,6 +54,7 @@
     Direct Gear bypasses family filters and the family's animation set.
   -->
   <Gear item="288" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />
+  <Gear item="161" slot="vest" file="ANIMS\Gltf\Meshes\vest flak.glb" />
 
   <!-- ASSIGN BY NAME
     Choose ONE selector per Gear or Rule. Use a numeric item for a specific

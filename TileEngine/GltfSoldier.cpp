@@ -1119,7 +1119,7 @@ struct SpriteLighting
     std::array<XMFLOAT2, 1025> curve{};
     std::array<float, 256> channel{};
 
-    void Build(const std::array<float, 7>& points, float exposure, float contrast, float gamma)
+    void Build(const std::array<float, 7>& points, float exposure, float contrast, float gamma, float strength = 1.f)
     {
         for (size_t i = 0; i < curve.size(); ++i)
         {
@@ -1133,6 +1133,9 @@ struct SpriteLighting
                 light = (std::max)(0.f, points[3] + shadowStrength * (light - points[3]));
             // Add fill in linear light without shifting which tone points are sampled.
             light += ambient;
+            // Blend with unlit material color in linear space once per lookup entry.
+            if (strength != 1.f)
+                light = (1.f - strength) + strength * light;
             curve[i] = {light, std::pow(light, 1.f / 2.2f)};
         }
         grade = exposure != 0 || contrast != 1 || gamma != 1 || saturation != 1;
@@ -1158,7 +1161,8 @@ constexpr auto renderOverride = "ANIMS\\Gltf\\CharacterRenderSettings.Override";
 // distinguish a malformed value from an intentionally omitted optional setting.
 struct RenderSettings
 {
-    SpriteLighting lighting;
+    SpriteLighting lighting, equipmentLighting;
+    bool separateEquipment = false;
     bool liveReload = false;
     std::chrono::milliseconds reloadInterval{500};
     std::set<std::string> scalarKeys;
@@ -1236,7 +1240,8 @@ struct RenderSettings
         lighting.blend = read("Lighting", "SHADING_BLEND", 0.5f, 0, 1);
         lighting.saturation = read("Color", "SATURATION", 1.f, 0, 4);
         const float strength = read("Self Shadows", "STRENGTH", 0.85f, 0, 1);
-        lighting.occlusion = flag("Self Shadows", "ENABLED", false) ? strength : 0.f;
+        const bool selfShadows = flag("Self Shadows", "ENABLED", false);
+        lighting.occlusion = selfShadows ? strength : 0.f;
         lighting.softness = read("Self Shadows", "SHADOW_SOFTNESS", 0.5f, 0, 1);
         lighting.mapSize = read("Self Shadows", "MAP_SIZE", 128, 32, imageSize);
         lighting.bias = read("Self Shadows", "BIAS", 1.25f, 0, 8);
@@ -1248,6 +1253,27 @@ struct RenderSettings
             points[i] = read("Tone", keys[i], points[i], 0, 32);
         lighting.Build(points, read("Color", "EXPOSURE", 0.f, -5, 5),
                        read("Color", "CONTRAST", 1.f, 0, 4), read("Color", "GAMMA", 1.f, 0.1f, 4));
+
+        separateEquipment = flag("Equipment Lighting", "ENABLED", false);
+        auto& gear = equipmentLighting;
+        // The shadow map and its projection/filtering are shared across the whole pose.
+        gear.mapSize = lighting.mapSize;
+        gear.bias = lighting.bias;
+        gear.softness = lighting.softness;
+        gear.steps = lighting.steps;
+        gear.blend = lighting.blend;
+        const float amount = read("Equipment Lighting", "LIGHTING_STRENGTH", 0.65f, 0, 1);
+        gear.ambient = read("Equipment Lighting", "AMBIENT", 0.15f, 0, 10);
+        gear.shadowStrength = read("Equipment Lighting", "SHADOW_STRENGTH", 0.8f, 0, 2);
+        const float blocked = read("Equipment Lighting", "SELF_SHADOW_STRENGTH", 0.75f, 0, 1);
+        gear.occlusion = separateEquipment && selfShadows && amount > 0 ? blocked : 0.f;
+        gear.saturation = read("Equipment Color", "SATURATION", 1.f, 0, 4);
+        std::array<float, 7> gearPoints{0.15f, 0.30f, 0.50f, 0.80f, 1.f, 1.25f, 1.50f};
+        for (size_t i = 0; i < gearPoints.size(); ++i)
+            gearPoints[i] = read("Equipment Tone", keys[i], gearPoints[i], 0, 32);
+        gear.Build(gearPoints, read("Equipment Color", "EXPOSURE", 0.f, -5, 5),
+                   read("Equipment Color", "CONTRAST", 1.f, 0, 4),
+                   read("Equipment Color", "GAMMA", 1.f, 0.1f, 4), amount);
 
         const auto entries = [&](const char* section, const char* prefix, int count, auto parse) {
             for (int i = 1; i <= count; ++i)
@@ -1862,6 +1888,7 @@ struct Pixel
 {
     float depth = -std::numeric_limits<float>::infinity();
     UINT16 color = 0;
+    bool equipment = false; // Only the visible surface determines color grading.
 };
 
 struct Image
@@ -2357,7 +2384,7 @@ struct TriangleLight
         const auto& q = contributions[indices[1]];
         const auto& r = contributions[indices[2]];
         float direct = a * p.x + b * q.x + c * r.x;
-        if (projected && direct > 0)
+        if (projected && direct > 0 && settings.occlusion > 0)
             direct *= 1.f - settings.occlusion * sun.Blocked(settings, projected, indices, a, b, c);
         return settings.Evaluate(direct + a * p.y + b * q.y + c * r.y);
     }
@@ -2365,7 +2392,7 @@ struct TriangleLight
 
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                     const XMFLOAT3& c, UINT16 color, const Rgb* colors, const PaletteRamp* paletteRamp,
-                    const TriangleTexture* texture, const TriangleLight* lighting)
+                    const TriangleTexture* texture, const TriangleLight* lighting, bool equipment)
 {
     VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
             const float z = a.z * wa + b.z * wb + c.z * wc;
@@ -2395,7 +2422,7 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                 }
                 shaded = paletteRamp ? (*paletteRamp)[Brightness(interpolated)] : PackColor(interpolated);
             }
-            pixel = {z, shaded};
+            pixel = {z, shaded, equipment};
             image.left = (std::min)(image.left, x);
             image.top = (std::min)(image.top, y);
             image.right = (std::max)(image.right, x + 1);
@@ -2455,6 +2482,7 @@ struct PosedPart
     float alphaCutoff = 0;
     UINT16 color = 0;
     bool pants = false;
+    bool equipment = false;
 };
 
 struct PosedFrame
@@ -2529,6 +2557,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                 positions->count > 65536)
                 return false;
             auto& part = frame.parts.emplace_back();
+            part.equipment = bodyColors == nullptr;
             auto& vertices = part.positions;
             vertices.resize(positions->count);
             const auto* normals = config.lights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
@@ -2780,13 +2809,16 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     return true;
 }
 
-void GradeSprite(Image& image, const SpriteLighting& settings)
+void GradeSprite(Image& image, const RenderSettings& config)
 {
     for (int y = image.top; y < image.bottom; ++y)
         for (int x = image.left; x < image.right; ++x)
         {
             auto& pixel = image.pixels[y * imageSize + x];
             if (!std::isfinite(pixel.depth))
+                continue;
+            const auto& settings = pixel.equipment ? config.equipmentLighting : config.lighting;
+            if (!settings.grade)
                 continue;
             const auto rgb = GetRGBColor(pixel.color);
             Rgb color{settings.channel[SGPGetRValue(rgb)], settings.channel[SGPGetGValue(rgb)],
@@ -2811,7 +2843,7 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
         XMStoreFloat3(&light.towardLight, XMVector3TransformNormal(XMLoadFloat3(&light.towardLight), lightView));
 
     const XMFLOAT3* projected = nullptr;
-    if (config.lighting.occlusion > 0 && !viewLights.empty())
+    if ((config.lighting.occlusion > 0 || config.equipmentLighting.occlusion > 0) && !viewLights.empty())
     {
         const auto sun = XMVector3TransformNormal(XMLoadFloat3(&viewLights.front().towardLight),
                                                   XMMatrixTranspose(rotation));
@@ -2832,6 +2864,8 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
     for (const auto& part : frame.parts)
     {
         const auto* texture = part.texture;
+        const bool equipment = config.separateEquipment && part.equipment;
+        const auto& settings = equipment ? config.equipmentLighting : config.lighting;
         const auto* paletteRamp = part.pants ? &*frame.pantsRamp : nullptr;
         std::vector<XMFLOAT3> vertices(part.positions.size());
         std::vector<XMFLOAT3> shadowVertices(projectShadow ? vertices.size() : 0);
@@ -2882,10 +2916,10 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
                 for (size_t corner = 0; corner < 3; ++corner)
                     colors[corner] = vertexColors[triangle[corner]];
             const auto mapped = MapTexture(part, triangle);
-            const TriangleLight light{config.lighting, sunDepth, projected, contributions.data(), triangle};
+            const TriangleLight light{settings, sunDepth, projected, contributions.data(), triangle};
             RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
                            part.color, vertexColors.empty() ? nullptr : colors, paletteRamp,
-                           texture ? &mapped : nullptr, contributions.empty() ? nullptr : &light);
+                           texture ? &mapped : nullptr, contributions.empty() ? nullptr : &light, equipment);
             if (projectShadow)
                 RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
                              shadowVertices[triangle[2]], texture ? &mapped : nullptr);
@@ -2987,8 +3021,8 @@ class FacingRenderer
         if (!DrawFacing(image, shadows ? &shadow : nullptr, frame, config, key.direction, sunDepth) ||
             image.left >= image.right)
             return nullptr;
-        if (config.lighting.grade)
-            GradeSprite(image, config.lighting);
+        if (config.lighting.grade || (config.separateEquipment && config.equipmentLighting.grade))
+            GradeSprite(image, config);
         if (config.pixelSize > 1)
             Pixelate(image, config.pixelSize);
         if (config.outlineWidth > 0 && config.outlineStrength > 0)
