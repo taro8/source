@@ -3053,17 +3053,17 @@ BOOLEAN EnterSector( INT16 sSectorX, INT16 sSectorY, INT8 bSectorZ )
 		}
 	}
 
-	RemoveLoadingScreenProgressBar( );
-	//RemoveProgressBar( 0 );
-
 	if ( gfEnterTacticalPlacementGUI )
 	{
+		RemoveLoadingScreenProgressBar( );
 		SetPendingNewScreen( GAME_SCREEN );
 		InitTacticalPlacementGUI( );
 	}
 	else
 	{
+		// Sprite preparation uses the loading screen for its final status.
 		PrepareLoadedSector( );
+		RemoveLoadingScreenProgressBar( );
 	}
 
 	//	UnPauseGame( );

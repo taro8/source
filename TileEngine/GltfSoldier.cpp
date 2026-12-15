@@ -30,6 +30,7 @@
 #pragma pop_macro("CINTERFACE")
 
 #include "GltfSoldier.h"
+#include "Animated ProgressBar.h"
 #include "INIReader.h"
 #include "ItemVisualFamily.h"
 #include "Animation Control.h"
@@ -1228,10 +1229,11 @@ struct RenderSettings
     float offsetY = 0;
     float pixelSize = 1.f;
     std::chrono::milliseconds preloadBudget{500};
+    bool waitForMovement = true;
     bool renderAllDirections = true;
     bool backgroundMovement = true;
     bool asyncRendering = true;
-    unsigned renderWorkers = 2;
+    unsigned renderWorkers = 2, preloadWorkers = 2;
     size_t spriteCacheBytes = 32 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
     float outlineWidth = 1.f;
@@ -1302,9 +1304,11 @@ struct RenderSettings
         shadowOpacity = read("Ground Shadow", "OPACITY", 0.f, 0, 1);
         spriteCacheBytes = size_t(read("Performance", "SPRITE_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
         preloadBudget = std::chrono::milliseconds(read("Performance", "PRELOAD_BUDGET_MS", 500, 0, INT_MAX));
+        waitForMovement = flag("Performance", "WAIT_FOR_PLAYER_MOVEMENT", true);
         renderAllDirections = flag("Performance", "RENDER_ALL_DIRECTIONS", true);
         asyncRendering = flag("Performance", "ASYNC_RENDERING", true);
         renderWorkers = read("Performance", "RENDER_WORKERS", 2, 1, 4);
+        preloadWorkers = read("Performance", "PRELOAD_WORKERS", renderWorkers, 1, 4);
         backgroundMovement = flag("Performance", "BACKGROUND_MOVEMENT", true);
 
         lighting.ambient = read("Lighting", "AMBIENT", 0.f, 0, 10);
@@ -2130,7 +2134,7 @@ void Pixelate(Image& image, float size)
             const auto& col = columns[x];
             const auto& span = rows[y];
             for (int row = span.first; row < span.end; ++row)
-                std::fill_n(image.pixels.begin() + row * imageSize + col.first, col.end - col.first, pixel);
+                std::fill_n(image.pixels.data() + row * imageSize + col.first, col.end - col.first, pixel);
             if (std::isfinite(pixel.depth))
             {
                 image.left = (std::min)(image.left, col.first);
@@ -2149,7 +2153,7 @@ struct ShadowMask
     void Clear()
     {
         for (int y = top; y < bottom; ++y)
-            std::fill_n(pixels.begin() + y * imageSize + left, right - left, 0);
+            std::fill_n(pixels.data() + y * imageSize + left, right - left, 0);
         left = top = imageSize;
         right = bottom = 0;
     }
@@ -2341,7 +2345,7 @@ public:
         // Reserve at most a quarter for protected bases. Ordinary warmup never evicts.
         if (key.base && baseBytes + bytes > budget / 4)
             return nullptr;
-        if (speculative && !key.base && used + bytes > budget)
+        if (speculative && used + bytes > budget)
             return nullptr;
         if (bytes > budget - baseBytes)
             return &uncached.emplace(std::move(sprite));
@@ -2518,52 +2522,76 @@ void ApplyOutline(Image& image, int width, const std::array<UINT8, 256>& fullRam
         }
 }
 
-float Edge(const XMFLOAT3& a, const XMFLOAT3& b, float x, float y)
+// Screen coordinates are clipped before conversion to avoid overflowing
+// integer bounds on off-screen geometry. Include exact half-pixel ties.
+struct PixelRange
 {
-    return (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
-}
+    int first, end;
+
+    PixelRange(float a, float b, float c, int limit)
+    {
+        float low = a < b ? a : b;
+        float high = a > b ? a : b;
+        if (c < low) low = c;
+        if (c > high) high = c;
+        first = low <= 0.5f ? 0 : low > limit ? limit : static_cast<int>(low);
+        if (first < limit && first + 0.5f < low)
+            ++first;
+        end = high >= limit ? limit : high < 0.5f ? 0 : static_cast<int>(high + 0.5f);
+    }
+};
 
 template<class Visit>
 void VisitTrianglePixels(const XMFLOAT3& a, const XMFLOAT3& b, const XMFLOAT3& c, Visit visit, int limit = imageSize)
 {
-    const float area = Edge(a, b, c.x, c.y);
-    if (!std::isfinite(area) || std::abs(area) < 0.001f)
+    const float area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (!std::isfinite(area) || (area > -0.001f && area < 0.001f))
         return;
-    const auto bound = [limit](float coordinate) {
-        return static_cast<int>(std::clamp(coordinate, 0.f, static_cast<float>(limit)));
-    };
-    const int left = bound(std::floor((std::min)({a.x, b.x, c.x})));
-    const int right = bound(std::ceil((std::max)({a.x, b.x, c.x})));
-    const int top = bound(std::floor((std::min)({a.y, b.y, c.y})));
-    const int bottom = bound(std::ceil((std::max)({a.y, b.y, c.y})));
-    for (int y = top; y < bottom; ++y)
-        for (int x = left; x < right; ++x)
+    const PixelRange xs(a.x, b.x, c.x, limit);
+    if (xs.first >= xs.end)
+        return;
+    const PixelRange ys(a.y, b.y, c.y, limit);
+    if (ys.first >= ys.end)
+        return;
+
+    const float dxBC = c.x - b.x, dyBC = c.y - b.y;
+    const float dxCA = a.x - c.x, dyCA = a.y - c.y;
+    for (int y = ys.first; y < ys.end; ++y)
+    {
+        const float rowBC = dxBC * (y + 0.5f - b.y);
+        const float rowCA = dxCA * (y + 0.5f - c.y);
+        for (int x = xs.first; x < xs.end; ++x)
         {
-            const float wa = Edge(b, c, x + 0.5f, y + 0.5f) / area;
-            const float wb = Edge(c, a, x + 0.5f, y + 0.5f) / area;
+            const float wa = (rowBC - dyBC * (x + 0.5f - b.x)) / area;
+            const float wb = (rowCA - dyCA * (x + 0.5f - c.x)) / area;
             const float wc = 1.f - wa - wb;
             if (wa >= 0 && wb >= 0 && wc >= 0)
                 visit(x, y, wa, wb, wc);
         }
+    }
 }
 
 struct TriangleTexture
 {
     const Texture* image = nullptr;
     const cgltf_sampler* sampler = nullptr;
-    XMFLOAT2 uv[3]{};
+    const XMFLOAT2* uv = nullptr;
     float alphaCutoff = 0.f;
-    float alpha[3]{1.f, 1.f, 1.f};
+    const float* alpha = nullptr;
+    const size_t* indices = nullptr;
 
     const Texel& Sample(float a, float b, float c) const
     {
-        return image->Sample(a * uv[0].x + b * uv[1].x + c * uv[2].x,
-                             a * uv[0].y + b * uv[1].y + c * uv[2].y, sampler);
+        const auto& p = uv[indices[0]];
+        const auto& q = uv[indices[1]];
+        const auto& r = uv[indices[2]];
+        return image->Sample(a * p.x + b * q.x + c * r.x, a * p.y + b * q.y + c * r.y, sampler);
     }
 
     bool Covers(const Texel& texel, float a, float b, float c) const
     {
-        return texel[3] / 255.f * (a * alpha[0] + b * alpha[1] + c * alpha[2]) >= alphaCutoff;
+        return alphaCutoff <= 0.f || texel[3] / 255.f *
+            (a * alpha[indices[0]] + b * alpha[indices[1]] + c * alpha[indices[2]]) >= alphaCutoff;
     }
 };
 
@@ -2633,7 +2661,7 @@ struct TriangleLight
 };
 
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
-                    const XMFLOAT3& c, UINT16 color, const Rgb* colors, const PaletteRamp* paletteRamp,
+                    const XMFLOAT3& c, UINT16 color, const Rgb* colors, const size_t* indices, const PaletteRamp* paletteRamp,
                     const TriangleTexture* texture, const TriangleLight* lighting, bool equipment, unsigned slot)
 {
     VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
@@ -2652,8 +2680,8 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
             {
                 Rgb interpolated{};
                 for (size_t component = 0; component < interpolated.size(); ++component)
-                    interpolated[component] = wa * colors[0][component] + wb * colors[1][component] +
-                                              wc * colors[2][component];
+                    interpolated[component] = wa * colors[indices[0]][component] + wb * colors[indices[1]][component] +
+                                              wc * colors[indices[2]][component];
                 if (lighting)
                 {
                     const auto light = lighting->Sample(wa, wb, wc);
@@ -2820,7 +2848,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                 if (!cgltf_accessor_read_float(positions, v, position, 3))
                     return false;
                 const auto point = XMVectorSet(position[0], position[1], position[2], 1.f);
-                auto result = XMVector3TransformCoord(point, rigidTransform);
+                auto result = node.skin ? XMVectorZero() : XMVector3TransformCoord(point, rigidTransform);
                 XMVECTOR normal = XMVectorZero();
                 XMVECTOR skinnedNormal = XMVectorZero();
                 if (normals)
@@ -2837,7 +2865,6 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                     if (!cgltf_accessor_read_float(weights, v, weight, 4) ||
                         !cgltf_accessor_read_uint(jointIndices, v, joint, 4))
                         return false;
-                    result = XMVectorZero();
                     float total = 0;
                     for (size_t influence = 0; influence < 4; ++influence)
                     {
@@ -2989,21 +3016,10 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
     return hasMesh;
 }
 
-TriangleTexture MapTexture(const PosedPart& part, const size_t* triangle)
+// Only fetch UVs and vertex colors once a triangle reaches a visible pixel.
+TriangleTexture MapTexture(const PosedPart& part)
 {
-    TriangleTexture mapped;
-    if (part.texture)
-    {
-        mapped.image = part.texture;
-        mapped.sampler = part.sampler;
-        mapped.alphaCutoff = part.alphaCutoff;
-        for (size_t corner = 0; corner < 3; ++corner)
-        {
-            mapped.uv[corner] = part.uvs[triangle[corner]];
-            mapped.alpha[corner] = part.alphas[triangle[corner]];
-        }
-    }
-    return mapped;
+    return {part.texture, part.sampler, part.uvs.data(), part.alphaCutoff, part.alphas.data()};
 }
 
 bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, int size)
@@ -3011,28 +3027,48 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     const auto up = std::abs(XMVectorGetY(towardSun)) > 0.95f ? XMVectorSet(1, 0, 0, 0) : XMVectorSet(0, 1, 0, 0);
     const auto basis = XMMatrixLookToLH(XMVectorZero(), towardSun, up);
     // Fit the whole pose, including held gear, independently of screen zoom.
-    XMVECTOR low = XMVectorReplicate(FLT_MAX), high = XMVectorReplicate(-FLT_MAX);
-    map.projected.clear();
+    XMFLOAT3X3 sunView;
+    XMStoreFloat3x3(&sunView, basis);
+    XMFLOAT3 origin(FLT_MAX, FLT_MAX, FLT_MAX);
+    float maxX = -FLT_MAX, maxY = -FLT_MAX;
+    size_t vertexCount = 0;
     for (const auto& part : frame.parts)
-        for (const auto& position : part.positions)
+        vertexCount += part.positions.size();
+    map.projected.resize(vertexCount);
+    auto* out = map.projected.data();
+    for (const auto& part : frame.parts)
+    {
+        const auto* positions = part.positions.data();
+        const size_t count = part.positions.size();
+        for (size_t i = 0; i < count; ++i)
         {
-            const auto point = XMVector3TransformNormal(XMLoadFloat3(&position), basis);
-            if (XMVector3IsNaN(point) || XMVector3IsInfinite(point))
+            const auto& p = positions[i];
+            const float x = p.z*sunView._31 + p.y*sunView._21 + p.x*sunView._11;
+            const float y = p.z*sunView._32 + p.y*sunView._22 + p.x*sunView._12;
+            const float z = p.z*sunView._33 + p.y*sunView._23 + p.x*sunView._13;
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
                 return false;
-            low = XMVectorMin(low, point);
-            high = XMVectorMax(high, point);
-            XMStoreFloat3(&map.projected.emplace_back(), point);
+            if (x < origin.x) origin.x = x;
+            if (y < origin.y) origin.y = y;
+            if (z < origin.z) origin.z = z;
+            if (x > maxX) maxX = x;
+            if (y > maxY) maxY = y;
+            out->x = x;
+            out->y = y;
+            out->z = z;
+            ++out;
         }
-    const auto span = XMVectorSubtract(high, low);
-    const float extent = (std::max)(XMVectorGetX(span), XMVectorGetY(span));
+    }
+    const float extent = (std::max)(maxX - origin.x, maxY - origin.y);
     if (extent <= 1.e-6f || !std::isfinite(extent))
         return false;
     const float scale = (size - 4.f) / extent;
-    for (auto& point : map.projected)
+    for (auto* p = map.projected.data(); p != out; ++p)
     {
-        point.x = 2.f + (point.x - XMVectorGetX(low)) * scale;
-        point.y = 2.f + (point.y - XMVectorGetY(low)) * scale;
-        point.z = (point.z - XMVectorGetZ(low)) * scale;
+        auto& point = *p;
+        point.x = 2.f + (point.x - origin.x) * scale;
+        point.y = 2.f + (point.y - origin.y) * scale;
+        point.z = (point.z - origin.z) * scale;
         if (!std::isfinite(point.z))
             return false;
     }
@@ -3040,18 +3076,22 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     const auto* points = map.projected.data();
     for (const auto& part : frame.parts)
     {
-        for (size_t t = 0; t < part.indices.size(); t += 3)
+        const bool masked = part.texture && part.alphaCutoff > 0;
+        auto texture = MapTexture(part);
+        const auto* indices = part.indices.data();
+        const auto count = part.indices.size();
+        auto* depth = map.depth.data();
+        for (size_t t = 0; t < count; t += 3)
         {
-            const auto* tri = part.indices.data() + t;
+            const auto* tri = indices + t;
             const auto& a = points[tri[0]];
             const auto& b = points[tri[1]];
             const auto& c = points[tri[2]];
-            const bool masked = part.texture && part.alphaCutoff > 0;
-            const auto texture = masked ? MapTexture(part, tri) : TriangleTexture{};
+            texture.indices = tri;
             VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
                 if (masked && !texture.Covers(texture.Sample(wa, wb, wc), wa, wb, wc))
                     return;
-                float& z = map.depth[y * size + x];
+                float& z = depth[y * size + x];
                 z = (std::max)(z, wa * a.z + wb * b.z + wc * c.z);
             }, size);
         }
@@ -3099,6 +3139,10 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
     for (auto& light : viewLights)
         XMStoreFloat3(&light.towardLight, XMVector3TransformNormal(XMLoadFloat3(&light.towardLight), lightView));
 
+    // In unoptimized builds, avoid the load/splat/store calls per vertex.
+    // Keep XMVector3TransformNormal's Z, Y, X accumulation order.
+    XMFLOAT3X3 view;
+    XMStoreFloat3x3(&view, rotation);
     const XMFLOAT3* projected = nullptr;
     if ((config.lighting.occlusion > 0 || config.equipmentLighting.occlusion > 0) && !viewLights.empty())
     {
@@ -3124,34 +3168,50 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
         const bool equipment = config.separateEquipment && part.equipment;
         const auto& settings = equipment ? config.equipmentLighting : config.lighting;
         const auto* paletteRamp = part.pants ? &*frame.pantsRamp : nullptr;
-        std::vector<XMFLOAT3> vertices(part.positions.size());
-        std::vector<XMFLOAT3> shadowVertices(projectShadow ? vertices.size() : 0);
-        const auto& vertexColors = part.colors;
-        std::vector<XMFLOAT2> contributions(!part.normals.empty()
-            ? vertices.size() : 0, XMFLOAT2{0, 0});
-        for (size_t v = 0; v < vertices.size(); ++v)
+        const size_t count = part.positions.size();
+        const auto* positions = part.positions.data();
+        const auto* normals = part.normals.empty() ? nullptr : part.normals.data();
+        std::vector<XMFLOAT3> screen(count), ground(projectShadow ? count : 0);
+        std::vector<XMFLOAT2> factors(normals ? count : 0, XMFLOAT2{0, 0});
+        auto* vertices = screen.data();
+        auto* shadowVertices = ground.data();
+        auto* contributions = normals ? factors.data() : nullptr;
+        const auto* lights = viewLights.data();
+        const auto lightCount = viewLights.size();
+        for (size_t v = 0; v < count; ++v)
         {
-            if (!part.normals.empty())
+            if (normals)
             {
-                const auto skinnedNormal = XMLoadFloat3(&part.normals[v]);
-                const float lengthSquared = XMVectorGetX(XMVector3LengthSq(skinnedNormal));
+                const auto& n = normals[v];
+                const float lengthSquared = n.x*n.x + n.y*n.y + n.z*n.z;
                 if (std::isfinite(lengthSquared) && lengthSquared > 1.e-8f)
                 {
-                    const auto viewNormal = XMVector3Normalize(XMVector3TransformNormal(skinnedNormal, rotation));
-                    for (size_t i = 0; i < viewLights.size(); ++i)
+                    float nx = n.z*view._31 + n.y*view._21 + n.x*view._11;
+                    float ny = n.z*view._32 + n.y*view._22 + n.x*view._12;
+                    float nz = n.z*view._33 + n.y*view._23 + n.x*view._13;
+                    const float length = std::sqrt(nx*nx + ny*ny + nz*nz);
+                    nx /= length;
+                    ny /= length;
+                    nz /= length;
+                    for (size_t i = 0; i < lightCount; ++i)
                     {
-                        const auto& light = viewLights[i];
-                        const float value = light.strength * (std::max)(0.f, XMVectorGetX(
-                            XMVector3Dot(viewNormal, XMLoadFloat3(&light.towardLight))));
-                        if (i == 0)
-                            contributions[v].x = value;
-                        else
-                            contributions[v].y += value;
+                        const auto& light = lights[i];
+                        const auto& dir = light.towardLight;
+                        const float dot = nx*dir.x + ny*dir.y + nz*dir.z;
+                        if (dot > 0)
+                        {
+                            if (i == 0)
+                                contributions[v].x = light.strength * dot;
+                            else
+                                contributions[v].y += light.strength * dot;
+                        }
                     }
                 }
             }
-            const auto result = XMLoadFloat3(&part.positions[v]);
-            XMStoreFloat3(&vertices[v], XMVector3TransformNormal(result, rotation));
+            const auto& p = positions[v];
+            vertices[v].x = p.z*view._31 + p.y*view._21 + p.x*view._11;
+            vertices[v].y = p.z*view._32 + p.y*view._22 + p.x*view._12;
+            vertices[v].z = p.z*view._33 + p.y*view._23 + p.x*view._13;
             vertices[v].x = imageOrigin + config.offsetX + vertices[v].x * config.scale;
             vertices[v].y = imageOrigin + config.offsetY - vertices[v].y * config.scale;
             if (!std::isfinite(vertices[v].x) || !std::isfinite(vertices[v].y) ||
@@ -3159,24 +3219,24 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
                 return false;
             if (projectShadow)
             {
-                const float height = XMVectorGetY(result);
+                const float height = p.y;
                 shadowVertices[v] = {vertices[v].x + shadowOffset.x * height,
                                      vertices[v].y + shadowOffset.y * height, 0.f};
             }
         }
 
-        for (size_t t = 0; t < part.indices.size(); t += 3)
+        const auto* indices = part.indices.data();
+        const auto indexCount = part.indices.size();
+        const auto* colors = part.colors.empty() ? nullptr : part.colors.data();
+        auto mapped = MapTexture(part);
+        for (size_t t = 0; t < indexCount; t += 3)
         {
-            const auto* triangle = part.indices.data() + t;
-            Rgb colors[3];
-            if (!vertexColors.empty())
-                for (size_t corner = 0; corner < 3; ++corner)
-                    colors[corner] = vertexColors[triangle[corner]];
-            const auto mapped = MapTexture(part, triangle);
-            const TriangleLight light{settings, sunDepth, projected, contributions.data(), triangle};
+            const auto* triangle = indices + t;
+            mapped.indices = triangle;
+            const TriangleLight light{settings, sunDepth, projected, contributions, triangle};
             RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
-                           part.color, vertexColors.empty() ? nullptr : colors, paletteRamp,
-                           texture ? &mapped : nullptr, contributions.empty() ? nullptr : &light, equipment, part.slot);
+                           part.color, colors, triangle, paletteRamp,
+                           texture ? &mapped : nullptr, contributions ? &light : nullptr, equipment, part.slot);
             if (projectShadow)
                 RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
                              shadowVertices[triangle[2]], texture ? &mapped : nullptr);
@@ -3305,7 +3365,10 @@ struct SpriteRaster
     }
     std::optional<RenderedSprite> Draw(const RenderSettings& config, const SpriteKey& key, const PosedFrame& frame)
     {
-        image.pixels.fill(Pixel{});
+        // The previous cropped bounds include all writes, even after pixelation.
+        auto* pixels = image.pixels.data();
+        for (int y = image.top; y < image.bottom; ++y)
+            std::fill_n(pixels + y * imageSize + image.left, image.right - image.left, Pixel{});
         shadow.Clear();
         image.left = image.top = imageSize;
         image.right = image.bottom = 0;
@@ -3345,6 +3408,7 @@ class FacingRenderer
         unsigned owner = MAX_NUM_SOLDIERS;
         unsigned movementState = 0;
         bool fullCycle = false;
+        bool player = false;
 
         SpriteKey Sample() const
         {
@@ -3361,6 +3425,8 @@ class FacingRenderer
         }
     };
     std::list<PreloadJob> preload, sharedPoses;
+    bool loadingPlayer = false;
+    size_t movementReady = 0, movementExpected = 0;
     std::set<std::tuple<const cgltf_data*, const Clip*, unsigned, unsigned>> basePlans;
     bool baseFull = false, preferShared = false;
     std::map<const PaletteReplacementType*, PaletteRamp> pantsRamps;
@@ -3421,7 +3487,9 @@ class FacingRenderer
         for (unsigned i = 0; i < (turns ? 8u : 1u); ++i)
         {
             key.direction = (start + i) % 8;
-            if (!cache.Contains(key) && !InFlight(key, demand))
+            // Touch reused player views so older sector entries are evicted first.
+            const bool cached = loadingPlayer ? cache.Find(key) != nullptr : cache.Contains(key);
+            if (!cached && !InFlight(key, demand))
                 mask |= 1u << key.direction;
         }
         if (!mask)
@@ -3432,7 +3500,7 @@ class FacingRenderer
         const bool posed = !frame.parts.empty();
         auto sources = std::make_unique<WarmSources>(config, key);
         if (!posed && key.pants)
-            frame.pantsRamp = MakePaletteRamp(*key.pants);
+            frame.pantsRamp = PantsRamp(key.pants);
         auto* scratch = worker.raster.get();
         worker.key = key;
         worker.mask = mask;
@@ -3567,6 +3635,14 @@ public:
         return result;
     }
 
+    const PaletteRamp& PantsRamp(const PaletteReplacementType* pants)
+    {
+        auto it = pantsRamps.find(pants);
+        if (it == pantsRamps.end())
+            it = pantsRamps.emplace(pants, MakePaletteRamp(*pants)).first;
+        return it->second;
+    }
+
     UINT16 ResolveColor(UINT32 pixel, const BodyColors& colors, const PaletteReplacementType* pants)
     {
         const unsigned slot = (pixel >> 17) & 7;
@@ -3578,12 +3654,7 @@ public:
         const Rgb shaded{SGPGetRValue(rgb) * scale, SGPGetGValue(rgb) * scale, SGPGetBValue(rgb) * scale};
         UINT16 result = PackColor(shaded);
         if (slot == 1 && pants)
-        {
-            auto ramp = pantsRamps.find(pants);
-            if (ramp == pantsRamps.end())
-                ramp = pantsRamps.emplace(pants, MakePaletteRamp(*pants)).first;
-            result = ramp->second[Brightness(shaded)];
-        }
+            result = PantsRamp(pants)[Brightness(shaded)];
         if (config.lighting.grade)
             result = GradeColor(result, config.lighting);
         const auto outline = (pixel >> 20) & 3;
@@ -3617,10 +3688,8 @@ public:
             lastDrawn.insert_or_assign(owner, key);
             return hit;
         }
-        // Preserve the stride and facing while the equipped version renders.
-        auto base = key.Base();
-        if (const auto* shared = cache.Find(base))
-            return shared;
+        // Keep the outfit visible even when the exact bare pose is ready.
+        // Every substitute must still match the clip, colors and direction.
         const auto previous = lastDrawn.find(owner);
         if (previous != lastDrawn.end() && previous->second.direction == key.direction &&
             previous->second.SameAppearance(key))
@@ -3635,16 +3704,20 @@ public:
         }
         // The first pose for this facing may be hundreds of entries behind
         // the recent views. Keep the requested clip, equipment and direction.
+        auto base = key.Base();
         key.time = firstTime;
         if (const auto* first = cache.Find(key))
         {
             lastDrawn.insert_or_assign(owner, key);
             return first;
         }
+        if (const auto* shared = cache.Find(base))
+            return shared;
         base.time = firstTime;
         return cache.Find(base);
     }
 
+    bool HasPreloadJobs() const { return !preload.empty() || !sharedPoses.empty(); }
     size_t CachedSprites() const { return cache.Count(); }
 
     void LogPreload(const char* source, std::chrono::steady_clock::time_point start, size_t before) const
@@ -3674,6 +3747,8 @@ public:
             << " ms budget=" << config.preloadBudget.count() << " ms"
             << " | sprites added=" << static_cast<long long>(cache.Count()) - static_cast<long long>(before)
             << " total=" << cache.Count() << " shared base=" << cache.BaseCount()
+            << " | preload workers=" << config.preloadWorkers
+            << " | player movement views=" << movementReady << "/" << movementExpected
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
             << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
             << " | assets pending=" << (config.Busy() ? "yes" : "no")
@@ -3688,6 +3763,7 @@ public:
         pending.clear();
         queuedBytes = 0;
         preload.clear();
+        movementReady = movementExpected = 0;
         sharedPoses.clear();
         cache.ClearBases();
         basePlans.clear();
@@ -3723,7 +3799,7 @@ public:
     }
 
     void QueuePreload(SpriteKey key, const Clip& clip, unsigned count, bool fillDirections,
-                      unsigned owner, bool fullCycle)
+                      unsigned owner, bool fullCycle, bool player)
     {
         if (!config.spriteCacheBytes)
             return;
@@ -3740,13 +3816,62 @@ public:
         }
         QueueBase(key, clip, count, fillDirections, fullCycle);
         if (count)
-            preload.push_back({std::move(key), &clip, range, count, fillDirections, 0, owner, 0, fullCycle});
+            preload.push_back({std::move(key), &clip, range, count, fillDirections, 0, owner, 0, fullCycle, player});
     }
 
     void WarmUntil(Clock::time_point deadline)
     {
-        // Use the same workers and pose batches as tactical warmup. Leave any
-        // unfinished batches in flight when the loading budget expires.
+        // Separate the load barrier from optional warmup. Nothing here runs
+        // on a normal frame or live settings reload.
+        std::list<PreloadJob> required;
+        for (const auto& job : preload)
+        {
+            if (!job.player)
+                continue;
+            required.push_back(job);
+            // Keep a dressed pose for stopping, crouching and aiming too.
+            if (!job.fullCycle)
+                required.back().count = 1;
+        }
+        if (config.waitForMovement && config.preloadBudget.count() && !required.empty())
+        {
+            std::list<PreloadJob> optional, bases;
+            optional.swap(preload);
+            bases.swap(sharedPoses);
+            preload = required;
+            loadingPlayer = true;
+            PumpPreload((Clock::time_point::max)());
+            loadingPlayer = false;
+            sharedPoses.swap(bases);
+            // Remaining idle/aim frames can continue after the loading screen.
+            optional.remove_if([](const PreloadJob& job) { return job.player && job.fullCycle; });
+            preload.swap(optional);
+        }
+        PumpPreload(deadline);
+
+        // Audit actual keys after collecting workers. An empty queue alone
+        // does not prove a render succeeded or the cache held every view.
+        for (auto& job : required)
+        {
+            if (!job.fullCycle)
+                continue;
+            const unsigned views = job.fillDirections && config.renderAllDirections ? 8u : 1u;
+            for (; job.next < job.count; ++job.next)
+            {
+                auto key = job.Sample();
+                for (unsigned i = 0; i < views; ++i)
+                {
+                    key.direction = (job.key.direction + i) % 8;
+                    ++movementExpected;
+                    if (cache.Contains(key))
+                        ++movementReady;
+                }
+            }
+        }
+    }
+
+    void PumpPreload(Clock::time_point deadline)
+    {
         while (Clock::now() < deadline)
         {
             BackgroundStep();
@@ -3755,7 +3880,15 @@ public:
             if (!active && (warmFull || (sharedPoses.empty() && preload.empty() && pending.empty())))
                 break;
             if (active)
-                Sleep(1);
+            {
+                // Wake immediately on completion instead of losing a Windows timer tick.
+                for (auto& worker : workers)
+                    if (worker.task.valid())
+                    {
+                        worker.task.wait_for(std::chrono::milliseconds(1));
+                        break;
+                    }
+            }
         }
     }
 
@@ -3820,7 +3953,7 @@ public:
                 active += worker.task.valid();
             for (auto& worker : workers)
             {
-                if (active >= config.renderWorkers)
+                if (active >= (loadingPlayer ? config.preloadWorkers : config.renderWorkers))
                     break;
                 if (!worker.task.valid())
                 {
@@ -3901,7 +4034,7 @@ private:
                     queue.pop_front();
                 else
                     queue.splice(queue.end(), queue, queue.begin());
-                if (Submit(worker, std::move(key), turns))
+                if (Submit(worker, std::move(key), turns, {}, loadingPlayer))
                 {
                     preferShared = !shared;
                     return;
@@ -4073,7 +4206,7 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
         std::stable_partition(ready.begin(), ready.end(),
             [](const Plan& job) { return job.player && job.movement; });
         for (auto& job : ready)
-            renderer.QueuePreload(std::move(job.key), *job.clip, job.count, job.turns, job.owner, job.movement);
+            renderer.QueuePreload(std::move(job.key), *job.clip, job.count, job.turns, job.owner, job.movement, job.player);
     }
 }
 
@@ -4093,7 +4226,12 @@ void PreloadGltfMovement(const char* source)
 
     const auto until = std::chrono::steady_clock::now() + config.preloadBudget;
     PlanSector(config, renderer);
-    while (config.sectorPending && std::chrono::steady_clock::now() < until)
+    const bool showStatus = config.preloadBudget.count() > 0 &&
+                            (config.sectorPending || renderer.HasPreloadJobs());
+    if (showStatus)
+        ShowLoadingScreenStatus(L"Preparing character sprites...");
+    const bool wait = config.waitForMovement && config.preloadBudget.count() > 0;
+    while (config.sectorPending && (wait || std::chrono::steady_clock::now() < until))
     {
         config.PumpAssets();
         if (!config.Busy())
@@ -4101,8 +4239,10 @@ void PreloadGltfMovement(const char* source)
         else
             Sleep(1);
     }
-    // The frame service picks up unfinished assets and poses after the soft loading budget.
+    // The frame service picks up optional work after the soft loading budget.
     renderer.WarmUntil(until);
+    if (showStatus)
+        ShowLoadingScreenStatus(L"");
     renderer.LogPreload(source, start, before);
 }
 

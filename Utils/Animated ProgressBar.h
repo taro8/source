@@ -96,6 +96,7 @@ void ShowLoadScreenHintInTacticalLog();
 
 void CreateLoadingScreenProgressBar(BOOLEAN resetLoadScreenHint);
 void RemoveLoadingScreenProgressBar();
+void ShowLoadingScreenStatus(STR16 message);
 
 
 //This creates a single progress bar given the coordinates without a panel (containing a title and background).

@@ -93,6 +93,39 @@ void CreateLoadingScreenProgressBar(BOOLEAN resetLoadScreenHint)
 	SetProgressBarUseBorder(0, FALSE );
 }
 
+// Present a loading phase even in builds that hide the detailed debug labels.
+// Leave the progress percentage unchanged while the loading thread is busy.
+void ShowLoadingScreenStatus(STR16 message)
+{
+	PROGRESSBAR* bar = pBar[0];
+	if (!bar)
+		return;
+
+	SaveFontSettings();
+	if (!bar->fDisplayText)
+	{
+		SetProgressBarMsgAttributes(0, FONT12ARIAL, FONT_MCOLOR_WHITE, DEFAULT_SHADOW);
+		SetProgressBarTextDisplayFlag(0, TRUE, TRUE, TRUE);
+	}
+
+	const UINT16 y = bar->usBarBottom + (UINT16)(3.0f * SCREEN_HEIGHT / 480.0f + 0.5f);
+	const UINT16 bottom = y + GetFontHeight(bar->usMsgFont);
+	if (bar->fUseSaveBuffer)
+		RestoreExternBackgroundRect(bar->usBarLeft, bar->usBarBottom,
+			bar->usBarRight - bar->usBarLeft, bottom - bar->usBarBottom);
+	SetFont(bar->usMsgFont);
+	SetFontForeground(bar->ubMsgFontForeColor);
+	SetFontShadow(DEFAULT_SHADOW);
+	SetFontBackground(0);
+	mprintf(bar->usBarLeft, y, L"%s", message);
+	RestoreFontSettings();
+
+	InvalidateRegion(bar->usBarLeft, bar->usBarBottom, bar->usBarRight, bottom);
+	ExecuteBaseDirtyRectQueue();
+	EndFrameBufferRender();
+	RefreshScreen(NULL);
+}
+
 void RemoveLoadingScreenProgressBar()
 {
 	// WANNE: Sleep for a while, so we have time to read the load screen hint
