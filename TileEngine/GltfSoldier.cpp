@@ -16,6 +16,7 @@
 #include <list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <tuple>
@@ -27,6 +28,8 @@
 #undef CINTERFACE
 #include <wincodec.h>
 #include <wrl/client.h>
+#include <d3d11.h>
+#include <d3dcompiler.h>
 #pragma pop_macro("CINTERFACE")
 
 #include "GltfSoldier.h"
@@ -1233,6 +1236,7 @@ struct RenderSettings
     bool renderAllDirections = true;
     bool backgroundMovement = true;
     bool asyncRendering = true;
+    bool useGpu = true;
     unsigned renderWorkers = 2, preloadWorkers = 2;
     size_t spriteCacheBytes = 32 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
@@ -1306,6 +1310,15 @@ struct RenderSettings
         preloadBudget = std::chrono::milliseconds(read("Performance", "PRELOAD_BUDGET_MS", 500, 0, INT_MAX));
         waitForMovement = flag("Performance", "WAIT_FOR_PLAYER_MOVEMENT", true);
         renderAllDirections = flag("Performance", "RENDER_ALL_DIRECTIONS", true);
+        char backend[32]{};
+        ini.ReadString("Rendering Backend", "BACKEND", "", backend, sizeof(backend));
+        if (*backend)
+        {
+            scalarKeys.insert("Rendering Backend/BACKEND");
+            useGpu = _stricmp(backend, "CPU") != 0;
+            if (useGpu && _stricmp(backend, "AUTO") && _stricmp(backend, "GPU"))
+                valid = false;
+        }
         asyncRendering = flag("Performance", "ASYNC_RENDERING", true);
         renderWorkers = read("Performance", "RENDER_WORKERS", 2, 1, 4);
         preloadWorkers = read("Performance", "PRELOAD_WORKERS", renderWorkers, 1, 4);
@@ -1662,6 +1675,18 @@ public:
 struct Config : RenderSettings, ModelCache
 {
     SettingsWatch watch;
+
+    // Item rules and animation sets have already been resolved by MakeSpriteKey.
+    // Only the fields consumed by PrepareFrame affect the rendered attachment.
+    struct VisualLess
+    {
+        bool operator()(const Gear* a, const Gear* b) const
+        {
+            return std::tie(a->path, a->socket, a->rigidFallback, a->hideBody) <
+                   std::tie(b->path, b->socket, b->rigidFallback, b->hideBody);
+        }
+    };
+    std::set<const Gear*, VisualLess> visuals;
 
     Config()
     {
@@ -2067,7 +2092,7 @@ const cgltf_node* FindNode(const PoseNodes& named, const char* name)
 struct Pixel
 {
     float depth;
-    // Packed fallback pixels use bits 17..19 for the palette slot (1..4),
+    // Recolorable body pixels use bits 17..19 for the palette slot (1..4),
     // 20..21 for outline coverage and 22..30 for light in units of 1/64.
     // The low word retains the authored tint if the merc has no palette.
     UINT32 color : 31;
@@ -2160,25 +2185,23 @@ struct ShadowMask
 };
 
 using Rgb = std::array<float, 3>;
-using BodyColors = std::array<std::optional<UINT16>, 4>;
 using PaletteRamp = std::array<UINT16, 256>;
 
 // Assets and gear definitions live for the lifetime of the renderer.
-// Screen position, terrain, occlusion and roof level are applied at blit time.
+// Body palettes are applied at blit time, so one equipped pose serves every
+// merc wearing the same visuals, including requests already in flight.
 struct SpriteKey
 {
     const cgltf_data* model;
     const cgltf_animation* animation;
     unsigned direction;
     float time;
-    BodyColors colors;
-    const PaletteReplacementType* pants;
     std::vector<const Gear*> equipment;
     bool base = false;
 
     SpriteKey Base() const
     {
-        return {model, animation, direction, time, {}, nullptr, {}, true};
+        return {model, animation, direction, time, {}, true};
     }
 
     bool operator==(const SpriteKey& other) const
@@ -2194,7 +2217,7 @@ struct SpriteKey
     bool SameAppearance(const SpriteKey& other) const
     {
         return base == other.base && model == other.model && animation == other.animation &&
-               colors == other.colors && pants == other.pants && equipment == other.equipment;
+               equipment == other.equipment;
     }
 };
 
@@ -2211,9 +2234,6 @@ struct SpriteHash
         mix(key.animation);
         mix(key.direction);
         mix(key.time);
-        for (const auto& color : key.colors)
-            mix(color);
-        mix(key.pants);
         for (const auto* gear : key.equipment)
             mix(gear);
         return hash;
@@ -2661,7 +2681,7 @@ struct TriangleLight
 };
 
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
-                    const XMFLOAT3& c, UINT16 color, const Rgb* colors, const size_t* indices, const PaletteRamp* paletteRamp,
+                    const XMFLOAT3& c, UINT16 color, const Rgb* colors, const size_t* indices,
                     const TriangleTexture* texture, const TriangleLight* lighting, bool equipment, unsigned slot)
 {
     VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
@@ -2696,7 +2716,7 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                     for (size_t i = 0; i < interpolated.size(); ++i)
                         interpolated[i] = TextureChannel(texel[i], interpolated[i]);
                 }
-                shaded = paletteRamp ? (*paletteRamp)[Brightness(interpolated)] : PackColor(interpolated);
+                shaded = PackColor(interpolated);
             }
             pixel = {z, shaded, equipment};
             image.left = (std::min)(image.left, x);
@@ -2758,14 +2778,12 @@ struct PosedPart
     float alphaCutoff = 0;
     UINT16 color = 0;
     unsigned slot = 0;
-    bool pants = false;
     bool equipment = false;
 };
 
 struct PosedFrame
 {
     std::vector<PosedPart> parts;
-    std::optional<PaletteRamp> pantsRamp;
 
     size_t Bytes() const
     {
@@ -2781,7 +2799,7 @@ struct PosedFrame
 template<class Sources>
 bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
                  const PoseNodes* bodyJoints, const XMMATRIX* socket,
-                 Sources& config, const BodyColors* bodyColors = nullptr, bool baseBody = false)
+                 Sources& config, bool body)
 {
     bool hasMesh = false;
     // Body parts often share the same skin. Resolve each weighted joint once per pose.
@@ -2835,7 +2853,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                 positions->count > 65536)
                 return false;
             auto& part = frame.parts.emplace_back();
-            part.equipment = bodyColors == nullptr;
+            part.equipment = !body;
             auto& vertices = part.positions;
             vertices.resize(positions->count);
             const auto* normals = config.lights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
@@ -2947,16 +2965,15 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
             const auto configured = !texture && material && material->name ? config.materialColors.find(material->name)
                                                                : config.materialColors.end();
             const bool hasColorOverride = configured != config.materialColors.end();
-            const auto slot = !texture && !hasColorOverride && bodyColors ? BodySlot(material) : 0;
-            const auto bodyColor = slot ? (*bodyColors)[slot - 1] : std::nullopt;
-            part.slot = baseBody ? slot : 0;
-            part.pants = slot == 1 && frame.pantsRamp.has_value();
+            // A named body material stores its slot and lighting instead of
+            // baking a specific merc's color. Never tint gear or mapped textures.
+            part.slot = body && !texture && !hasColorOverride ? BodySlot(material) : 0;
             const UINT16 color = hasColorOverride ? Get16BPPColor(configured->second)
-                                                 : bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
+                                                 : PackColor({tint[0], tint[1], tint[2]});
             auto& vertexColors = part.colors;
-            const auto* colors = hasColorOverride || bodyColor ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
-            const float skinBrightness = bodyColors && IsSkinMaterial(primitive.material) ? config.skinBrightness : 1.f;
-            if (texture || colors || normals || skinBrightness != 1.f)
+            const auto* colors = hasColorOverride || part.slot ? nullptr : Attribute(primitive, cgltf_attribute_type_color);
+            const float skinBrightness = body && !part.slot && IsSkinMaterial(material) ? config.skinBrightness : 1.f;
+            if (!part.slot && (texture || colors || normals || skinBrightness != 1.f))
             {
                 const auto packed = GetRGBColor(color);
                 const Rgb base{SGPGetRValue(packed) / 255.f, SGPGetGValue(packed) / 255.f,
@@ -3167,7 +3184,6 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
         const auto* texture = part.texture;
         const bool equipment = config.separateEquipment && part.equipment;
         const auto& settings = equipment ? config.equipmentLighting : config.lighting;
-        const auto* paletteRamp = part.pants ? &*frame.pantsRamp : nullptr;
         const size_t count = part.positions.size();
         const auto* positions = part.positions.data();
         const auto* normals = part.normals.empty() ? nullptr : part.normals.data();
@@ -3235,7 +3251,7 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
             mapped.indices = triangle;
             const TriangleLight light{settings, sunDepth, projected, contributions, triangle};
             RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
-                           part.color, colors, triangle, paletteRamp,
+                           part.color, colors, triangle,
                            texture ? &mapped : nullptr, contributions ? &light : nullptr, equipment, part.slot);
             if (projectShadow)
                 RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
@@ -3259,8 +3275,6 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
 {
     std::vector<cgltf_node> pose;
     PoseNodes named;
-    if (key.pants && !frame.pantsRamp)
-        frame.pantsRamp = MakePaletteRamp(*key.pants);
     if (!MakePose(*key.model, *key.animation, key.time, pose, named))
         return false;
     // Only the copied body nodes change. The shared GLB and skeleton stay intact.
@@ -3269,7 +3283,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
             for (auto& node : pose)
                 if (node.mesh && node.name && gear->hideBody == node.name)
                     node.mesh = nullptr;
-    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, &key.colors, key.base))
+    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, true))
         return false;
     for (const auto* gear : key.equipment)
     {
@@ -3294,7 +3308,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
             }
             socket = &transform;
         }
-        if (!PrepareMesh(frame, *asset, asset->nodes, &named, socket, config))
+        if (!PrepareMesh(frame, *asset, asset->nodes, &named, socket, config, false))
             return false;
     }
     return true;
@@ -3363,7 +3377,7 @@ struct SpriteRaster
         const float fraction = config.outlineWidth - std::floor(config.outlineWidth);
         fringeRamp = MakeOutlineRamp(config.outlineMode, config.outlineStrength * fraction);
     }
-    std::optional<RenderedSprite> Draw(const RenderSettings& config, const SpriteKey& key, const PosedFrame& frame)
+    void Clear()
     {
         // The previous cropped bounds include all writes, even after pixelation.
         auto* pixels = image.pixels.data();
@@ -3372,10 +3386,19 @@ struct SpriteRaster
         shadow.Clear();
         image.left = image.top = imageSize;
         image.right = image.bottom = 0;
+    }
+    std::optional<RenderedSprite> Draw(const RenderSettings& config, const SpriteKey& key, const PosedFrame& frame)
+    {
+        Clear();
         const bool shadows = config.shadowDarkness > 0 && config.shadowOpacity > 0;
         if (!DrawFacing(image, shadows ? &shadow : nullptr, frame, config, key.direction, sunDepth) ||
             image.left >= image.right)
             return std::nullopt;
+        return Finish(config);
+    }
+
+    RenderedSprite Finish(const RenderSettings& config)
+    {
         if (config.lighting.grade || (config.separateEquipment && config.equipmentLighting.grade))
             GradeSprite(image, config);
         if (config.pixelSize > 1)
@@ -3391,8 +3414,14 @@ struct SpriteRaster
 
 };
 
+#include "GltfGpu.inl"
+
 class FacingRenderer
 {
+    // Declared before workers so all futures and readback resources die first.
+    GltfGpu gpu;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    size_t gpuViews = 0, cpuViews = 0;
     Config& config;
     SpriteCache cache;
     SpriteRaster raster;
@@ -3429,7 +3458,15 @@ class FacingRenderer
     size_t movementReady = 0, movementExpected = 0;
     std::set<std::tuple<const cgltf_data*, const Clip*, unsigned, unsigned>> basePlans;
     bool baseFull = false, preferShared = false;
-    std::map<const PaletteReplacementType*, PaletteRamp> pantsRamps;
+    // A palette has 512 light levels and three outline states. Populate
+    // individual entries only when visible. Zero marks an unused entry.
+    struct ColorTable
+    {
+        UINT16 tint = 0;
+        std::optional<PaletteRamp> pants;
+        UINT32 resolved[3 * 512]{};
+    };
+    std::array<std::map<const PaletteReplacementType*, ColorTable>, 4> paletteTables;
     size_t queuedBytes = 0;
 
     using Clock = std::chrono::steady_clock;
@@ -3441,6 +3478,7 @@ class FacingRenderer
         SpriteKey key;
         std::vector<std::pair<unsigned, RenderedSprite>> sprites;
         std::optional<PosedFrame> remaining;
+        bool hardware = false;
     };
     struct Request
     {
@@ -3455,6 +3493,7 @@ class FacingRenderer
     struct Worker
     {
         std::unique_ptr<SpriteRaster> raster;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> readback;
         SpriteKey key{};
         unsigned mask = 0, demanded = 0;
         bool discard = false;
@@ -3499,8 +3538,6 @@ class FacingRenderer
             worker.raster = std::make_unique<SpriteRaster>();
         const bool posed = !frame.parts.empty();
         auto sources = std::make_unique<WarmSources>(config, key);
-        if (!posed && key.pants)
-            frame.pantsRamp = PantsRamp(key.pants);
         auto* scratch = worker.raster.get();
         worker.key = key;
         worker.mask = mask;
@@ -3508,12 +3545,20 @@ class FacingRenderer
         worker.discard = false;
         worker.yieldTurns.store(false);
         worker.task = std::async(std::launch::async,
-            [scratch, sources = std::move(sources), key = std::move(key), mask, posed, queueTurns, &worker,
+            [this, scratch, sources = std::move(sources), key = std::move(key), mask, posed, queueTurns, &worker,
              frame = std::move(frame)]() mutable {
                 Batch result{key, {}};
                 if (!posed && !PrepareFrame(*sources, key, frame))
                     return result;
                 scratch->UpdateOutline(*sources);
+                if (sources->useGpu && gpu.Draw(*scratch, *sources, frame, key.direction, mask,
+                                                worker.readback, result.sprites))
+                {
+                    result.hardware = true;
+                    if (queueTurns)
+                        result.remaining.emplace(std::move(frame));
+                    return result;
+                }
                 for (unsigned i = 0; i < 8; ++i)
                 {
                     key.direction = (result.key.direction + i) % 8;
@@ -3542,6 +3587,7 @@ class FacingRenderer
         auto batch = worker.task.get();
         if (worker.discard)
             return;
+        (batch.hardware ? gpuViews : cpuViews) += batch.sprites.size();
         if (batch.remaining && !warmFull)
             QueueDirections(batch.key, std::move(*batch.remaining));
         for (auto& view : batch.sprites)
@@ -3581,6 +3627,9 @@ class FacingRenderer
 
     const RenderedSprite* Render(const SpriteKey& key, const PosedFrame& frame, bool speculative)
     {
+        GltfGpu::Views views;
+        if (config.useGpu && gpu.Draw(raster, config, frame, key.direction, 1u << key.direction, staging, views))
+            return cache.Store(key, std::move(views.front().second), speculative);
         if (auto sprite = raster.Draw(config, key, frame))
             return cache.Store(key, std::move(*sprite), speculative);
         return nullptr;
@@ -3635,30 +3684,60 @@ public:
         return result;
     }
 
-    const PaletteRamp& PantsRamp(const PaletteReplacementType* pants)
+    using BodyTables = std::array<ColorTable*, 4>;
+
+    BodyTables ColorsFor(const SOLDIERTYPE& soldier)
     {
-        auto it = pantsRamps.find(pants);
-        if (it == pantsRamps.end())
-            it = pantsRamps.emplace(pants, MakePaletteRamp(*pants)).first;
-        return it->second;
+        const PaletteReplacementType* palettes[] = {
+            FindPaletteReplacement(soldier.PantsPal), FindPaletteReplacement(soldier.VestPal),
+            FindPaletteReplacement(soldier.SkinPal), FindPaletteReplacement(soldier.HeadPal)
+        };
+        BodyTables result{};
+        for (size_t i = 0; i < result.size(); ++i)
+        {
+            if (!palettes[i])
+                continue;
+            const auto entry = paletteTables[i].try_emplace(palettes[i]);
+            auto& table = entry.first->second;
+            if (entry.second)
+            {
+                table.tint = *PaletteMidtone(palettes[i]);
+                if (i == 0)
+                    table.pants = MakePaletteRamp(*palettes[i]);
+            }
+            result[i] = &table;
+        }
+        return result;
     }
 
-    UINT16 ResolveColor(UINT32 pixel, const BodyColors& colors, const PaletteReplacementType* pants)
+    UINT16 ResolveColor(UINT32 pixel, const BodyTables& tables)
     {
         const unsigned slot = (pixel >> 17) & 7;
-        const auto tint = colors[slot - 1].value_or(static_cast<UINT16>(pixel));
+        const unsigned outline = (pixel >> 20) & 3;
+        const unsigned level = pixel >> 22;
+        auto* table = tables[slot - 1];
+        const unsigned index = outline * 512 + level;
+        if (table && table->resolved[index])
+            return static_cast<UINT16>(table->resolved[index]);
+
+        // A missing profile palette uses this material's own tint, which can
+        // differ across models and must not enter the shared palette table.
+        const auto tint = table ? table->tint : static_cast<UINT16>(pixel);
         const auto rgb = GetRGBColor(tint);
-        float scale = (pixel >> 22) / (64.f * 255.f);
+        float scale = level / (64.f * 255.f);
         if (slot == 3)
             scale *= config.skinBrightness;
         const Rgb shaded{SGPGetRValue(rgb) * scale, SGPGetGValue(rgb) * scale, SGPGetBValue(rgb) * scale};
         UINT16 result = PackColor(shaded);
-        if (slot == 1 && pants)
-            result = PantsRamp(pants)[Brightness(shaded)];
+        if (table && table->pants)
+            result = (*table->pants)[Brightness(shaded)];
         if (config.lighting.grade)
             result = GradeColor(result, config.lighting);
-        const auto outline = (pixel >> 20) & 3;
-        return outline ? OutlineColor(result, outline == 1 ? raster.fullRamp : raster.fringeRamp) : result;
+        if (outline)
+            result = OutlineColor(result, outline == 1 ? raster.fullRamp : raster.fringeRamp);
+        if (table)
+            table->resolved[index] = 0x10000u | result;
+        return result;
     }
 
     const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns, float nextTime, float firstTime,
@@ -3689,7 +3768,7 @@ public:
             return hit;
         }
         // Keep the outfit visible even when the exact bare pose is ready.
-        // Every substitute must still match the clip, colors and direction.
+        // Every substitute must still match the clip, equipment and direction.
         const auto previous = lastDrawn.find(owner);
         if (previous != lastDrawn.end() && previous->second.direction == key.direction &&
             previous->second.SameAppearance(key))
@@ -3747,6 +3826,10 @@ public:
             << " ms budget=" << config.preloadBudget.count() << " ms"
             << " | sprites added=" << static_cast<long long>(cache.Count()) - static_cast<long long>(before)
             << " total=" << cache.Count() << " shared base=" << cache.BaseCount()
+            << " | GPU views=" << gpuViews << " CPU views=" << cpuViews
+            << " D3D11=" << (!config.useGpu ? "disabled" : FAILED(gpu.Status()) ? "failed" :
+                                 gpu.Status() == S_OK ? "ready" : "idle")
+            << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
             << " | player movement views=" << movementReady << "/" << movementExpected
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
@@ -3763,11 +3846,13 @@ public:
         pending.clear();
         queuedBytes = 0;
         preload.clear();
+        gpuViews = cpuViews = 0;
         movementReady = movementExpected = 0;
         sharedPoses.clear();
         cache.ClearBases();
         basePlans.clear();
-        pantsRamps.clear();
+        for (auto& tables : paletteTables)
+            tables.clear();
         baseFull = preferShared = false;
         planned.clear();
         movement.clear();
@@ -4116,13 +4201,9 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
     if (!animation)
         return std::nullopt;
 
-    const auto* pantsPalette = FindPaletteReplacement(soldier.PantsPal);
-    const BodyColors bodyColors = {
-        PaletteMidtone(pantsPalette), PaletteMidtone(FindPaletteReplacement(soldier.VestPal)),
-        PaletteMidtone(FindPaletteReplacement(soldier.SkinPal)), PaletteMidtone(FindPaletteReplacement(soldier.HeadPal))
-    };
-    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f,
-                     bodyColors, pantsPalette, std::move(equipment)};
+    for (auto& gear : equipment)
+        gear = *config.visuals.insert(gear).first;
+    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f, std::move(equipment)};
 }
 
 // The vanilla STI may still be unloaded. Its animation script already lists
@@ -4362,8 +4443,6 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             nextTime = SampleTime(*clipConfig, range, next, span.count, 0);
         }
     }
-    const auto colors = key->colors;
-    const auto* pants = key->pants;
     const auto* sprite = renderer.RequestDraw(slot, std::move(*key),
         gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime, clipConfig->startTime.value_or(range.first), gearReady);
     if (!sprite)
@@ -4432,6 +4511,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                     color[offset] = GroundShadowColor(color[offset], config.shadowDarkness, config.shadowOpacity);
             }
     }
+    const auto colors = renderer.ColorsFor(soldier);
     for (int py = bodyBounds.iTop; py < bodyBounds.iBottom; ++py)
         for (int px = bodyBounds.iLeft; px < bodyBounds.iRight; ++px)
         {
@@ -4439,7 +4519,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             if (pixel == RenderedSprite::transparent)
                 continue;
             if (pixel >> 17)
-                pixel = renderer.ResolveColor(pixel, colors, pants);
+                pixel = renderer.ResolveColor(pixel, colors);
             const auto offset = py * stride + px;
             if (testZ && depth[offset] > depthAt(px))
             {
