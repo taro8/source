@@ -231,7 +231,6 @@ void GameLoop(void)
 	InputAtom	InputEvent;
 	POINT		MousePos;
 	UINT32		uiOldScreen=guiCurrentScreen;
-	clock_t		startTime = clock(); // decrease CPU load patch from defrog
 
 	if(_LeftButtonDown | _RightButtonDown)//dnl ch77 191113 to prevent memory corruption during resize
 		ResizeWorldItems();
@@ -491,9 +490,9 @@ void GameLoop(void)
 		client_packet();
 		server_packet();
 	}
-	// Leave headroom for input and animation on busy tactical frames.
-	if (guiCurrentScreen == GAME_SCREEN && clock() - startTime < CLOCKS_PER_SEC * 12 / 1000)
-		FillGltfSoldierDirection();
+	// The background renderer can make progress even when presentation takes >12 ms.
+	if (guiCurrentScreen == GAME_SCREEN)
+		ServiceGltfWarmup();
 
 	//DebugMsg (TOPIC_JA2,DBG_LEVEL_3,"GameLoop done");
 }

@@ -380,6 +380,9 @@ The CPU skins and rasterizes on demand. A cached sprite contains cropped body pi
 |---|---|
 | `SPRITE_CACHE_MB = 32` | Finished sprite budget in MiB, 0–256. Zero disables reuse and movement preload. This is not a process memory cap |
 | `PRELOAD_BUDGET_MS = 3000` | Soft time budget on sector entry and save load. Defaults to 500 ms when omitted. Zero defers rendering to play. File reads and a job already underway can exceed the budget |
+| `ASYNC_RENDERING = TRUE` | Queue tactical cache misses. FALSE or a zero cache restores synchronous drawing |
+| `RENDER_WORKERS = 2` | Maximum concurrent background jobs, from 1 to 4. Each worker uses private raster buffers outside the sprite cache |
+| `BACKGROUND_MOVEMENT = TRUE` | Recheck player mercs every 250 ms and prepare run, walk and crawl cycles after gear changes. FALSE keeps sector preload and demand-driven turns |
 | `RENDER_ALL_DIRECTIONS = TRUE` | Draw the requested view first, then queue other views for eight-direction actions. FALSE disables speculative turns |
 
 Preload considers living, active, in-sector soldiers with valid positions and registered bodies. It checks current gear and resolved surfaces for these mapped states on both sector entry and save load.
@@ -391,9 +394,13 @@ Preload considers living, active, in-sector soldiers with valid positions and re
 | Aim | `AIM_RIFLE_STAND`, `AIM_RIFLE_CROUCH`, `AIM_RIFLE_PRONE` |
 | Dual and alternate aim | `AIM_DUAL_STAND`, `AIM_DUAL_CROUCH`, `AIM_DUAL_PRONE`, `AIM_ALTERNATIVE_STAND` |
 
-Only mapped actions qualify. The baseline has walking and standing idle. Add other clips in CharacterAnimations.xml as they become available. Ready and lowering transitions are separate states. Independent clips preload one cycle of FPS samples, including the final held pose for a non-looping clip. Speed changes playback timing without changing the set of samples. For unusually long clips exceeding 4,096 sampled intervals, only the first pose is queued. Other poses remain available on demand.
+Only mapped actions qualify. Add other clips in CharacterAnimations.xml as they become available. Ready and lowering transitions are separate states. Independent clips preload one cycle of FPS samples, including the final held pose for a non-looping clip. Speed changes playback timing without changing the set of samples. For unusually long clips exceeding 4,096 sampled intervals, only the first pose is queued. Other poses remain available on demand.
 
-The renderer works through current facings round-robin before spending spare time on turns. Remaining work can run on light tactical frames. The turn queue tries nearby directions first. Speculative entries cannot evict existing sprites. Normal demands can evict the least recently used entry. Sector reset clears queued work while cached sprites can survive.
+During sector loading, current facings are prepared round-robin within the time budget. During tactical play, visible requests take priority over the next animation sample, then movement and preload work, then spare views. The game thread resolves gear and files and collects finished sprites after presentation. Workers pose and rasterize characters. While waiting, the renderer can reuse a recent pose with matching animation, direction, body, equipment and colors. Without a compatible pose, JA2 briefly draws the vanilla sprite. First-time file loads and texture decoding can still take time on the game thread. The synchronous sector preload budget is unchanged. The preload log measures the loading phase only.
+
+With background movement enabled, player mercs with registered bodies and mapped movement clips get the first pose of each action, then the remaining run poses, then walking and crawling. A changed visual combination queues a new cycle. With all directions enabled, turning alone does not restart a cycle. With it disabled, warmup follows the current facing. Normalized and legacy movement prepare one JA2 cycle. Non-unit speeds can request additional poses on later cycles. Independent actions continue to use ordinary preload.
+
+Speculative entries never evict existing sprites. When a speculative sprite cannot fit, visible work continues but background preparation stops until the next sector or renderer reset. Normal draws can still replace the least recently used entry. Sector changes discard queued results while completed sprites can survive. Live renderer reload drops the cache and schedules movement again.
 
 Open `GltfPreload.log` beside the executable. The following example uses the current log field names. Older logs label the first queue "pending movement jobs".
 
@@ -445,7 +452,7 @@ For debugging, break in [GltfSoldier.cpp](TileEngine/GltfSoldier.cpp) and follow
 4. `FacingRenderer::Demand`, `PrepareFrame`, `MakePose` and `PrepareMesh` — check cache misses, parents, sampler return values, body and each accessory separately. A failed component can reject the whole frame.
 5. `DrawFacing` and `FacingRenderer::Render` — inspect projected bounds, normals, textures, pixelation and contour. The final draw combines cropped layers with terrain, clipping, obscuration and the JA2 depth buffer.
 
-[Sector entry](Strategic/strategicmap.cpp) and [save load](Ja2/SaveLoadGame.cpp) call `PreloadGltfMovement`. The [game loop](Ja2/gameloop.cpp) calls `FillGltfSoldierDirection` on light tactical frames. [GltfSoldier.h](TileEngine/GltfSoldier.h) exposes the integration points. For a renderer change, rebuild the JA2 target using the project's configured build tree. In this checkout the existing MSVC developer environment uses `cmake --build build\msvc-debug --target JA2 --parallel 8`.
+[Sector entry](Strategic/strategicmap.cpp) and [save load](Ja2/SaveLoadGame.cpp) call `PreloadGltfMovement`. The [game loop](Ja2/gameloop.cpp) calls `ServiceGltfWarmup` after tactical frames. [GltfSoldier.h](TileEngine/GltfSoldier.h) exposes the integration points. For a renderer change, rebuild the JA2 target using the project's configured build tree. In this checkout the existing MSVC developer environment uses `cmake --build build\msvc-debug --target JA2 --parallel 8`.
 
 **Scope boundaries.** The system draws tactical characters. Original animation instructions, sprite metadata and fallback assets remain necessary. Special sprite artwork such as water wakes or animated blood pools is not automatically extracted into the new render. Corpse rendering, portraits and shop previews are separate paths. Preserve the vanilla action where an effect is essential and no replacement exists.
 

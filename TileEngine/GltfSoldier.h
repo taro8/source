@@ -9,8 +9,8 @@ void PreloadGltfMovement(const char* source);
 // Poll once per tactical frame, outside the draw and bounds passes.
 void PollGltfRenderSettings();
 
-// Process at most one queued view after presenting a tactical frame.
-void FillGltfSoldierDirection();
+// Collect completed sprites and schedule background work after presenting a tactical frame.
+void ServiceGltfWarmup();
 
 // Returns false when the caller should use the existing sprite path.
 bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
