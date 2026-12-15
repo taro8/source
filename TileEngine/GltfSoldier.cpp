@@ -18,6 +18,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <tuple>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -2061,9 +2062,15 @@ const cgltf_node* FindNode(const PoseNodes& named, const char* name)
 
 struct Pixel
 {
-    float depth = -std::numeric_limits<float>::infinity();
-    UINT16 color = 0;
-    bool equipment = false; // Only the visible surface determines color grading.
+    float depth;
+    // Packed fallback pixels use bits 17..19 for the palette slot (1..4),
+    // 20..21 for outline coverage and 22..30 for light in units of 1/64.
+    // The low word retains the authored tint if the merc has no palette.
+    UINT32 color : 31;
+    UINT32 equipment : 1;
+
+    Pixel(float z = -std::numeric_limits<float>::infinity(), UINT32 rgb = 0, bool gear = false)
+        : depth(z), color(rgb), equipment(gear) {}
 };
 
 struct Image
@@ -2163,6 +2170,12 @@ struct SpriteKey
     BodyColors colors;
     const PaletteReplacementType* pants;
     std::vector<const Gear*> equipment;
+    bool base = false;
+
+    SpriteKey Base() const
+    {
+        return {model, animation, direction, time, {}, nullptr, {}, true};
+    }
 
     bool operator==(const SpriteKey& other) const
     {
@@ -2176,7 +2189,7 @@ struct SpriteKey
 
     bool SameAppearance(const SpriteKey& other) const
     {
-        return model == other.model && animation == other.animation &&
+        return base == other.base && model == other.model && animation == other.animation &&
                colors == other.colors && pants == other.pants && equipment == other.equipment;
     }
 };
@@ -2189,6 +2202,7 @@ struct SpriteHash
         const auto mix = [&hash](auto value) {
             hash ^= std::hash<decltype(value)>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
         };
+        mix(key.base);
         mix(key.model);
         mix(key.animation);
         mix(key.direction);
@@ -2255,6 +2269,9 @@ class SpriteCache
     // unordered_map keeps key addresses stable across rehashes.
     std::unordered_map<SpriteKey, Entry, SpriteHash> entries;
     Recency recency;
+    // Shared silhouettes are protected from ordinary sprite LRU churn.
+    std::unordered_map<SpriteKey, RenderedSprite, SpriteHash> bases;
+    size_t baseBytes = 0;
     size_t used = 0;
     size_t budget;
     std::optional<RenderedSprite> uncached;
@@ -2264,6 +2281,7 @@ public:
 
     void Reset(size_t bytes)
     {
+        ClearBases();
         entries.clear();
         recency.clear();
         uncached.reset();
@@ -2271,12 +2289,25 @@ public:
         budget = bytes;
     }
 
-    size_t Count() const { return entries.size(); }
+    void ClearBases()
+    {
+        bases.clear();
+        used -= baseBytes;
+        baseBytes = 0;
+    }
+
+    size_t BaseCount() const { return bases.size(); }
+    size_t Count() const { return entries.size() + bases.size(); }
     size_t UsedBytes() const { return used; }
     size_t BudgetBytes() const { return budget; }
 
     const RenderedSprite* Find(const SpriteKey& key)
     {
+        if (key.base)
+        {
+            const auto found = bases.find(key);
+            return found == bases.end() ? nullptr : &found->second;
+        }
         const auto found = entries.find(key);
         if (found == entries.end())
             return nullptr;
@@ -2299,7 +2330,7 @@ public:
 
     bool Contains(const SpriteKey& key) const
     {
-        return entries.find(key) != entries.end();
+        return key.base ? bases.count(key) != 0 : entries.find(key) != entries.end();
     }
 
     const RenderedSprite* Store(SpriteKey key, RenderedSprite sprite, bool speculative = false)
@@ -2307,10 +2338,12 @@ public:
         // Charge for both containers' nodes and an allowance for hash buckets.
         const size_t bytes = sizeof(SpriteKey) + sizeof(Entry) + 12 * sizeof(void*) +
                              key.equipment.capacity() * sizeof(const Gear*) + sprite.Bytes();
-        // Speculative views never evict a demanded sprite.
-        if (speculative && used + bytes > budget)
+        // Reserve at most a quarter for protected bases. Ordinary warmup never evicts.
+        if (key.base && baseBytes + bytes > budget / 4)
             return nullptr;
-        if (bytes > budget)
+        if (speculative && !key.base && used + bytes > budget)
+            return nullptr;
+        if (bytes > budget - baseBytes)
             return &uncached.emplace(std::move(sprite));
 
         while (used + bytes > budget)
@@ -2319,6 +2352,16 @@ public:
             used -= oldest->second.bytes;
             recency.pop_back();
             entries.erase(oldest);
+        }
+        if (key.base)
+        {
+            auto result = bases.emplace(std::move(key), std::move(sprite));
+            if (result.second)
+            {
+                used += bytes;
+                baseBytes += bytes;
+            }
+            return &result.first->second;
         }
         auto inserted = entries.emplace(std::move(key), Entry{std::move(sprite), recency.end(), bytes}).first;
         const auto position = speculative ? recency.end() : recency.begin();
@@ -2385,20 +2428,18 @@ bool IsSkinMaterial(const cgltf_material* material)
     return _stricmp(name, "skin") == 0 || _stricmp(name, "body") == 0 || _stricmp(name, "face") == 0;
 }
 
-std::optional<UINT16> BodyMaterialColor(const cgltf_material* material, const BodyColors* colors)
+unsigned BodySlot(const cgltf_material* material)
 {
-    if (!colors || !material || !material->name)
-        return std::nullopt;
+    if (!material || !material->name)
+        return 0;
     const auto* name = material->name;
     if (_stricmp(name, "pants") == 0)
-        return (*colors)[0];
+        return 1;
     if (_stricmp(name, "shirt") == 0 || _stricmp(name, "vest") == 0)
-        return (*colors)[1];
+        return 2;
     if (IsSkinMaterial(material))
-        return (*colors)[2];
-    if (_stricmp(name, "hair") == 0)
-        return (*colors)[3];
-    return std::nullopt;
+        return 3;
+    return _stricmp(name, "hair") == 0 ? 4 : 0;
 }
 
 UINT16 PackColor(const Rgb& rgb)
@@ -2430,6 +2471,12 @@ std::array<UINT8, 256> MakeOutlineRamp(OutlineMode mode, float coverage)
         ramp[i] = static_cast<UINT8>(std::lround(DisplayColor(darkened) * 255.f));
     }
     return ramp;
+}
+
+UINT16 OutlineColor(UINT16 color, const std::array<UINT8, 256>& ramp)
+{
+    const auto rgb = GetRGBColor(color);
+    return Get16BPPColor(FROMRGB(ramp[SGPGetRValue(rgb)], ramp[SGPGetGValue(rgb)], ramp[SGPGetBValue(rgb)]));
 }
 
 void ApplyOutline(Image& image, int width, const std::array<UINT8, 256>& fullRamp,
@@ -2464,10 +2511,10 @@ void ApplyOutline(Image& image, int width, const std::array<UINT8, 256>& fullRam
 
             const auto& ramp = depth <= width ? fullRamp : fringeRamp;
             auto& pixel = image.pixels[(image.top + y) * imageSize + image.left + x];
-            const auto rgb = GetRGBColor(pixel.color);
-            pixel.color = Get16BPPColor(FROMRGB(ramp[SGPGetRValue(rgb)],
-                                               ramp[SGPGetGValue(rgb)],
-                                               ramp[SGPGetBValue(rgb)]));
+            if (pixel.color >> 17)
+                pixel.color |= (depth <= width ? 1u : 2u) << 20;
+            else
+                pixel.color = OutlineColor(static_cast<UINT16>(pixel.color), ramp);
         }
 }
 
@@ -2587,15 +2634,21 @@ struct TriangleLight
 
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                     const XMFLOAT3& c, UINT16 color, const Rgb* colors, const PaletteRamp* paletteRamp,
-                    const TriangleTexture* texture, const TriangleLight* lighting, bool equipment)
+                    const TriangleTexture* texture, const TriangleLight* lighting, bool equipment, unsigned slot)
 {
     VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
             const float z = a.z * wa + b.z * wb + c.z * wc;
             auto& pixel = image.pixels[y * imageSize + x];
             if (z <= pixel.depth)
                 return;
-            UINT16 shaded = color;
-            if (colors)
+            UINT32 shaded = color;
+            if (slot)
+            {
+                const float light = lighting ? lighting->Sample(wa, wb, wc).y : 1.f;
+                const auto level = static_cast<UINT32>(std::lround(std::clamp(light * 64.f, 0.f, 511.f)));
+                shaded |= (slot << 17) | (level << 22);
+            }
+            else if (colors)
             {
                 Rgb interpolated{};
                 for (size_t component = 0; component < interpolated.size(); ++component)
@@ -2676,6 +2729,7 @@ struct PosedPart
     const cgltf_sampler* sampler = nullptr;
     float alphaCutoff = 0;
     UINT16 color = 0;
+    unsigned slot = 0;
     bool pants = false;
     bool equipment = false;
 };
@@ -2699,7 +2753,7 @@ struct PosedFrame
 template<class Sources>
 bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
                  const PoseNodes* bodyJoints, const XMMATRIX* socket,
-                 Sources& config, const BodyColors* bodyColors = nullptr)
+                 Sources& config, const BodyColors* bodyColors = nullptr, bool baseBody = false)
 {
     bool hasMesh = false;
     // Body parts often share the same skin. Resolve each weighted joint once per pose.
@@ -2866,9 +2920,10 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
             const auto configured = !texture && material && material->name ? config.materialColors.find(material->name)
                                                                : config.materialColors.end();
             const bool hasColorOverride = configured != config.materialColors.end();
-            const auto bodyColor = texture ? std::nullopt : BodyMaterialColor(material, bodyColors);
-            part.pants = !texture && !hasColorOverride && bodyColors && frame.pantsRamp && material && material->name &&
-                _stricmp(material->name, "pants") == 0;
+            const auto slot = !texture && !hasColorOverride && bodyColors ? BodySlot(material) : 0;
+            const auto bodyColor = slot ? (*bodyColors)[slot - 1] : std::nullopt;
+            part.slot = baseBody ? slot : 0;
+            part.pants = slot == 1 && frame.pantsRamp.has_value();
             const UINT16 color = hasColorOverride ? Get16BPPColor(configured->second)
                                                  : bodyColor.value_or(PackColor({tint[0], tint[1], tint[2]}));
             auto& vertexColors = part.colors;
@@ -3005,6 +3060,17 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     return true;
 }
 
+UINT16 GradeColor(UINT16 input, const SpriteLighting& settings)
+{
+    const auto rgb = GetRGBColor(input);
+    Rgb color{settings.channel[SGPGetRValue(rgb)], settings.channel[SGPGetGValue(rgb)],
+              settings.channel[SGPGetBValue(rgb)]};
+    const float gray = color[0] * 0.2126f + color[1] * 0.7152f + color[2] * 0.0722f;
+    for (float& channel : color)
+        channel = gray + settings.saturation * (channel - gray);
+    return PackColor(color);
+}
+
 void GradeSprite(Image& image, const RenderSettings& config)
 {
     for (int y = image.top; y < image.bottom; ++y)
@@ -3016,13 +3082,8 @@ void GradeSprite(Image& image, const RenderSettings& config)
             const auto& settings = pixel.equipment ? config.equipmentLighting : config.lighting;
             if (!settings.grade)
                 continue;
-            const auto rgb = GetRGBColor(pixel.color);
-            Rgb color{settings.channel[SGPGetRValue(rgb)], settings.channel[SGPGetGValue(rgb)],
-                      settings.channel[SGPGetBValue(rgb)]};
-            const float gray = color[0] * 0.2126f + color[1] * 0.7152f + color[2] * 0.0722f;
-            for (float& channel : color)
-                channel = gray + settings.saturation * (channel - gray);
-            pixel.color = PackColor(color);
+            if (!(pixel.color >> 17))
+                pixel.color = GradeColor(static_cast<UINT16>(pixel.color), settings);
         }
 }
 
@@ -3115,7 +3176,7 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
             const TriangleLight light{settings, sunDepth, projected, contributions.data(), triangle};
             RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
                            part.color, vertexColors.empty() ? nullptr : colors, paletteRamp,
-                           texture ? &mapped : nullptr, contributions.empty() ? nullptr : &light, equipment);
+                           texture ? &mapped : nullptr, contributions.empty() ? nullptr : &light, equipment, part.slot);
             if (projectShadow)
                 RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
                              shadowVertices[triangle[2]], texture ? &mapped : nullptr);
@@ -3131,7 +3192,6 @@ struct PendingFrame
     SpriteKey key;
     PosedFrame frame;
     size_t bytes;
-    unsigned next = 1;
 };
 
 template<class Sources>
@@ -3149,7 +3209,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
             for (auto& node : pose)
                 if (node.mesh && node.name && gear->hideBody == node.name)
                     node.mesh = nullptr;
-    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, &key.colors))
+    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, &key.colors, key.base))
         return false;
     for (const auto* gear : key.equipment)
     {
@@ -3284,6 +3344,7 @@ class FacingRenderer
         unsigned next = 0;
         unsigned owner = MAX_NUM_SOLDIERS;
         unsigned movementState = 0;
+        bool fullCycle = false;
 
         SpriteKey Sample() const
         {
@@ -3299,7 +3360,10 @@ class FacingRenderer
             return result;
         }
     };
-    std::list<PreloadJob> preload;
+    std::list<PreloadJob> preload, sharedPoses;
+    std::set<std::tuple<const cgltf_data*, const Clip*, unsigned, unsigned>> basePlans;
+    bool baseFull = false, preferShared = false;
+    std::map<const PaletteReplacementType*, PaletteRamp> pantsRamps;
     size_t queuedBytes = 0;
 
     using Clock = std::chrono::steady_clock;
@@ -3350,6 +3414,8 @@ class FacingRenderer
     bool Submit(Worker& worker, SpriteKey key, bool turns, PosedFrame frame = {},
                 bool demand = false, bool queueTurns = false)
     {
+        if (key.base && baseFull)
+            return false;
         unsigned mask = 0;
         const auto start = key.direction;
         for (unsigned i = 0; i < (turns ? 8u : 1u); ++i)
@@ -3385,7 +3451,7 @@ class FacingRenderer
                     key.direction = (result.key.direction + i) % 8;
                     if (!(mask & (1u << key.direction)))
                         continue;
-                    if (worker.yieldTurns.load() && !result.sprites.empty())
+                    if (!key.base && worker.yieldTurns.load() && !result.sprites.empty())
                     {
                         result.remaining.emplace(std::move(frame));
                         break;
@@ -3415,7 +3481,12 @@ class FacingRenderer
             batch.key.direction = view.first;
             const bool demand = (worker.demanded & (1u << view.first)) != 0;
             if (!cache.Contains(batch.key) && !cache.Store(batch.key, std::move(view.second), !demand))
-                warmFull = true;
+            {
+                if (batch.key.base)
+                    baseFull = true;
+                else
+                    warmFull = true;
+            }
             if (demand)
                 for (auto& previous : lastDrawn)
                     if (previous.second.direction == view.first && previous.second.SameAppearance(batch.key))
@@ -3496,8 +3567,40 @@ public:
         return result;
     }
 
-    const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns, float nextTime)
+    UINT16 ResolveColor(UINT32 pixel, const BodyColors& colors, const PaletteReplacementType* pants)
     {
+        const unsigned slot = (pixel >> 17) & 7;
+        const auto tint = colors[slot - 1].value_or(static_cast<UINT16>(pixel));
+        const auto rgb = GetRGBColor(tint);
+        float scale = (pixel >> 22) / (64.f * 255.f);
+        if (slot == 3)
+            scale *= config.skinBrightness;
+        const Rgb shaded{SGPGetRValue(rgb) * scale, SGPGetGValue(rgb) * scale, SGPGetBValue(rgb) * scale};
+        UINT16 result = PackColor(shaded);
+        if (slot == 1 && pants)
+        {
+            auto ramp = pantsRamps.find(pants);
+            if (ramp == pantsRamps.end())
+                ramp = pantsRamps.emplace(pants, MakePaletteRamp(*pants)).first;
+            result = ramp->second[Brightness(shaded)];
+        }
+        if (config.lighting.grade)
+            result = GradeColor(result, config.lighting);
+        const auto outline = (pixel >> 20) & 3;
+        return outline ? OutlineColor(result, outline == 1 ? raster.fullRamp : raster.fringeRamp) : result;
+    }
+
+    const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns, float nextTime, float firstTime,
+                                      bool gearReady)
+    {
+        if (!gearReady)
+        {
+            auto base = key.Base();
+            if (const auto* hit = cache.Find(base))
+                return hit;
+            base.time = firstTime;
+            return cache.Find(base);
+        }
         if (!config.asyncRendering || !config.spriteCacheBytes)
             return Demand(std::move(key), turns);
 
@@ -3514,6 +3617,10 @@ public:
             lastDrawn.insert_or_assign(owner, key);
             return hit;
         }
+        // Preserve the stride and facing while the equipped version renders.
+        auto base = key.Base();
+        if (const auto* shared = cache.Find(base))
+            return shared;
         const auto previous = lastDrawn.find(owner);
         if (previous != lastDrawn.end() && previous->second.direction == key.direction &&
             previous->second.SameAppearance(key))
@@ -3526,7 +3633,16 @@ public:
             lastDrawn.insert_or_assign(owner, *compatible);
             return cache.Find(*compatible);
         }
-        return nullptr;
+        // The first pose for this facing may be hundreds of entries behind
+        // the recent views. Keep the requested clip, equipment and direction.
+        key.time = firstTime;
+        if (const auto* first = cache.Find(key))
+        {
+            lastDrawn.insert_or_assign(owner, key);
+            return first;
+        }
+        base.time = firstTime;
+        return cache.Find(base);
     }
 
     size_t CachedSprites() const { return cache.Count(); }
@@ -3549,7 +3665,6 @@ public:
         GetLocalTime(&stamp);
         constexpr double mib = 1024.0 * 1024.0;
         const double percent = cache.BudgetBytes() ? 100.0 * cache.UsedBytes() / cache.BudgetBytes() : 0.0;
-        // Speculative stores never evict existing entries during this synchronous pass.
         log << std::setfill('0') << stamp.wYear << '-' << std::setw(2) << stamp.wMonth << '-'
             << std::setw(2) << stamp.wDay << ' ' << std::setw(2) << stamp.wHour << ':'
             << std::setw(2) << stamp.wMinute << ':' << std::setw(2) << stamp.wSecond
@@ -3557,11 +3672,15 @@ public:
             << " level=" << static_cast<int>(gbWorldSectorZ)
             << std::fixed << std::setprecision(1) << " | elapsed=" << elapsed.count()
             << " ms budget=" << config.preloadBudget.count() << " ms"
-            << " | sprites added=" << cache.Count() - before << " total=" << cache.Count()
+            << " | sprites added=" << static_cast<long long>(cache.Count()) - static_cast<long long>(before)
+            << " total=" << cache.Count() << " shared base=" << cache.BaseCount()
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
             << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
             << " | assets pending=" << (config.Busy() ? "yes" : "no")
-            << " | pending preload jobs=" << preload.size() << " turn jobs=" << pending.size() << '\n';
+            << " | pending preload jobs=" << preload.size() << " base jobs=" << sharedPoses.size()
+            << " turn jobs=" << pending.size()
+            << " active batches=" << std::count_if(workers.begin(), workers.end(),
+                [](const Worker& worker) { return worker.task.valid() && !worker.discard; }) << '\n';
     }
 
     void ResetSector()
@@ -3569,6 +3688,11 @@ public:
         pending.clear();
         queuedBytes = 0;
         preload.clear();
+        sharedPoses.clear();
+        cache.ClearBases();
+        basePlans.clear();
+        pantsRamps.clear();
+        baseFull = preferShared = false;
         planned.clear();
         movement.clear();
         nextScan = {};
@@ -3583,8 +3707,23 @@ public:
         }
     }
 
+    void QueueBase(const SpriteKey& key, const Clip& clip, unsigned count, bool turns, bool movementClip)
+    {
+        if (!config.asyncRendering || !count || baseFull)
+            return;
+        const bool all = turns && config.renderAllDirections;
+        // A single shared first pose covers long idle and aiming clips.
+        if (!movementClip)
+            count = 1;
+        if (!basePlans.emplace(key.model, &clip, count, all ? 8u : key.direction).second)
+            return;
+        PreloadJob job{key.Base(), &clip, config.Range(*key.animation), count, all, 0,
+                       MAX_NUM_SOLDIERS, 0, movementClip};
+        sharedPoses.push_back(std::move(job));
+    }
+
     void QueuePreload(SpriteKey key, const Clip& clip, unsigned count, bool fillDirections,
-                      unsigned owner = MAX_NUM_SOLDIERS)
+                      unsigned owner, bool fullCycle)
     {
         if (!config.spriteCacheBytes)
             return;
@@ -3599,52 +3738,24 @@ public:
             if (duration > 0 && samples <= 4096)
                 count = static_cast<unsigned>(samples) + (clip.loop ? 0u : 1u);
         }
+        QueueBase(key, clip, count, fillDirections, fullCycle);
         if (count)
-            preload.push_back({std::move(key), &clip, range, count, fillDirections, 0, owner});
+            preload.push_back({std::move(key), &clip, range, count, fillDirections, 0, owner, 0, fullCycle});
     }
 
-    // Round-robin so everyone gets a first step before anyone gets a second.
-    // Keep only sprite keys here, never soldier pointers or live playback clocks.
-    bool WarmOne()
+    void WarmUntil(Clock::time_point deadline)
     {
-        if (preload.empty())
-            return false;
-        auto& job = preload.front();
-        auto key = job.Sample();
-        if (!cache.Contains(key))
+        // Use the same workers and pose batches as tactical warmup. Leave any
+        // unfinished batches in flight when the loading budget expires.
+        while (Clock::now() < deadline)
         {
-            PosedFrame frame;
-            if (!PrepareFrame(config, key, frame))
-            {
-                preload.pop_front();
-                return true;
-            }
-            if (!Render(key, frame, true))
-            {
-                preload.clear();
-                return false;
-            }
-            // Queue nearby facings for the first pose of each action.
-            if (!job.next && job.fillDirections)
-                QueueDirections(key, std::move(frame));
-        }
-        if (++job.next == job.count)
-            preload.pop_front();
-        else
-            preload.splice(preload.end(), preload, preload.begin());
-        return true;
-    }
-
-    void WarmUntil(std::chrono::steady_clock::time_point deadline)
-    {
-        // Finish current facings first, then spend spare loading time on queued turns.
-        while (std::chrono::steady_clock::now() < deadline)
-        {
-            if (WarmOne())
-                continue;
-            if (pending.empty())
+            BackgroundStep();
+            const auto active = std::count_if(workers.begin(), workers.end(),
+                [](const Worker& worker) { return worker.task.valid(); });
+            if (!active && (warmFull || (sharedPoses.empty() && preload.empty() && pending.empty())))
                 break;
-            FillOneDirection();
+            if (active)
+                Sleep(1);
         }
     }
 
@@ -3669,12 +3780,13 @@ public:
         }
         if (!key || !clip || !count || clip->playback == Playback::Independent)
             return;
-        // The load-time current-facing job is now covered by this full cycle.
+        QueueBase(*key, *clip, count, turns, true);
+        // Replace the load-time plan with the latest equipment and frame count.
         preload.remove_if([&](const PreloadJob& job) {
             return job.owner == owner && (job.clip == clip || job.key.equipment != key->equipment);
         });
         auto& job = planned.emplace(id, PreloadJob{*key, clip, config.Range(*key->animation),
-                                                   count, all, 0, owner, state}).first->second;
+                                                   count, all, 0, owner, state, true}).first->second;
         movement.push_back(job);
     }
 
@@ -3747,8 +3859,9 @@ private:
             queuedBytes = 0;
             movement.clear();
             preload.clear();
-            return;
         }
+        if (baseFull || !config.asyncRendering)
+            sharedPoses.clear();
         while (!upcoming.empty())
         {
             auto request = std::move(upcoming.front());
@@ -3760,10 +3873,14 @@ private:
         // asynchronous pose, with the skin shared by every missing view.
         for (unsigned i = 0; i < 16; ++i)
         {
-            if (!movement.empty() || !preload.empty())
+            if (!sharedPoses.empty() || !movement.empty() || !preload.empty())
             {
-                const bool moving = !movement.empty();
-                auto& queue = moving ? movement : preload;
+                // Cover every shared facing before personalized warmup. Then
+                // alternate cycles so a large squad cannot starve the bases.
+                const bool shared = !sharedPoses.empty() && (!sharedPoses.front().next ||
+                    preferShared || (movement.empty() && preload.empty()));
+                const bool moving = !shared && !movement.empty();
+                auto& queue = shared ? sharedPoses : (moving ? movement : preload);
                 if (moving)
                 {
                     // First steps for everyone, then prioritize group runs.
@@ -3779,13 +3896,16 @@ private:
                 auto& job = queue.front();
                 auto key = job.Sample();
                 const bool turns = job.fillDirections && config.renderAllDirections &&
-                                   (moving || job.next == 0);
+                                   (job.fullCycle || job.next == 0);
                 if (++job.next == job.count)
                     queue.pop_front();
                 else
                     queue.splice(queue.end(), queue, queue.begin());
                 if (Submit(worker, std::move(key), turns))
+                {
+                    preferShared = !shared;
                     return;
+                }
             }
             else if (!pending.empty())
             {
@@ -3800,28 +3920,6 @@ private:
         }
     }
 
-public:
-    void FillOneDirection()
-    {
-        // Nearest turns first. A view requested in the meantime is already cached.
-        constexpr unsigned offsets[] = {1, 7, 2, 6, 3, 5, 4};
-        while (!pending.empty())
-        {
-            auto& job = pending.front();
-            auto key = job.key;
-            key.direction = (key.direction + offsets[job.next - 1]) % 8;
-            const bool missing = !cache.Contains(key);
-            const bool full = missing && !Render(key, job.frame, true);
-            if (full || ++job.next == 8)
-            {
-                queuedBytes -= job.bytes;
-                pending.pop_front();
-            }
-            if (missing)
-                return;
-        }
-        WarmOne();
-    }
 };
 
 Config& SoldierConfig()
@@ -3865,7 +3963,7 @@ const cgltf_animation* SelectAnimation(const cgltf_data& asset, const Clip& clip
 }
 
 std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldier, const Clip& clip,
-                                       std::vector<const Gear*> equipment)
+                                       std::vector<const Gear*> equipment, bool* gearReady = nullptr)
 {
     const auto body = config.bodies.find(soldier.ubBodyType);
     if (body == config.bodies.end() || soldier.ubDirection >= 8)
@@ -3876,7 +3974,11 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
         return std::nullopt;
     for (const auto* gear : equipment)
         if (!config.Load(gear->path))
-            return std::nullopt;
+        {
+            if (!gearReady)
+                return std::nullopt;
+            *gearReady = false;
+        }
     const auto* animation = SelectAnimation(*animations, clip);
     if (!animation)
         return std::nullopt;
@@ -3934,6 +4036,8 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
         unsigned count;
         bool turns;
         unsigned owner;
+        bool movement;
+        bool player;
     };
     std::vector<Plan> ready;
     for (const UINT16 state : {WALKING, RUNNING, CRAWLING, STANDING, CROUCHING, PRONE,
@@ -3957,13 +4061,20 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
                 continue;
             if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
                 ready.push_back({std::move(*key), clip, PlaybackFrames(state, surface, *clip).count,
-                                       gAnimSurfaceDatabase[surface].uiNumDirections == 8, static_cast<unsigned>(soldier->ubID)});
+                                 gAnimSurfaceDatabase[surface].uiNumDirections == 8, static_cast<unsigned>(soldier->ubID),
+                                 state == WALKING || state == RUNNING || state == CRAWLING, soldier->bTeam == OUR_TEAM});
         }
     }
     config.sectorPending = config.Busy();
     if (!config.sectorPending)
+    {
+        // Round-robin dispatch covers a first pose in every direction before
+        // the next stride. Give controllable soldiers first access to the budget.
+        std::stable_partition(ready.begin(), ready.end(),
+            [](const Plan& job) { return job.player && job.movement; });
         for (auto& job : ready)
-            renderer.QueuePreload(std::move(job.key), *job.clip, job.count, job.turns, job.owner);
+            renderer.QueuePreload(std::move(job.key), *job.clip, job.count, job.turns, job.owner, job.movement);
+    }
 }
 
 void PreloadGltfMovement(const char* source)
@@ -3971,8 +4082,8 @@ void PreloadGltfMovement(const char* source)
     const auto start = std::chrono::steady_clock::now();
     auto& config = SoldierConfig();
     auto& renderer = SoldierRenderer();
-    const auto before = renderer.CachedSprites();
     renderer.ResetSector();
+    const auto before = renderer.CachedSprites();
     config.sectorPending = false;
     if (config.bodies.empty() || !config.spriteCacheBytes)
     {
@@ -3998,7 +4109,11 @@ void PreloadGltfMovement(const char* source)
 void PollGltfRenderSettings()
 {
     if (activeRenderer && activeRenderer->ReloadSettings())
+    {
+        // Recreate protected bases with the new lighting and projection.
+        SoldierConfig().sectorPending = true;
         SetRenderFlags(RENDER_FLAG_FULL);
+    }
 }
 
 void ServiceGltfWarmup()
@@ -4072,7 +4187,8 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
     if (!clipConfig || !framesPerDirection)
         return false;
-    auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment));
+    bool gearReady = true;
+    auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment), &gearReady);
     if (!key)
         return false;
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
@@ -4106,8 +4222,10 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             nextTime = SampleTime(*clipConfig, range, next, span.count, 0);
         }
     }
+    const auto colors = key->colors;
+    const auto* pants = key->pants;
     const auto* sprite = renderer.RequestDraw(slot, std::move(*key),
-        gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime);
+        gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime, clipConfig->startTime.value_or(range.first), gearReady);
     if (!sprite)
         return false;
     const auto& bodyLayer = sprite->body;
@@ -4177,9 +4295,11 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     for (int py = bodyBounds.iTop; py < bodyBounds.iBottom; ++py)
         for (int px = bodyBounds.iLeft; px < bodyBounds.iRight; ++px)
         {
-            const auto pixel = bodyLayer.At(px - x, py - y);
+            auto pixel = bodyLayer.At(px - x, py - y);
             if (pixel == RenderedSprite::transparent)
                 continue;
+            if (pixel >> 17)
+                pixel = renderer.ResolveColor(pixel, colors, pants);
             const auto offset = py * stride + px;
             if (testZ && depth[offset] > depthAt(px))
             {
