@@ -9,6 +9,7 @@
 #include <chrono>
 #include <fstream>
 #include <future>
+#include <functional>
 #include <atomic>
 #include <iomanip>
 #include <limits>
@@ -33,6 +34,7 @@
 #include "Animation Control.h"
 #include "Animation Data.h"
 #include "FileMan.h"
+#include <vfs/Core/vfs.h>
 #include "LogicalBodyTypes/BodyTypeDB.h"
 #include "LogicalBodyTypes/EnumeratorDB.h"
 #include "Soldier Control.h"
@@ -193,9 +195,50 @@ std::string AssetPath(std::string path, const char* uri)
     return path;
 }
 
+// Resolve the winning mod layer on the game thread. Directory files can
+// then use a private handle. Archive members must use JA2's shared reader.
+struct AssetSource
+{
+    std::wstring physical;
+    std::vector<BYTE> packed;
+
+    explicit AssetSource(const std::string& path)
+    {
+        if (path.empty())
+            return;
+        auto* file = getVFS()->getFile(vfs::Path(path.c_str()));
+        if (!file)
+            return;
+        vfs::Path real;
+        if (!file->_getRealPath(real))
+        {
+            packed = ReadFile(path);
+            return;
+        }
+        wchar_t full[MAX_PATH];
+        const DWORD length = GetFullPathNameW(real.c_str(), MAX_PATH, full, nullptr);
+        if (length && length < MAX_PATH)
+            physical.assign(full, length);
+    }
+
+    std::vector<BYTE> Read()
+    {
+        if (physical.empty())
+            return std::move(packed);
+        std::ifstream input(physical.c_str(), std::ios::binary | std::ios::ate);
+        const std::streamoff size = input.tellg();
+        if (size <= 0 || size > maxFileSize)
+            return {};
+        std::vector<BYTE> bytes(static_cast<size_t>(size));
+        if (!input.seekg(0).read(reinterpret_cast<char*>(bytes.data()), size))
+            return {};
+        return bytes;
+    }
+};
+
 struct Asset
 {
-    explicit Asset(const std::string& path) : bytes(ReadFile(path))
+    explicit Asset(std::vector<BYTE> source) : bytes(std::move(source))
     {
         cgltf_options options{};
         cgltf_data* parsed = nullptr;
@@ -206,15 +249,8 @@ struct Asset
             return;
         if (parsed->buffers_count && parsed->buffers[0].uri)
         {
-            auto& buffer = parsed->buffers[0];
-            const auto bin = AssetPath(path, buffer.uri);
-            if (bin.empty() || !buffer.size)
-                return;
-            binary = ReadFile(bin);
-            if (binary.size() < buffer.size)
-                return;
-            buffer.data = binary.data();
-            buffer.data_free_method = cgltf_data_free_method_none;
+            external = std::move(candidate);
+            return;
         }
         else if (parsed->file_type != cgltf_file_type_glb ||
                  cgltf_load_buffers(&options, parsed, nullptr) != cgltf_result_success)
@@ -224,7 +260,20 @@ struct Asset
     }
 
     std::vector<BYTE> bytes;
+    void Attach(std::vector<BYTE> source)
+    {
+        auto& buffer = external->buffers[0];
+        binary = std::move(source);
+        if (!buffer.size || binary.size() < buffer.size)
+            return;
+        buffer.data = binary.data();
+        buffer.data_free_method = cgltf_data_free_method_none;
+        if (cgltf_validate(external.get()) == cgltf_result_success)
+            data = std::move(external);
+    }
+
     std::vector<BYTE> binary;
+    std::unique_ptr<cgltf_data, decltype(&cgltf_free)> external{nullptr, cgltf_free};
     std::unique_ptr<cgltf_data, decltype(&cgltf_free)> data{nullptr, cgltf_free};
 };
 
@@ -1424,7 +1473,173 @@ struct SettingsWatch
     }
 };
 
-struct Config : RenderSettings
+// Serial I/O lane, independent of the raster workers. Only the game thread
+// changes maps or publishes entries. A worker fills a single unpublished
+// object. The addresses remain stable across unordered_map rehashes.
+struct ModelCache
+{
+    std::unordered_map<std::string, std::string> materialTextures;
+    bool sectorPending = false;
+
+private:
+    struct Entry
+    {
+        std::unique_ptr<Asset> asset;
+        const cgltf_data* ready = nullptr;
+        bool complete = false;
+    };
+    struct Job
+    {
+        std::string path;
+        std::function<void(std::vector<BYTE>)> work;
+        std::function<void()> finish;
+    };
+    std::unordered_map<std::string, Entry> assets;
+    std::unordered_map<std::string, Texture> shared;
+    std::unordered_map<const cgltf_image*, const Texture*> textures;
+    std::unordered_map<const cgltf_image*, Texture> embedded;
+    std::list<Job> jobs;
+    // Last member so destruction joins the task before releasing its inputs.
+    std::future<void> task;
+
+    static std::string PathKey(std::string key)
+    {
+        std::replace(key.begin(), key.end(), '/', '\\');
+        for (auto& c : key)
+            if (c >= 'A' && c <= 'Z')
+                c += 'a' - 'A';
+        return key;
+    }
+
+    Texture* QueueTexture(const std::string& path)
+    {
+        auto entry = shared.try_emplace(PathKey(path));
+        auto* texture = &entry.first->second;
+        if (entry.second)
+            jobs.push_back({path, [texture](std::vector<BYTE> bytes) {
+                *texture = DecodeTexture(bytes.data(), bytes.size());
+            }, {}});
+        return texture;
+    }
+
+    void Dependencies(Entry& entry, const std::string& path)
+    {
+        const auto* asset = entry.asset ? entry.asset->data.get() : nullptr;
+        for (size_t i = 0; asset && i < asset->materials_count; ++i)
+        {
+            const auto& material = asset->materials[i];
+            if (material.name)
+            {
+                const auto it = materialTextures.find(material.name);
+                if (it != materialTextures.end())
+                    QueueTexture(it->second);
+            }
+            const auto* base = material.pbr_metallic_roughness.base_color_texture.texture;
+            const auto* image = base ? base->image : nullptr;
+            if (!image || textures.count(image))
+                continue;
+            const Texture* result = nullptr;
+            if (const auto* view = image->buffer_view)
+            {
+                auto* texture = &embedded[image];
+                jobs.push_back({{}, [texture, view](std::vector<BYTE>) {
+                    *texture = DecodeTexture(cgltf_buffer_view_data(view), view->size);
+                }, {}});
+                result = texture;
+            }
+            else if (image->uri)
+            {
+                const auto file = AssetPath(path, image->uri);
+                if (!file.empty())
+                    result = QueueTexture(file);
+            }
+            textures.emplace(image, result);
+        }
+        // FIFO barrier includes textures queued by earlier assets. Never cache
+        // a white or partially equipped pose while a dependency is in flight.
+        jobs.push_back({{}, {}, [&entry, asset] {
+            entry.ready = asset;
+            entry.complete = true;
+        }});
+    }
+
+public:
+    const cgltf_data* Load(const std::string& path)
+    {
+        auto inserted = assets.try_emplace(path);
+        auto& entry = inserted.first->second;
+        if (inserted.second)
+            jobs.push_back({path, [&entry](std::vector<BYTE> bytes) {
+                entry.asset = std::make_unique<Asset>(std::move(bytes));
+            }, [this, &entry, path] {
+                if (entry.asset && entry.asset->external)
+                {
+                    const auto file = AssetPath(path, entry.asset->external->buffers[0].uri);
+                    jobs.push_back({file, [&entry](std::vector<BYTE> bytes) {
+                        entry.asset->Attach(std::move(bytes));
+                    }, [this, &entry, path] { Dependencies(entry, path); }});
+                }
+                else
+                    Dependencies(entry, path);
+            }});
+        return entry.ready;
+    }
+
+    const Texture* SharedTexture(const std::string& path) const
+    {
+        const auto& texture = shared.at(PathKey(path));
+        return texture.pixels.empty() ? nullptr : &texture;
+    }
+
+    const Texture* LoadTexture(const cgltf_image* image) const
+    {
+        const auto it = textures.find(image);
+        return it == textures.end() || !it->second || it->second->pixels.empty() ? nullptr : it->second;
+    }
+
+    // Reserve the highest-priority binding while loading. Only a completed
+    // failure permits the next family or class fallback.
+    bool AvailableOrPending(const std::string& path)
+    {
+        return Load(path) || !assets.at(path).complete;
+    }
+
+    bool Busy() const { return !jobs.empty(); }
+
+    void PumpAssets()
+    {
+        while (!jobs.empty())
+        {
+            auto& job = jobs.front();
+            if (job.work)
+            {
+                try
+                {
+                    if (!task.valid())
+                    {
+                        task = std::async(std::launch::async,
+                            [source = AssetSource(job.path), work = job.work]() mutable {
+                                work(source.Read());
+                            });
+                        return;
+                    }
+                    if (task.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
+                        return;
+                    task.get();
+                }
+                catch (const std::exception&)
+                {
+                    // A failed read or task leaves an empty asset or texture.
+                }
+            }
+            if (job.finish)
+                job.finish();
+            jobs.pop_front();
+        }
+    }
+};
+
+struct Config : RenderSettings, ModelCache
 {
     SettingsWatch watch;
 
@@ -1562,7 +1777,7 @@ struct Config : RenderSettings
             if (found == slot.second.end())
                 continue;
             for (const auto* visual : found->second)
-                if (Load(visual->path))
+                if (AvailableOrPending(visual->path))
                 {
                     result.push_back(visual);
                     break;
@@ -1579,8 +1794,8 @@ struct Config : RenderSettings
                     continue;
                 // Replacing the base pointer makes the first viable variant win.
                 const auto target = std::find(result.begin(), result.end(), gear.base);
-                if (target == result.end() || !Load(gear.path) ||
-                    (!variant.extra.path.empty() && !Load(variant.extra.path)))
+                if (target == result.end() || !AvailableOrPending(gear.path) ||
+                    (!variant.extra.path.empty() && !AvailableOrPending(variant.extra.path)))
                     continue;
                 *target = &gear;
                 if (!variant.extra.path.empty())
@@ -1674,63 +1889,6 @@ struct Config : RenderSettings
         return find(clips);
     }
 
-    const cgltf_data* Load(const std::string& path)
-    {
-        auto found = assets.find(path);
-        if (found == assets.end())
-        {
-            found = assets.emplace(path, std::make_unique<Asset>(path)).first;
-            const auto* asset = found->second->data.get();
-            for (size_t i = 0; asset && i < asset->images_count; ++i)
-            {
-                const auto& image = asset->images[i];
-                if (image.uri && !image.buffer_view)
-                {
-                    auto file = AssetPath(path, image.uri);
-                    if (!file.empty())
-                        imageFiles.emplace(&image, std::move(file));
-                }
-            }
-        }
-        return found->second->data.get();
-    }
-
-    const Texture* SharedTexture(const std::string& path)
-    {
-        auto key = path;
-        std::replace(key.begin(), key.end(), '/', '\\');
-        for (char& c : key)
-            if (c >= 'A' && c <= 'Z')
-                c += 'a' - 'A';
-        auto entry = shared.try_emplace(key);
-        if (entry.second)
-        {
-            auto bytes = ReadFile(path);
-            entry.first->second = DecodeTexture(bytes.data(), bytes.size());
-        }
-        return entry.first->second.pixels.empty() ? nullptr : &entry.first->second;
-    }
-
-    const Texture* LoadTexture(const cgltf_image* image)
-    {
-        if (!image)
-            return nullptr;
-        if (const auto it = textures.find(image); it != textures.end())
-            return it->second;
-        const Texture* result = nullptr;
-        if (const auto* view = image->buffer_view)
-        {
-            auto& texture = embedded[image];
-            texture = DecodeTexture(cgltf_buffer_view_data(view), view->size);
-            if (!texture.pixels.empty())
-                result = &texture;
-        }
-        else if (const auto file = imageFiles.find(image); file != imageFiles.end())
-            result = SharedTexture(file->second);
-        textures.emplace(image, result);
-        return result;
-    }
-
     ClipRange Range(const cgltf_animation& animation)
     {
         const auto cached = ranges.find(&animation);
@@ -1764,13 +1922,7 @@ struct Config : RenderSettings
     EquipmentFilters filters;
     std::vector<Gear> equipment;
     std::map<unsigned, std::unordered_map<unsigned, std::vector<const Gear*>>> bySlot;
-    std::unordered_map<std::string, std::unique_ptr<Asset>> assets;
     std::unordered_map<const cgltf_animation*, ClipRange> ranges;
-    std::unordered_map<std::string, std::string> materialTextures;
-    std::unordered_map<const cgltf_image*, std::string> imageFiles;
-    std::unordered_map<const cgltf_image*, Texture> embedded;
-    std::unordered_map<std::string, Texture> shared;
-    std::unordered_map<const cgltf_image*, const Texture*> textures;
 };
 
 const cgltf_accessor* Attribute(const cgltf_primitive& primitive, cgltf_attribute_type type, int set = 0)
@@ -3391,6 +3543,7 @@ public:
             << " | sprites added=" << cache.Count() - before << " total=" << cache.Count()
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
             << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
+            << " | assets pending=" << (config.Busy() ? "yes" : "no")
             << " | pending preload jobs=" << preload.size() << " turn jobs=" << pending.size() << '\n';
     }
 
@@ -3704,6 +3857,9 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
     const auto* animations = config.Load(clip.path);
     if (!model || !model->nodes_count || !animations)
         return std::nullopt;
+    for (const auto* gear : equipment)
+        if (!config.Load(gear->path))
+            return std::nullopt;
     const auto* animation = SelectAnimation(*animations, clip);
     if (!animation)
         return std::nullopt;
@@ -3750,20 +3906,19 @@ FrameSpan PlaybackFrames(UINT16 state, UINT16 surface, const Clip& clip)
 }
 }
 
-void PreloadGltfMovement(const char* source)
+// Re-resolve on completion rather than retaining live soldiers across frames.
+// This also handles a failed specific asset selecting a fallback with a different clip.
+static void PlanSector(Config& config, FacingRenderer& renderer)
 {
-    const auto start = std::chrono::steady_clock::now();
-    auto& config = SoldierConfig();
-    auto& renderer = SoldierRenderer();
-    const auto before = renderer.CachedSprites();
-    renderer.ResetSector();
-    if (config.bodies.empty() || !config.spriteCacheBytes)
+    struct Plan
     {
-        renderer.LogPreload(source, start, before);
-        return;
-    }
-
-    const auto until = std::chrono::steady_clock::now() + config.preloadBudget;
+        SpriteKey key;
+        const Clip* clip;
+        unsigned count;
+        bool turns;
+        unsigned owner;
+    };
+    std::vector<Plan> ready;
     for (const UINT16 state : {WALKING, RUNNING, CRAWLING, STANDING, CROUCHING, PRONE,
                                AIM_RIFLE_STAND, AIM_RIFLE_CROUCH, AIM_RIFLE_PRONE,
                                AIM_DUAL_STAND, AIM_DUAL_CROUCH, AIM_DUAL_PRONE, AIM_ALTERNATIVE_STAND})
@@ -3784,11 +3939,41 @@ void PreloadGltfMovement(const char* source)
             if (!clip)
                 continue;
             if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
-                renderer.QueuePreload(std::move(*key), *clip, PlaybackFrames(state, surface, *clip).count,
-                                       gAnimSurfaceDatabase[surface].uiNumDirections == 8, soldier->ubID);
+                ready.push_back({std::move(*key), clip, PlaybackFrames(state, surface, *clip).count,
+                                       gAnimSurfaceDatabase[surface].uiNumDirections == 8, static_cast<unsigned>(soldier->ubID)});
         }
     }
-    // The tactical worker picks up unfinished jobs after the soft loading budget.
+    config.sectorPending = config.Busy();
+    if (!config.sectorPending)
+        for (auto& job : ready)
+            renderer.QueuePreload(std::move(job.key), *job.clip, job.count, job.turns, job.owner);
+}
+
+void PreloadGltfMovement(const char* source)
+{
+    const auto start = std::chrono::steady_clock::now();
+    auto& config = SoldierConfig();
+    auto& renderer = SoldierRenderer();
+    const auto before = renderer.CachedSprites();
+    renderer.ResetSector();
+    config.sectorPending = false;
+    if (config.bodies.empty() || !config.spriteCacheBytes)
+    {
+        renderer.LogPreload(source, start, before);
+        return;
+    }
+
+    const auto until = std::chrono::steady_clock::now() + config.preloadBudget;
+    PlanSector(config, renderer);
+    while (config.sectorPending && std::chrono::steady_clock::now() < until)
+    {
+        config.PumpAssets();
+        if (!config.Busy())
+            PlanSector(config, renderer);
+        else
+            Sleep(1);
+    }
+    // The frame service picks up unfinished assets and poses after the soft loading budget.
     renderer.WarmUntil(until);
     renderer.LogPreload(source, start, before);
 }
@@ -3804,9 +3989,13 @@ void ServiceGltfWarmup()
     if (!activeRenderer)
         return;
     auto& config = SoldierConfig();
+    // Poll only between frames so bounds and draw always see the same assets.
+    config.PumpAssets();
     if (!config.spriteCacheBytes || config.bodies.empty())
         return;
-    if (activeRenderer->ScanDue())
+    if (config.sectorPending && !config.Busy())
+        PlanSector(config, *activeRenderer);
+    if (!config.sectorPending && activeRenderer->ScanDue())
     {
         std::set<unsigned> present;
         for (UINT32 i = 0; i < guiNumMercSlots; ++i)
@@ -3844,6 +4033,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     auto& config = SoldierConfig();
     if (!config.bodies.count(soldier.ubBodyType))
         return false;
+    // A first draw can precede sector preload. Register the frame service
+    // before queuing assets, even when no sprite is ready on this draw.
+    auto& renderer = SoldierRenderer();
     auto equipment = config.Equipped(soldier);
     const auto* clipConfig = config.FindClip(soldier, soldier.usAnimState, surface, equipment);
     // Bounds measurement and drawing must see the same clock, even across a timer tick.
@@ -3897,7 +4089,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             nextTime = SampleTime(*clipConfig, range, next, span.count, 0);
         }
     }
-    const auto* sprite = SoldierRenderer().RequestDraw(slot, std::move(*key),
+    const auto* sprite = renderer.RequestDraw(slot, std::move(*key),
         gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime);
     if (!sprite)
         return false;
