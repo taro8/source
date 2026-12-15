@@ -1210,6 +1210,8 @@ constexpr auto renderOverride = "ANIMS\\Gltf\\CharacterRenderSettings.Override";
 
 // Read the effective values through JA2's INI reader. During a live edit we must
 // distinguish a malformed value from an intentionally omitted optional setting.
+enum class OutlineMode { Multiply, Darken };
+
 struct RenderSettings
 {
     SpriteLighting lighting, equipmentLighting;
@@ -1230,6 +1232,7 @@ struct RenderSettings
     bool asyncRendering = true;
     unsigned renderWorkers = 2;
     size_t spriteCacheBytes = 32 * 1024 * 1024;
+    OutlineMode outlineMode = OutlineMode::Multiply;
     float outlineWidth = 1.f;
     float outlineStrength = 0;
     float skinBrightness = 1.f;
@@ -1279,6 +1282,18 @@ struct RenderSettings
         offsetX = read("Camera", "OFFSET_X", 0.f, -127, 127);
         offsetY = read("Camera", "OFFSET_Y", 0.f, -127, 127);
         pixelSize = read("Appearance", "PIXEL_SIZE", 1.f, 1, imageSize);
+        char mode[32]{};
+        ini.ReadString("Appearance", "OUTLINE_MODE", "", mode, sizeof(mode));
+        if (*mode)
+        {
+            scalarKeys.insert("Appearance/OUTLINE_MODE");
+            if (_stricmp(mode, "Darken") == 0)
+                outlineMode = OutlineMode::Darken;
+            else if (_stricmp(mode, "Multiply") == 0)
+                outlineMode = OutlineMode::Multiply;
+            else
+                valid = false;
+        }
         outlineWidth = read("Appearance", "OUTLINE_WIDTH", 1.f, 0, imageSize);
         outlineStrength = read("Appearance", "OUTLINE_STRENGTH", 0.f, 0, 1);
         skinBrightness = std::pow(read("Appearance", "SKIN_BRIGHTNESS", 1.f, 0.01f, 32), 1.f / 2.2f);
@@ -2399,7 +2414,7 @@ float DisplayColor(float linear)
     return linear <= 0.0031308f ? 12.92f * linear : 1.055f * std::pow(linear, 1.f / 2.4f) - 0.055f;
 }
 
-std::array<UINT8, 256> MakeOutlineRamp(float coverage)
+std::array<UINT8, 256> MakeOutlineRamp(OutlineMode mode, float coverage)
 {
     // FullBodyGroup Darken color in the Photobooth compositor, in linear RGB.
     constexpr float outlineGray = 0.01639115f;
@@ -2409,7 +2424,9 @@ std::array<UINT8, 256> MakeOutlineRamp(float coverage)
         const float display = i / 255.f;
         const float linear = display <= 0.04045f
             ? display / 12.92f : std::pow((display + 0.055f) / 1.055f, 2.4f);
-        const float darkened = linear + coverage * ((std::min)(outlineGray, linear) - linear);
+        // Blending toward black scales all linear RGB channels by the same factor.
+        const float target = mode == OutlineMode::Multiply ? 0.f : (std::min)(outlineGray, linear);
+        const float darkened = linear + coverage * (target - linear);
         ramp[i] = static_cast<UINT8>(std::lround(DisplayColor(darkened) * 255.f));
     }
     return ramp;
@@ -3222,9 +3239,9 @@ struct SpriteRaster
 
     void UpdateOutline(const RenderSettings& config)
     {
-        fullRamp = MakeOutlineRamp(config.outlineStrength);
+        fullRamp = MakeOutlineRamp(config.outlineMode, config.outlineStrength);
         const float fraction = config.outlineWidth - std::floor(config.outlineWidth);
-        fringeRamp = MakeOutlineRamp(config.outlineStrength * fraction);
+        fringeRamp = MakeOutlineRamp(config.outlineMode, config.outlineStrength * fraction);
     }
     std::optional<RenderedSprite> Draw(const RenderSettings& config, const SpriteKey& key, const PosedFrame& frame)
     {
