@@ -216,8 +216,9 @@ class GltfGpu
         XMFLOAT3X3 m;
         XMStoreFloat3x3(&m, basis);
         float x0 = FLT_MAX, y0 = FLT_MAX, z0 = FLT_MAX, x1 = -FLT_MAX, y1 = -FLT_MAX;
-        for (const auto& part : frame.parts)
+        for (const auto* posedPart : frame.parts)
         {
+            const auto& part = *posedPart;
             const auto* points = part.positions.data();
             const auto count = part.positions.size();
             for (size_t i = 0; i < count; ++i)
@@ -294,8 +295,9 @@ class GltfGpu
             }
             UINT start = 0;
             INT base = 0;
-            for (const auto& part : frame.parts)
+            for (const auto* posedPart : frame.parts)
             {
+                const auto& part = *posedPart;
                 const UINT flags = (part.texture ? 1u : 0u) | (!part.normals.empty() ? 2u : 0u) |
                     (part.equipment && cfg.separateEquipment ? 4u : 0u) |
                     (!part.colors.empty() ? 8u : 0u);
@@ -424,8 +426,9 @@ public:
             }
             scene.ground.w = float(count);
             size_t nv = 0, ni = 0;
-            for (const auto& part : frame.parts)
+            for (const auto* posedPart : frame.parts)
             {
+                const auto& part = *posedPart;
                 nv += part.positions.size();
                 ni += part.indices.size();
             }
@@ -434,8 +437,9 @@ public:
             std::vector<UINT> indices(ni);
             auto* v = vertices.data();
             auto* index = indices.data();
-            for (const auto& part : frame.parts)
+            for (const auto* posedPart : frame.parts)
             {
+                const auto& part = *posedPart;
                 const auto* pos = part.positions.data();
                 const auto* normals = part.normals.empty() ? nullptr : part.normals.data();
                 const auto* colors = part.colors.empty() ? nullptr : part.colors.data();

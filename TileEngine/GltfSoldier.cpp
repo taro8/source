@@ -1349,6 +1349,7 @@ struct RenderSettings
     } priority;
     unsigned renderWorkers = 4, preloadWorkers = 4;
     unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150;
+    size_t poseCacheBytes = 8 * 1024 * 1024, geometryCacheBytes = 32 * 1024 * 1024;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
     float outlineWidth = 1.f;
@@ -1423,6 +1424,8 @@ struct RenderSettings
         skinBrightness = std::pow(read("Appearance", "SKIN_BRIGHTNESS", 1.f, 0.01f, 32), 1.f / 2.2f);
         shadowDarkness = read("Ground Shadow", "DARKNESS", 0.f, 0, 2);
         shadowOpacity = read("Ground Shadow", "OPACITY", 0.f, 0, 1);
+        poseCacheBytes = size_t(read("Performance", "POSE_CACHE_MB", 8, 0, 64)) * 1024 * 1024;
+        geometryCacheBytes = size_t(read("Performance", "GEOMETRY_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
         spriteCacheBytes = size_t(read("Performance", "SPRITE_CACHE_MB", 256, 0, 256)) * 1024 * 1024;
         preloadBudget = std::chrono::milliseconds(read("Performance", "PRELOAD_BUDGET_MS", 500, 0, INT_MAX));
         waitForMovement = flag("Performance", "WAIT_FOR_PLAYER_MOVEMENT", true);
@@ -3146,9 +3149,10 @@ UINT16 GroundShadowColor(UINT16 base, float darkness, float opacity)
     return BlendShadowColor(base, target, opacity);
 }
 
-// Keep model-space geometry only while other views of this frame are pending.
+// Model-space geometry is independent of the facing and the soldier palette.
 struct PosedPart
 {
+    size_t nodeIndex = 0;
     std::vector<XMFLOAT3> positions, normals;
     std::vector<XMFLOAT2> uvs;
     std::vector<float> alphas;
@@ -3162,9 +3166,8 @@ struct PosedPart
     bool equipment = false;
 };
 
-struct PosedFrame
+struct PosedMesh
 {
-    FlashAnchor flash;
     std::vector<PosedPart> parts;
 
     size_t Bytes() const
@@ -3178,8 +3181,151 @@ struct PosedFrame
     }
 };
 
+// Keep the full assembled draw order, including replacement layers. Meshes
+// outlive cache eviction while a renderer or a pending turn still uses them.
+struct PosedFrame
+{
+    FlashAnchor flash;
+    std::vector<std::shared_ptr<const PosedMesh>> meshes;
+    std::vector<const PosedPart*> parts;
+
+    void Append(const std::shared_ptr<const PosedMesh>& mesh)
+    {
+        meshes.push_back(mesh);
+        for (const auto& part : mesh->parts) parts.push_back(&part);
+    }
+
+    size_t Bytes() const
+    {
+        size_t bytes = sizeof(*this) + parts.capacity() * sizeof(const PosedPart*) +
+                       meshes.capacity() * sizeof(std::shared_ptr<const PosedMesh>);
+        for (const auto& mesh : meshes) bytes += mesh->Bytes();
+        return bytes;
+    }
+};
+
+struct SkeletonPose
+{
+    // MakePose links parents and the name index into this fixed allocation.
+    std::vector<cgltf_node> nodes;
+    PoseNodes named;
+
+    size_t Bytes() const
+    {
+        size_t bytes = sizeof(*this) + nodes.capacity() * sizeof(cgltf_node) +
+                       named.bucket_count() * sizeof(void*);
+        for (const auto& pair : named)
+            bytes += sizeof(pair) + pair.first.capacity() + 4 * sizeof(void*);
+        return bytes;
+    }
+};
+
+// One producer per key. Waiters share the result, while unrelated poses and
+// meshes can be built in parallel. Only completed entries are on the LRU.
+template<class Key, class Value>
+class PreparationCache
+{
+    using Order = std::list<Key>;
+    struct Entry
+    {
+        std::once_flag once;
+        std::shared_ptr<const Value> value;
+        size_t bytes = 0;
+        typename Order::iterator position;
+    };
+    std::mutex guard;
+    Order recent;
+    std::map<Key, std::shared_ptr<Entry>> entries;
+    const size_t budget;
+    size_t used = 0, hits = 0, misses = 0, evictions = 0;
+
+public:
+    explicit PreparationCache(size_t bytes) : budget(bytes) {}
+
+    template<class Build>
+    std::shared_ptr<const Value> Get(const Key& key, Build build)
+    {
+        const auto create = [&]() -> std::shared_ptr<const Value> {
+            auto result = std::make_shared<Value>();
+            return build(*result) ? result : nullptr;
+        };
+        if (!budget) return create();
+
+        std::shared_ptr<Entry> entry;
+        {
+            std::lock_guard<std::mutex> lock(guard);
+            const auto found = entries.find(key);
+            if (found != entries.end())
+            {
+                ++hits;
+                entry = found->second;
+                if (entry->bytes)
+                {
+                    recent.splice(recent.begin(), recent, entry->position);
+                    return entry->value;
+                }
+            }
+            else
+            {
+                ++misses;
+                entry = std::make_shared<Entry>();
+                entries.emplace(key, entry);
+            }
+        }
+        std::call_once(entry->once, [&] {
+            auto value = create();
+            const size_t bytes = value ? value->Bytes() + sizeof(Entry) + 2 * sizeof(Key) + 96 : 0;
+            std::lock_guard<std::mutex> lock(guard);
+            entry->value = std::move(value);
+            if (!bytes || bytes > budget)
+            {
+                entries.erase(key);
+                return;
+            }
+            recent.push_front(key);
+            entry->position = recent.begin();
+            entry->bytes = bytes;
+            used += bytes;
+            while (used > budget)
+            {
+                const auto oldest = entries.find(recent.back());
+                used -= oldest->second->bytes;
+                entries.erase(oldest);
+                recent.pop_back();
+                ++evictions;
+            }
+        });
+        return entry->value;
+    }
+
+    void Report(std::ostream& out, const char* name)
+    {
+        std::lock_guard<std::mutex> lock(guard);
+        out << ' ' << name << "Hits=" << hits << ' ' << name << "Misses=" << misses
+            << ' ' << name << "Evictions=" << evictions << ' ' << name << "KiB=" << used / 1024;
+        hits = misses = evictions = 0;
+    }
+};
+
+struct SharedPreparation
+{
+    using PoseKey = std::tuple<uintptr_t, uintptr_t, float>;
+    using MeshKey = std::tuple<PoseKey, uintptr_t, uintptr_t, bool>;
+    PreparationCache<PoseKey, SkeletonPose> poses;
+    PreparationCache<MeshKey, PosedMesh> geometry;
+
+    explicit SharedPreparation(const RenderSettings& cfg)
+        : poses(cfg.poseCacheBytes), geometry(cfg.geometryCacheBytes) {}
+
+    void Report(std::ostream& out)
+    {
+        poses.Report(out, "pose");
+        geometry.Report(out, "geometry");
+    }
+};
+
 template<class Sources>
-bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
+bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
                  const PoseNodes* bodyJoints, const XMMATRIX* socket,
                  Sources& config, bool body, bool forceRigid = false)
 {
@@ -3238,6 +3384,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                 positions->count > 65536)
                 return false;
             auto& part = frame.parts.emplace_back();
+            part.nodeIndex = meshIndex;
             part.equipment = !body;
             auto& vertices = part.positions;
             vertices.resize(positions->count);
@@ -3436,11 +3583,12 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     float maxX = -FLT_MAX, maxY = -FLT_MAX;
     size_t vertexCount = 0;
     for (const auto& part : frame.parts)
-        vertexCount += part.positions.size();
+        vertexCount += part->positions.size();
     map.projected.resize(vertexCount);
     auto* out = map.projected.data();
-    for (const auto& part : frame.parts)
+    for (const auto* posedPart : frame.parts)
     {
+        const auto& part = *posedPart;
         const auto* positions = part.positions.data();
         const size_t count = part.positions.size();
         for (size_t i = 0; i < count; ++i)
@@ -3477,8 +3625,9 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     }
     map.depth.assign(size * size, -std::numeric_limits<float>::infinity());
     const auto* points = map.projected.data();
-    for (const auto& part : frame.parts)
+    for (const auto* posedPart : frame.parts)
     {
+        const auto& part = *posedPart;
         const bool masked = part.texture && part.alphaCutoff > 0;
         auto texture = MapTexture(part);
         const auto* indices = part.indices.data();
@@ -3565,8 +3714,9 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
         shadowOffset = {-sun.x * pixelsPerHeight, sun.y * pixelsPerHeight};
     }
 
-    for (const auto& part : frame.parts)
+    for (const auto* posedPart : frame.parts)
     {
+        const auto& part = *posedPart;
         const auto* texture = part.texture;
         const bool equipment = config.separateEquipment && part.equipment;
         const auto& settings = equipment ? config.equipmentLighting : config.lighting;
@@ -3659,7 +3809,7 @@ struct PendingFrame
 // Sling meshes are rigid in the exported rest pose, even if weighted to
 // the hand. Center the entire object (all primitives) along Blender Y
 // (glTF -Z). Keep lateral and vertical offsets relative to the rest grip.
-void PlaceSling(PosedFrame& frame, size_t first, const XMMATRIX& shoulder, XMVECTOR grip, const XMFLOAT3& offset)
+void PlaceSling(PosedMesh& frame, size_t first, const XMMATRIX& shoulder, XMVECTOR grip, const XMFLOAT3& offset)
 {
     float low = std::numeric_limits<float>::infinity(), high = -low;
     for (size_t i = first; i < frame.parts.size(); ++i)
@@ -3772,18 +3922,24 @@ FlashAnchor WeaponAnchor(const cgltf_data& asset, const XMMATRIX& delta, float s
 }
 
 template<class Sources>
-bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
+bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, SharedPreparation& shared)
 {
-    std::vector<cgltf_node> pose;
-    PoseNodes named;
-    if (!MakePose(*key.model, *key.animation, key.time, pose, named))
-        return false;
-    // Each attachment is transactional. A bad joint or primitive can fail
-    // after appending parts, so roll those back before trying the next model.
-    const auto prepare = [&](const Gear* gear) {
-        const auto* asset = config.Load(gear->path);
-        if (!asset)
-            return false;
+    const SharedPreparation::PoseKey poseKey{reinterpret_cast<uintptr_t>(key.model),
+        reinterpret_cast<uintptr_t>(key.animation), key.time};
+    const auto skeleton = shared.poses.Get(poseKey, [&](SkeletonPose& result) {
+        return MakePose(*key.model, *key.animation, key.time, result.nodes, result.named);
+    });
+    if (!skeleton) return false;
+    const auto& pose = skeleton->nodes;
+    const auto& named = skeleton->named;
+    // The attachment identity distinguishes skinned, socket and sling transforms.
+    // The base and a replacement can use the same file with different bindings.
+    const auto meshKey = [&](const cgltf_data* asset, const Gear* gear, bool base) {
+        return SharedPreparation::MeshKey{poseKey, reinterpret_cast<uintptr_t>(asset),
+                                         reinterpret_cast<uintptr_t>(gear), base};
+    };
+    std::vector<bool> hidden(pose.size());
+    const auto prepare = [&](const Gear* gear, const cgltf_data* asset, PosedMesh& mesh) {
         if (gear->slot == GUNSLINGPOCKPOS)
         {
             const auto* shoulder = FindNode(named, "Shoulder weapon position");
@@ -3791,10 +3947,10 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
                 return false; // Older bodies can still render the rest of the loadout.
             const auto* hand = FindNode(named, "weapon.r");
             const auto grip = hand ? WorldMatrix(key.model->nodes[hand - pose.data()]).r[3] : XMVectorZero();
-            const auto first = frame.parts.size();
+            const auto first = mesh.parts.size();
             const auto identity = XMMatrixIdentity();
-            if (PrepareMesh(frame, *asset, asset->nodes, nullptr, &identity, config, false, true))
-                PlaceSling(frame, first, WorldMatrix(*shoulder), grip, config.slingOffset);
+            if (PrepareMesh(mesh, *asset, asset->nodes, nullptr, &identity, config, false, true))
+                PlaceSling(mesh, first, WorldMatrix(*shoulder), grip, config.slingOffset);
             else
                 return false;
             return true;
@@ -3817,15 +3973,15 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
             }
             socket = &transform;
         }
-        return PrepareMesh(frame, *asset, asset->nodes, &named, socket, config, false);
+        return PrepareMesh(mesh, *asset, asset->nodes, &named, socket, config, false);
     };
     const auto attach = [&](const Gear* gear) {
-        const auto first = frame.parts.size();
-        if (!prepare(gear))
-        {
-            frame.parts.resize(first);
-            return false;
-        }
+        const auto* asset = config.Load(gear->path);
+        if (!asset) return false;
+        const auto mesh = shared.geometry.Get(meshKey(asset, gear, false),
+            [&](PosedMesh& result) { return prepare(gear, asset, result); });
+        if (!mesh) return false;
+        frame.Append(mesh);
         if (key.needsAnchor && gear->slot == HANDPOS && gear->flashScale > 0)
         {
             const bool local = gear->socket != "-";
@@ -3835,7 +3991,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
                 auto delta = WorldMatrix(*joint);
                 if (!local)
                     delta = XMMatrixInverse(nullptr, WorldMatrix(key.model->nodes[joint - pose.data()])) * delta;
-                frame.flash = WeaponAnchor(*config.Load(gear->path), delta, gear->flashScale);
+                frame.flash = WeaponAnchor(*asset, delta, gear->flashScale);
             }
         }
         // Replacement GLBs are skinned body geometry. Keep the original
@@ -3843,29 +3999,32 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
         if (!gear->bodyPath.empty())
         {
             const auto target = std::find_if(pose.begin(), pose.end(), [&](const cgltf_node& node) {
-                return node.mesh && node.name && gear->replaceBody == node.name;
+                return node.mesh && !hidden[&node - pose.data()] && node.name && gear->replaceBody == node.name;
             });
             if (target != pose.end())
             {
                 const auto* bodyPart = config.Load(gear->bodyPath);
-                const auto start = frame.parts.size();
-                if (bodyPart && PrepareMesh(frame, *bodyPart, bodyPart->nodes, &named, nullptr, config, true) &&
-                    std::any_of(frame.parts.begin() + start, frame.parts.end(),
-                                [](const PosedPart& part) { return !part.indices.empty(); }))
+                if (bodyPart)
                 {
-                    target->mesh = nullptr;
-                    // Keep replacements before equipment for depth ties.
-                    std::rotate(frame.parts.begin(), frame.parts.begin() + start, frame.parts.end());
+                    const auto replacement = shared.geometry.Get(meshKey(bodyPart, nullptr, false),
+                        [&](PosedMesh& result) {
+                            return PrepareMesh(result, *bodyPart, bodyPart->nodes, &named, nullptr, config, true);
+                        });
+                    if (replacement && std::any_of(replacement->parts.begin(), replacement->parts.end(),
+                        [](const PosedPart& part) { return !part.indices.empty(); }))
+                    {
+                        hidden[target - pose.begin()] = true;
+                        const auto start = frame.parts.size();
+                        frame.Append(replacement);
+                        std::rotate(frame.parts.begin(), frame.parts.begin() + start, frame.parts.end());
+                    }
                 }
-                else
-                    frame.parts.resize(start);
             }
         }
-        // Only a successfully rendered replacement can hide a body part.
         if (!gear->hideBody.empty())
-            for (auto& node : pose)
+            for (const auto& node : pose)
                 if (node.mesh && node.name && gear->hideBody == node.name)
-                    node.mesh = nullptr;
+                    hidden[&node - pose.data()] = true;
         return true;
     };
     bool main = false, second = false;
@@ -3883,8 +4042,14 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
                 filled = attach(gear);
         }
     const auto bodyStart = frame.parts.size();
-    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, true))
-        return false;
+    const auto body = shared.geometry.Get(meshKey(key.model, nullptr, true), [&](PosedMesh& result) {
+        return PrepareMesh(result, *key.model, pose.data(), nullptr, nullptr, config, true);
+    });
+    if (!body) return false;
+    frame.meshes.push_back(body);
+    for (const auto& part : body->parts)
+        if (!hidden[part.nodeIndex]) frame.parts.push_back(&part);
+    if (frame.parts.empty()) return false;
     // Preserve the original body-first depth tie order on CPU and GPU.
     std::rotate(frame.parts.begin(), frame.parts.begin() + bodyStart, frame.parts.end());
     return true;
@@ -4028,6 +4193,9 @@ class FacingRenderer
     unsigned reservedReadbacks = 0;
     Config& config;
     SpriteCache cache;
+    // A settings reload starts a fresh generation. Old workers only retain
+    // their own generation and cannot publish old material data into the new one.
+    std::shared_ptr<SharedPreparation> preparation;
     SpriteRaster raster;
     std::list<PendingFrame> pending;
     struct PreloadJob
@@ -4205,13 +4373,13 @@ class FacingRenderer
             scratch->times.submitted = Clock::now();
         worker.yieldTurns.store(false);
         worker.task = std::async(std::launch::async,
-            [this, scratch, sources = std::move(sources), key = std::move(key), mask, posed, queueTurns, &worker,
+            [this, scratch, shared = preparation, sources = std::move(sources), key = std::move(key), mask, posed, queueTurns, &worker,
              frame = std::move(frame)]() mutable {
                 auto& times = scratch->times;
                 times.started = times.Now();
                 JobTimes::Finish done{times};
                 Batch result{key, {}};
-                if (!posed && !PrepareFrame(*sources, key, frame))
+                if (!posed && !PrepareFrame(*sources, key, frame, *shared))
                     return result;
                 if (!posed)
                     times.prepared = times.Now();
@@ -4439,7 +4607,8 @@ class FacingRenderer
     }
 
 public:
-    explicit FacingRenderer(Config& settings) : config(settings), cache(settings.spriteCacheBytes)
+    explicit FacingRenderer(Config& settings) : config(settings), cache(settings.spriteCacheBytes),
+        preparation(std::make_shared<SharedPreparation>(settings))
     {
         raster.UpdateOutline(config);
     }
@@ -4463,7 +4632,7 @@ public:
                 return Render(key, job.frame, false);
 
         PosedFrame frame;
-        if (!PrepareFrame(config, key, frame))
+        if (!PrepareFrame(config, key, frame, *preparation))
             return nullptr;
         const auto* result = Render(key, frame, false);
         if (result && fillDirections)
@@ -4634,7 +4803,9 @@ public:
             << " | pending preload jobs=" << preload.size() << " base jobs=" << sharedPoses.size()
             << " turn jobs=" << pending.size()
             << " active batches=" << std::count_if(workers.begin(), workers.end(),
-                [](const Worker& worker) { return worker.task.valid() && !worker.discard; }) << '\n';
+                [](const Worker& worker) { return worker.task.valid() && !worker.discard; });
+        preparation->Report(log);
+        log << '\n';
     }
 
     void RecordCharacter(const SOLDIERTYPE& soldier, UINT32 now, unsigned frame,
@@ -4748,6 +4919,8 @@ public:
                 stats.job.Print(out, "worker");
                 stats.collect.Print(out, "awaitCollect");
                 stats.sync.Print(out, "syncDemand");
+                out << " |";
+                preparation->Report(out);
                 out << '\n';
                 for (const auto& pair : characters)
                 {
@@ -4773,6 +4946,7 @@ public:
     void ResetSector()
     {
         RuntimeTick(true);
+        preparation = std::make_shared<SharedPreparation>(config);
         priorities = {};
         positions.clear();
         characters.clear();
