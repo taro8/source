@@ -34,6 +34,7 @@
 
 #include "GltfSoldier.h"
 #include "GameSettings.h"
+#include "Items.h"
 #include "Animated ProgressBar.h"
 #include "INIReader.h"
 #include "ItemVisualFamily.h"
@@ -603,6 +604,7 @@ struct Gear
     unsigned slot;
     unsigned item;
     int weaponClass = NOGUNCLASS;
+    int hands = 0;
     ItemNameField nameField = ItemNameField::None;
     std::string exactName;
     std::string weaponNamePrefix;
@@ -1047,6 +1049,18 @@ struct MeshXml
             if (entry.weaponNamePrefix.empty())
                 entry.weaponNamePrefix = attribute("namePrefix");
             const char* lbe = attribute("lbeClass");
+            const auto* hands = attribute("hands");
+            if (*hands)
+            {
+                if (entry.family.empty() || *attribute("item") || *className || *armour || *lbe ||
+                    !entry.weaponNamePrefix.empty() || *attribute("szWeaponName") ||
+                    *attribute("szItemName") || *attribute("szLongItemName"))
+                    return;
+                entry.hands = !std::strcmp(hands, "1") ? 1 : !std::strcmp(hands, "2") ? 2 : 0;
+                if (entry.hands)
+                    table.gear.push_back(std::move(entry));
+                return;
+            }
             if (!ReadNameSelector(attributes, entry.nameField, entry.exactName))
                 return;
             if (entry.nameField != ItemNameField::None)
@@ -1678,6 +1692,8 @@ public:
     }
 };
 
+using HandModels = std::vector<const Gear*>;
+
 struct Config : RenderSettings, ModelCache
 {
     SettingsWatch watch;
@@ -1688,6 +1704,10 @@ struct Config : RenderSettings, ModelCache
     {
         bool operator()(const Gear* a, const Gear* b) const
         {
+            if ((a->slot == SECONDHANDPOS) != (b->slot == SECONDHANDPOS))
+                return a->slot == SECONDHANDPOS;
+            if ((a->slot == HANDPOS) != (b->slot == HANDPOS))
+                return a->slot == HANDPOS;
             if ((a->slot == GUNSLINGPOCKPOS) != (b->slot == GUNSLINGPOCKPOS))
                 return a->slot == GUNSLINGPOCKPOS;
             return std::tie(a->path, a->socket, a->rigidFallback, a->hideBody) <
@@ -1695,6 +1715,57 @@ struct Config : RenderSettings, ModelCache
         }
     };
     std::set<const Gear*, VisualLess> visuals;
+    std::array<HandModels, NUM_WEAPON_CLASSES> classRules;
+    HandModels oneHand, twoHands, offHand;
+    std::map<std::pair<int, bool>, const HandModels*> resolved;
+    std::set<HandModels> defaults;
+
+    // A one-handed SMG uses the same emergency pose model as a pistol.
+    // Share immutable lists between soldiers and between identical classes.
+    const HandModels* HandDefaults(const SOLDIERTYPE& soldier)
+    {
+        const auto& inv = soldier.inv.get();
+        const auto gun = [&](unsigned slot) -> unsigned {
+            const unsigned id = inv.size() > slot ? inv[slot].usItem : 0;
+            return id && id < MAXITEMS && Item[id].usItemClass == IC_GUN ? id : 0;
+        };
+        const auto main = gun(HANDPOS), second = gun(SECONDHANDPOS);
+        const bool two = main && ItemIsTwoHanded(main);
+        const bool left = !two && second && !ItemIsTwoHanded(second);
+        if (!main && !left)
+            return nullptr;
+        const int type = !main ? -2 : !two ? -1 : Weapon[main].ubWeaponClass;
+        auto& cached = resolved[{type, left}];
+        if (!cached)
+        {
+            HandModels ready;
+            bool pending = false;
+            const auto add = [&](const HandModels& list) {
+                for (const auto* gear : list)
+                {
+                    if (Load(gear->path))
+                    {
+                        const auto* visual = *visuals.insert(gear).first;
+                        if (std::find(ready.begin(), ready.end(), visual) == ready.end())
+                            ready.push_back(visual);
+                    }
+                    else if (AvailableOrPending(gear->path))
+                        pending = true;
+                }
+            };
+            if (two && type >= 0 && type < NUM_WEAPON_CLASSES)
+                add(classRules[type]);
+            if (main)
+                add(two ? twoHands : oneHand);
+            if (left)
+                add(offHand);
+            const auto* list = &*defaults.insert(std::move(ready)).first;
+            if (!pending)
+                cached = list;
+            return list->empty() ? nullptr : list;
+        }
+        return cached->empty() ? nullptr : cached;
+    }
 
     Config()
     {
@@ -1793,6 +1864,16 @@ struct Config : RenderSettings, ModelCache
             if (rule.item || rule.nameField != ItemNameField::None)
                 continue;
             const Gear& visual = rule.family.empty() ? rule : families.at(rule.family);
+            if (rule.hands)
+            {
+                if (visual.slot == HANDPOS)
+                    (rule.hands == 1 ? oneHand : twoHands).push_back(&visual);
+                else if (visual.slot == SECONDHANDPOS && rule.hands == 1)
+                    offHand.push_back(&visual);
+                continue;
+            }
+            if (visual.slot == HANDPOS && rule.weaponClass > NOGUNCLASS && rule.weaponClass < NUM_WEAPON_CLASSES)
+                classRules[rule.weaponClass].push_back(&visual);
             for (unsigned id = 1; id < MAXITEMS; ++id)
             {
                 if (rule.lbeClass >= 0)
@@ -1826,6 +1907,17 @@ struct Config : RenderSettings, ModelCache
                 sling.path = hand->path;
                 add(row.first, sling);
             }
+        // Overall defaults are last, after specific and class bindings.
+        for (unsigned id = 1; id < MAXITEMS; ++id)
+            if (Item[id].usItemClass == IC_GUN)
+            {
+                const bool two = ItemIsTwoHanded(id);
+                for (const auto* gear : two ? twoHands : oneHand)
+                    add(id, *gear);
+                if (!two)
+                    for (const auto* gear : offHand)
+                        add(id, *gear);
+            }
     }
 
     std::vector<const Gear*> Equipped(const SOLDIERTYPE& soldier)
@@ -1839,12 +1931,13 @@ struct Config : RenderSettings, ModelCache
             const auto found = slot.second.find(inventory[slot.first].usItem);
             if (found == slot.second.end())
                 continue;
-            for (const auto* visual : found->second)
-                if (AvailableOrPending(visual->path))
-                {
-                    result.push_back(visual);
-                    break;
-                }
+            const auto& options = found->second;
+            const auto match = std::find_if(options.begin(), options.end(),
+                [&](const Gear* gear) { return AvailableOrPending(gear->path); });
+            if (match != options.end())
+                result.push_back(*match);
+            else if ((slot.first == HANDPOS || slot.first == SECONDHANDPOS) && !options.empty())
+                result.push_back(options.front()); // Keep the action set even if every GLB failed.
         }
         if (!filters.variants.empty())
         {
@@ -2216,11 +2309,12 @@ struct SpriteKey
     unsigned direction;
     float time;
     std::vector<const Gear*> equipment;
+    const HandModels* handDefaults = nullptr;
     bool base = false;
 
     SpriteKey Base() const
     {
-        return {model, animation, direction, time, {}, true};
+        return {model, animation, direction, time, {}, handDefaults, true};
     }
 
     bool operator==(const SpriteKey& other) const
@@ -2236,7 +2330,7 @@ struct SpriteKey
     bool SameAppearance(const SpriteKey& other) const
     {
         return base == other.base && model == other.model && animation == other.animation &&
-               equipment == other.equipment;
+               handDefaults == other.handDefaults && equipment == other.equipment;
     }
 };
 
@@ -2249,6 +2343,7 @@ struct SpriteHash
             hash ^= std::hash<decltype(value)>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
         };
         mix(key.base);
+        mix(key.handDefaults);
         mix(key.model);
         mix(key.animation);
         mix(key.direction);
@@ -3324,16 +3419,9 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
     PoseNodes named;
     if (!MakePose(*key.model, *key.animation, key.time, pose, named))
         return false;
-    // Only the copied body nodes change. The shared GLB and skeleton stay intact.
-    for (const auto* gear : key.equipment)
-        if (!gear->hideBody.empty())
-            for (auto& node : pose)
-                if (node.mesh && node.name && gear->hideBody == node.name)
-                    node.mesh = nullptr;
-    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, true))
-        return false;
-    for (const auto* gear : key.equipment)
-    {
+    // Each attachment is transactional. A bad joint or primitive can fail
+    // after appending parts, so roll those back before trying the next model.
+    const auto prepare = [&](const Gear* gear) {
         const auto* asset = config.Load(gear->path);
         if (!asset)
             return false;
@@ -3341,7 +3429,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
         {
             const auto* shoulder = FindNode(named, "Shoulder weapon position");
             if (!shoulder)
-                continue; // Older bodies can still render the rest of the loadout.
+                return false; // Older bodies can still render the rest of the loadout.
             const auto* hand = FindNode(named, "weapon.r");
             const auto grip = hand ? WorldMatrix(key.model->nodes[hand - pose.data()]).r[3] : XMVectorZero();
             const auto first = frame.parts.size();
@@ -3349,8 +3437,8 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
             if (PrepareMesh(frame, *asset, asset->nodes, nullptr, &identity, config, false, true))
                 PlaceSling(frame, first, WorldMatrix(*shoulder), grip, config.slingOffset);
             else
-                frame.parts.resize(first);
-            continue;
+                return false;
+            return true;
         }
         // An unweighted mesh exported in body space already includes its rest offset.
         // Move it by the bone's pose delta. A skinned re-export uses its weights instead.
@@ -3370,9 +3458,41 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
             }
             socket = &transform;
         }
-        if (!PrepareMesh(frame, *asset, asset->nodes, &named, socket, config, false))
+        return PrepareMesh(frame, *asset, asset->nodes, &named, socket, config, false);
+    };
+    const auto attach = [&](const Gear* gear) {
+        const auto first = frame.parts.size();
+        if (!prepare(gear))
+        {
+            frame.parts.resize(first);
             return false;
-    }
+        }
+        // Only a successfully rendered replacement can hide a body part.
+        if (!gear->hideBody.empty())
+            for (auto& node : pose)
+                if (node.mesh && node.name && gear->hideBody == node.name)
+                    node.mesh = nullptr;
+        return true;
+    };
+    bool main = false, second = false;
+    for (const auto* gear : key.equipment)
+        if (attach(gear))
+        {
+            main |= gear->slot == HANDPOS;
+            second |= gear->slot == SECONDHANDPOS;
+        }
+    if (key.handDefaults)
+        for (const auto* gear : *key.handDefaults)
+        {
+            auto& filled = gear->slot == HANDPOS ? main : second;
+            if (!filled && std::find(key.equipment.begin(), key.equipment.end(), gear) == key.equipment.end())
+                filled = attach(gear);
+        }
+    const auto bodyStart = frame.parts.size();
+    if (!PrepareMesh(frame, *key.model, pose.data(), nullptr, nullptr, config, true))
+        return false;
+    // Preserve the original body-first depth tie order on CPU and GPU.
+    std::rotate(frame.parts.begin(), frame.parts.begin() + bodyStart, frame.parts.end());
     return true;
 }
 
@@ -3411,12 +3531,16 @@ struct WarmSources : RenderSettings
             }
         };
         capture(*key.model);
-        for (const auto* gear : key.equipment)
+        const auto captureGear = [&](const Gear* gear) {
             if (const auto* asset = config.Load(gear->path))
-            {
-                models.emplace(gear->path, asset);
-                capture(*asset);
-            }
+                if (models.emplace(gear->path, asset).second)
+                    capture(*asset);
+        };
+        for (const auto* gear : key.equipment)
+            captureGear(gear);
+        if (key.handDefaults)
+            for (const auto* gear : *key.handDefaults)
+                captureGear(gear);
     }
 
     const cgltf_data* Load(const std::string& path) const { return models.at(path); }
@@ -3518,7 +3642,7 @@ class FacingRenderer
     std::list<PreloadJob> preload, sharedPoses;
     bool loadingPlayer = false;
     size_t movementReady = 0, movementExpected = 0;
-    std::set<std::tuple<const cgltf_data*, const Clip*, unsigned, unsigned>> basePlans;
+    std::set<std::tuple<const cgltf_data*, const Clip*, const HandModels*, unsigned, unsigned>> basePlans;
     bool baseFull = false, preferShared = false;
     // A palette has 512 light levels and three outline states. Populate
     // individual entries only when visible. Zero marks an unused entry.
@@ -3802,17 +3926,8 @@ public:
         return result;
     }
 
-    const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns, float nextTime, float firstTime,
-                                      bool gearReady)
+    const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns, float nextTime, float firstTime)
     {
-        if (!gearReady)
-        {
-            auto base = key.Base();
-            if (const auto* hit = cache.Find(base))
-                return hit;
-            base.time = firstTime;
-            return cache.Find(base);
-        }
         if (!config.asyncRendering || !config.spriteCacheBytes)
             return Demand(std::move(key), turns);
 
@@ -3938,7 +4053,7 @@ public:
         // A single shared first pose covers long idle and aiming clips.
         if (!movementClip)
             count = 1;
-        if (!basePlans.emplace(key.model, &clip, count, all ? 8u : key.direction).second)
+        if (!basePlans.emplace(key.model, &clip, key.handDefaults, count, all ? 8u : key.direction).second)
             return;
         PreloadJob job{key.Base(), &clip, config.Range(*key.animation), count, all, 0,
                        MAX_NUM_SOLDIERS, 0, movementClip};
@@ -4063,7 +4178,7 @@ public:
         QueueBase(*key, *clip, count, turns, true);
         // Replace the load-time plan with the latest equipment and frame count.
         preload.remove_if([&](const PreloadJob& job) {
-            return job.owner == owner && (job.clip == clip || job.key.equipment != key->equipment);
+            return job.owner == owner && (job.clip == clip || job.key.handDefaults != key->handDefaults || job.key.equipment != key->equipment);
         });
         auto& job = planned.emplace(id, PreloadJob{*key, clip, config.Range(*key->animation),
                                                    count, all, 0, owner, state, true}).first->second;
@@ -4243,7 +4358,7 @@ const cgltf_animation* SelectAnimation(const cgltf_data& asset, const Clip& clip
 }
 
 std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldier, const Clip& clip,
-                                       std::vector<const Gear*> equipment, bool* gearReady = nullptr)
+                                       std::vector<const Gear*> equipment)
 {
     const auto body = config.bodies.find(soldier.ubBodyType);
     if (body == config.bodies.end() || soldier.ubDirection >= 8)
@@ -4252,20 +4367,18 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
     const auto* animations = config.Load(clip.path);
     if (!model || !model->nodes_count || !animations)
         return std::nullopt;
-    for (const auto* gear : equipment)
-        if (!config.Load(gear->path))
-        {
-            if (!gearReady)
-                return std::nullopt;
-            *gearReady = false;
-        }
+    // Only ready meshes enter worker snapshots. A pending item gets a
+    // distinct key when it arrives, leaving other slots visible meanwhile.
+    const auto* handDefaults = config.HandDefaults(soldier);
+    equipment.erase(std::remove_if(equipment.begin(), equipment.end(),
+        [&](const Gear* gear) { return !config.Load(gear->path); }), equipment.end());
     const auto* animation = SelectAnimation(*animations, clip);
     if (!animation)
         return std::nullopt;
 
     for (auto& gear : equipment)
         gear = *config.visuals.insert(gear).first;
-    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f, std::move(equipment)};
+    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f, std::move(equipment), handDefaults};
 }
 
 // The vanilla STI may still be unloaded. Its animation script already lists
@@ -4490,8 +4603,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
     if (!clipConfig || !framesPerDirection)
         return false;
-    bool gearReady = true;
-    auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment), &gearReady);
+    auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment));
     if (!key)
         return false;
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
@@ -4526,7 +4638,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         }
     }
     const auto* sprite = renderer.RequestDraw(slot, std::move(*key),
-        gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime, clipConfig->startTime.value_or(range.first), gearReady);
+        gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime, clipConfig->startTime.value_or(range.first));
     if (!sprite)
         return false;
     const auto& bodyLayer = sprite->body;

@@ -105,6 +105,13 @@
     Mesh id, replace file with mesh, e.g. mesh="kevlar-helmet".
     Use exactly one of file or mesh. A mesh ID is never a filename.
   -->
+  <!-- Emergency one-handed model, authored in socket-local coordinates.
+       Replace the mesh file with a rigid export, or use separate weighted
+       families for each hand and omit socket on those families. -->
+  <Mesh id="default-pistol" file="ANIMS\Gltf\Meshes\default pistol.glb" />
+  <Family id="DefaultPistol" slot="hand" mesh="default-pistol" socket="weapon.r" />
+  <Family id="DefaultPistolLeft" slot="offhand" mesh="default-pistol" socket="weapon.l" />
+
   <Family id="AK" mesh="ak47" slot="5" animationSet="ak" />
   <Family id="MP5" mesh="MP5" slot="5" animationSet="smg" />
   <Family id="GenericRifle" mesh="fn-fal" slot="5" animationSet="rifle-standard" />
@@ -137,6 +144,18 @@
   <Rule weaponClass="SMGCLASS" family="MP5" />
   <Rule weaponClass="SHOTGUNCLASS" family="GenericShotgun" />
   <Rule weaponClass="MGCLASS" family="GenericRifle" />
+  <!-- WEAPON FALLBACKS for failed attachments and shared base sprites.
+       For two-handed guns JA2 tries the weaponClass rows above first, then
+       hands="2". One-handed guns use hands="1" for the occupied hand(s),
+       including one-handed SMGs. JA2 reads TwoHanded from Items.xml.
+       Use one selector per Rule. Repeat hands rows in preference order to
+       add backups. The Family slot selects the hand. Empty hands stay empty.
+       A fallback changes the visible mesh only. The state and surface still
+       need a compatible clip in CharacterAnimations.xml. -->
+  <Rule hands="2" family="GenericRifle" />
+  <Rule hands="1" family="DefaultPistol" />
+  <Rule hands="1" family="DefaultPistolLeft" />
+
   <!-- lbeClass accepts BACKPACK, COMBAT_PACK, VEST_PACK and THIGH_PACK. -->
   <Rule lbeClass="COMBAT_PACK" family="GenericCombatPack" />
   <Rule lbeClass="BACKPACK" family="GenericBackpack" />
