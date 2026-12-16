@@ -419,7 +419,10 @@ public:
 
             // Serialize only immediate-context access. Each worker owns a
             // staging surface, so another batch can run during CPU processing.
+            auto& timing = rasterizer.times;
+            timing.locking = timing.Now();
             std::unique_lock<std::mutex> lock(guard);
+            timing.locked = timing.Now();
             if (FAILED(Status())) return false;
             if (Status() == S_FALSE)
             {
@@ -428,6 +431,7 @@ public:
                 status.store(S_OK);
             }
             Submit(scene, cfg, frame, vertices, indices, shadows, ground, staging);
+            timing.sent = timing.Now();
             D3D11_MAPPED_SUBRESOURCE map{};
             for (;;)
             {
@@ -438,6 +442,7 @@ public:
                 lock.lock();
             }
             lock.unlock();
+            timing.mapped = timing.Now();
             try
             {
                 for (unsigned i = 0; i < count; ++i)
