@@ -1347,7 +1347,8 @@ struct RenderSettings
         unsigned selected = 60, player = 10, visible = 30, acting = 70;
         unsigned turn = 70, queued = 35, current = 25, first = 15, aging = 10;
     } priority;
-    unsigned renderWorkers = 2, preloadWorkers = 2;
+    unsigned renderWorkers = 4, preloadWorkers = 4;
+    unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
     float outlineWidth = 1.f;
@@ -1446,7 +1447,11 @@ struct RenderSettings
         priority.current = read("Priorities", "CURRENT_STATE", 25, 0, 1000);
         priority.first = read("Priorities", "FIRST_SAMPLE", 15, 0, 1000);
         priority.aging = read("Priorities", "AGING", 10, 0, 1000);
-        renderWorkers = read("Performance", "RENDER_WORKERS", 2, 1, 4);
+        renderWorkers = read("Performance", "RENDER_WORKERS", 4, 1, 4);
+        reservedWorkers = (std::min)(renderWorkers - 1,
+            static_cast<unsigned>(read("Performance", "RESERVED_WORKERS", 1, 0, 3)));
+        predictFrames = read("Performance", "PREDICT_FRAMES", 3, 0, 8);
+        deadlineWeight = read("Priorities", "DEADLINE", 150, 0, 1000);
         preloadWorkers = read("Performance", "PRELOAD_WORKERS", renderWorkers, 1, 4);
         backgroundMovement = flag("Performance", "BACKGROUND_MOVEMENT", true);
 
@@ -4095,6 +4100,7 @@ class FacingRenderer
         size_t hits = 0, compatible = 0, base = 0, vanilla = 0, assets = 0, unmapped = 0;
         size_t gpu = 0, cpu = 0, failed = 0, rejected = 0, replaced = 0, predictions = 0;
         size_t peak = 0, samples = 0, busy = 0, full = 0, backlog = 0, syncMiss = 0;
+        size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
         Timing visibleWait, predictionWait, launch, pose, gpuLock, submit, readback, finish, software, job, collect, sync;
     } stats;
     struct CharacterStats
@@ -4135,6 +4141,7 @@ class FacingRenderer
         bool uncovered;
         Clock::time_point queued;
         unsigned age = 0;
+        Clock::time_point due{};
     };
     std::list<Request> visible, upcoming;
     // Capacity pressure is local to each insertion, never a sector-wide latch.
@@ -4281,24 +4288,128 @@ class FacingRenderer
         }
     }
 
-    // One outstanding request per soldier per priority. Updating an existing
-    // request in place keeps groups fair and drops superseded animation times.
-    void RequestView(std::list<Request>& queue, unsigned owner, const SpriteKey& key, bool turns, bool uncovered = false)
+    void RequestVisible(unsigned owner, const SpriteKey& key, bool turns, bool uncovered)
     {
-        const auto it = std::find_if(queue.begin(), queue.end(),
+        const auto it = std::find_if(visible.begin(), visible.end(),
             [owner](const Request& request) { return request.owner == owner; });
-        const bool same = it != queue.end() && it->key == key;
-        if (Logging() && it != queue.end() && !same)
-            ++(&queue == &visible ? stats.replaced : stats.predictions);
-        if (cache.Contains(key) || InFlight(key, &queue == &visible))
+        const bool same = it != visible.end() && it->key == key;
+        if (Logging() && it != visible.end() && !same)
+            ++stats.replaced;
+        if (cache.Contains(key) || InFlight(key, true))
         {
-            if (it != queue.end())
-                queue.erase(it);
+            if (it != visible.end()) visible.erase(it);
         }
-        else if (it == queue.end())
-            queue.push_back({owner, key, turns, uncovered, Logging() ? Clock::now() : Clock::time_point{}});
+        else if (it == visible.end())
+            visible.push_back({owner, key, turns, uncovered, Logging() ? Clock::now() : Clock::time_point{}});
+        else if (same)
+        {
+            it->turns = turns;
+            it->uncovered = uncovered;
+        }
         else
-            *it = {owner, key, turns, uncovered, same ? it->queued : (Logging() ? Clock::now() : Clock::time_point{}), it->age};
+            *it = {owner, key, turns, uncovered, Logging() ? Clock::now() : Clock::time_point{}, it->age};
+    }
+
+    struct Forecast
+    {
+        float time;
+        Clock::time_point due;
+        bool queued = false;
+    };
+
+    // Deadlines are scheduling estimates only. Never advance the soldier's clock.
+    static unsigned ForecastSamples(std::array<Forecast, 8>& samples, unsigned limit,
+        const Clip& clip, ClipRange range, unsigned pose, unsigned count, float current,
+        UINT32 elapsed, int remaining, int delay, Clock::time_point now)
+    {
+        if (!limit || !count) return 0;
+        const float start = clip.startTime.value_or(range.first);
+        const double fps = clip.samplesPerSecond;
+        const double duration = static_cast<double>(range.last) - start;
+        double sample = std::round((current - start) * fps);
+        double clipOffset = 0;
+        if (clip.playback == Playback::Independent)
+        {
+            if (duration <= 0 || clip.speed <= 0 || fps <= 0 || (!clip.loop && current >= range.last))
+                return 0;
+            const double seconds = elapsed * 0.001 * clip.speed;
+            clipOffset = -(clip.loop ? std::fmod(seconds, duration) : seconds);
+        }
+        unsigned n = 0;
+        for (unsigned step = 1; step <= limit; ++step)
+        {
+            float time;
+            double ms;
+            if (clip.playback == Playback::Independent)
+            {
+                double offset = ++sample / fps;
+                time = IndependentSample(start, sample, clip.samplesPerSecond);
+                if (time >= range.last)
+                {
+                    offset = duration;
+                    time = clip.loop ? start : range.last;
+                    sample = 0;
+                }
+                ms = (clipOffset + offset) * 1000.0 / clip.speed;
+                if (clip.loop && time == start) clipOffset += duration;
+            }
+            else
+            {
+                unsigned frame = pose + step;
+                if (clip.playback == Playback::Legacy || clip.speed == 1.0)
+                    frame = clip.loop ? frame % count : (std::min)(frame, count - 1);
+                time = SampleTime(clip, range, frame, count, 0);
+                ms = (std::max)(0, remaining) + (step - 1.0) * (std::max)(1, delay);
+            }
+            if (time == current || std::any_of(samples.begin(), samples.begin() + n,
+                [time](const Forecast& f) { return f.time == time; }))
+                break;
+            samples[n++] = {time, now + std::chrono::milliseconds(
+                static_cast<int>(std::clamp(ms, 0.0, 60000.0)))};
+            if (!clip.loop && clip.playback == Playback::Independent && time == range.last) break;
+        }
+        return n;
+    }
+
+    void Predict(const SOLDIERTYPE& soldier, const SpriteKey& key, const Clip& clip,
+                 ClipRange range, unsigned pose, unsigned count, UINT32 elapsed)
+    {
+        if (!config.predictFrames) return;
+        const unsigned owner = soldier.ubID;
+        const auto now = Clock::now();
+        std::array<Forecast, 8> samples{};
+        const unsigned n = soldier.flags.fPauseAllAnimation ? 0 :
+            ForecastSamples(samples, config.predictFrames, clip, range, pose, count, key.time,
+                            elapsed, soldier.timeCounters.UpdateCounter, soldier.sAniDelay, now);
+        // Keep overlapping samples in place across draws. A turn, outfit change
+        // or interruption removes obsolete requests before dispatch.
+        for (auto it = upcoming.begin(); it != upcoming.end();)
+        {
+            if (it->owner != owner) { ++it; continue; }
+            const auto end = samples.begin() + n;
+            const auto found = std::find_if(samples.begin(), end,
+                [&](const Forecast& f) { return f.time == it->key.time; });
+            if (found != end && it->key.direction == key.direction && it->key.SameAppearance(key))
+            {
+                found->queued = true;
+                it->due = found->due;
+                ++it;
+            }
+            else
+            {
+                if (Logging()) ++stats.predictions;
+                it = upcoming.erase(it);
+            }
+        }
+        auto next = key;
+        for (unsigned i = 0; i < n; ++i)
+        {
+            if (samples[i].queued) continue;
+            next.time = samples[i].time;
+            if (!cache.Contains(next) && !InFlight(next, false))
+                upcoming.push_back({owner, next, false, false, now, 0, samples[i].due});
+        }
+        if (Logging()) stats.peakPredictions = (std::max)(stats.peakPredictions, upcoming.size());
     }
 
     const RenderedSprite* Render(const SpriteKey& key, const PosedFrame& frame, bool speculative)
@@ -4416,7 +4527,7 @@ public:
         return result;
     }
 
-    const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns, bool measureOnly,
+    const RenderedSprite* RequestDraw(const SOLDIERTYPE& soldier, UINT32 elapsed, SpriteKey key, bool turns, bool measureOnly,
                                       const Clip& clip, ClipRange range, unsigned pose, unsigned count)
     {
         if (!config.asyncRendering || !config.spriteCacheBytes)
@@ -4432,44 +4543,17 @@ public:
             return result;
         }
 
+        const unsigned owner = soldier.ubID;
         if (!measureOnly) cache.outfits[owner] = key.equipment;
         const auto* hit = cache.Find(key);
         const auto* dressed = hit ? hit : cache.Compatible(key);
-        RequestView(visible, owner, key, turns, !dressed);
+        RequestVisible(owner, key, turns, !dressed);
         // Start an uncovered action immediately if a worker is free. Do
         // not publish completed sprites between dirty bounds and blitting.
         if (!dressed && !visible.empty())
             StartUncovered();
-        {
-            // Keep one fair speculative request per owner. Advance past
-            // cached or in-flight samples instead of idling behind them.
-            auto next = key;
-            const float start = clip.startTime.value_or(range.first);
-            const double fps = clip.samplesPerSecond;
-            double sample = std::round((key.time - start) * fps);
-            for (unsigned step = 1; step <= 4; ++step)
-            {
-                if (clip.playback == Playback::Independent)
-                {
-                    next.time = IndependentSample(start, ++sample, fps);
-                    if (next.time >= range.last)
-                    {
-                        sample = 0;
-                        next.time = clip.loop ? start : range.last;
-                    }
-                }
-                else
-                {
-                    unsigned frame = pose + step;
-                    if (clip.playback == Playback::Legacy || clip.speed == 1.0)
-                        frame = clip.loop ? frame % count : (std::min)(frame, count - 1);
-                    next.time = SampleTime(clip, range, frame, count, 0);
-                }
-                if (next.time == key.time || (!cache.Contains(next) && !InFlight(next, false)))
-                    break;
-            }
-            RequestView(upcoming, owner, next, false);
-        }
+        if (!measureOnly)
+            Predict(soldier, key, clip, range, pose, count, elapsed);
         auto result = dressed ? dressed : cache.Compatible(key.Base());
         if (!measureOnly && Logging())
             ++(hit ? stats.hits : dressed ? stats.compatible : result ? stats.base : stats.vanilla);
@@ -4595,8 +4679,11 @@ public:
         row.shown = shown;
     }
 
-    void Unavailable(bool asset)
+    void Unavailable(unsigned owner, bool asset)
     {
+        const auto stale = [owner](const Request& r) { return r.owner == owner; };
+        visible.remove_if(stale);
+        upcoming.remove_if(stale);
         if (Logging()) ++(asset ? stats.assets : stats.unmapped);
     }
 
@@ -4643,6 +4730,8 @@ public:
                     << std::fixed << std::setprecision(2) << " avgActive=" << double(stats.busy) / stats.samples
                     << " fullPct=" << 100.0 * stats.full / stats.samples << " peakVisible=" << stats.backlog
                     << " replacedVisible=" << stats.replaced << " replacedPrediction=" << stats.predictions
+                    << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
+                    << " lateStarts=" << stats.lateStarts
                     << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
                     << " cacheKiB=" << cache.UsedBytes()/1024 << " peakKiB=" << stats.peak/1024
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions
@@ -4921,15 +5010,13 @@ public:
             {
                 if (active >= (loadingPlayer ? config.preloadWorkers : config.renderWorkers))
                     break;
-                // During play leave one lane available for an unexpected
-                // action. Visible work may use every worker. Never throttle
-                // the loading screen or a single-worker configuration.
-                if (!preloading && visible.empty() && config.renderWorkers > 1 &&
-                    active + 1 >= config.renderWorkers)
+                // Only visible requests can consume reserved runtime slots.
+                const bool urgentOnly = !preloading && active >= config.renderWorkers - config.reservedWorkers;
+                if (urgentOnly && visible.empty())
                     break;
                 if (!worker.task.valid())
                 {
-                    Dispatch(worker);
+                    Dispatch(worker, urgentOnly);
                     active += worker.task.valid();
                 }
             }
@@ -5083,21 +5170,31 @@ private:
         }
     }
 
-    void Dispatch(Worker& worker)
+    void Dispatch(Worker& worker, bool urgentOnly)
     {
-        if (DispatchVisible(worker, false))
+        if (DispatchVisible(worker, false) || urgentOnly)
             return;
         if (baseFull || !config.asyncRendering)
             sharedPoses.clear();
         while (!upcoming.empty())
         {
-            Promote(upcoming, [](const Request&) { return 0u; });
+            const auto now = Clock::now();
+            Promote(upcoming, [&](const Request& r) {
+                const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(r.due - now).count();
+                const auto urgency = 200 - std::clamp<int64_t>(left, 0, 200);
+                return static_cast<unsigned>(config.deadlineWeight * urgency / 200);
+            });
             auto request = std::move(upcoming.front());
             upcoming.pop_front();
             if (Submit(worker, std::move(request.key), false))
             {
                 worker.prediction = true;
-                stats.predictionWait.Add(request.queued, worker.raster->times.submitted);
+                if (Logging())
+                {
+                    ++stats.predictionStarts;
+                    stats.lateStarts += worker.raster->times.submitted >= request.due;
+                    stats.predictionWait.Add(request.queued, worker.raster->times.submitted);
+                }
                 return;
             }
         }
@@ -5578,13 +5675,13 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
     if (!clipConfig || !framesPerDirection)
     {
-        if (!measureOnly) renderer.Unavailable(false);
+        if (!measureOnly) renderer.Unavailable(slot, false);
         return false;
     }
     auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment));
     if (!key)
     {
-        if (!measureOnly) renderer.Unavailable(true);
+        if (!measureOnly) renderer.Unavailable(slot, true);
         return false;
     }
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
@@ -5600,7 +5697,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     key->time = SampleTime(*clipConfig, range, poseFrame, span.count, elapsed);
     const float flashTime = key->time - clipConfig->startTime.value_or(range.first);
     const float requestedTime = key->time;
-    const auto* sprite = renderer.RequestDraw(slot, std::move(*key),
+    const auto* sprite = renderer.RequestDraw(soldier, elapsed, std::move(*key),
         gAnimSurfaceDatabase[surface].uiNumDirections == 8, measureOnly, *clipConfig, range, poseFrame, span.count);
     if (!measureOnly) renderer.RecordCharacter(soldier, now, poseFrame, requestedTime, sprite);
     if (!sprite)
