@@ -52,6 +52,8 @@
                playback="normalized" loop="false"
                action="Crouch - Rifle - Walk End"
                file="ANIMS\Gltf\Animations\crouch rifle walk end.glb" />
+			   
+	<!-- Prone rifle -->
 	<Animation state="PRONE" surface="RGMPRONE"
            playback="independent" speed="0.2" loop="true"
            action="Prone - Rifle - Idle"
@@ -62,6 +64,8 @@
 			action="Prone - Rifle - Crawl"
 			file="ANIMS\Gltf\Animations\prone rifle crawl.glb"
 			fps="24" />
+	
+	<!-- Standing rifle -->
     <Animation state="WALKING" surface="RGMBASICWALKING"
 			playback="normalized" speed="1" loop="true"
 			action="Standing - Rifle - Walk"
@@ -76,6 +80,30 @@
 			playback="normalized" speed="1" loop="true"
 			action="Standing - Rifle - Run"
 			file="ANIMS\Gltf\Animations\stand rifle run.glb"
+			fps="24" />
+	
+	<Animation state="RUNNING" surface="RGMRUNNING"
+			playback="normalized" speed="1" loop="true"
+			action="Standing - Rifle - Run"
+			file="ANIMS\Gltf\Animations\stand rifle run.glb"
+			fps="24" />	
+			
+	<Animation state="READY_RIFLE_STAND" surface="RGMSTANDAIM"
+			playback="independent" speed="2" loop="false"
+			action="Standing - Rifle - Ready" forward="-2.2" right="0"
+			file="ANIMS\Gltf\Animations\stand rifle ready.glb"
+			fps="24" />
+			
+	<Animation state="AIM_RIFLE_STAND" surface="RGMSTANDAIM"
+			playback="independent" speed="0.3" loop="true"
+			action="Standing - Rifle - Aim" forward="-2.2" right="0"
+			file="ANIMS\Gltf\Animations\stand rifle aim.glb"
+			fps="24" />
+			
+	<Animation state="SHOOT_RIFLE_STAND" surface="RGMSTANDAIM"
+			playback="independent" speed="3" loop="false"
+			action="Standing - Rifle - Fire" forward="-2.2" right="0"
+			file="ANIMS\Gltf\Animations\stand rifle fire.glb"
 			fps="24" />
   </AnimationSet>
   <AnimationSet id="ak" inherits="rifle-standard" />
