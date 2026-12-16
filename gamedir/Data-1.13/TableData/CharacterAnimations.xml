@@ -22,6 +22,36 @@
        <Animation state="STANDING" surface="RGMSTANDING" playback="independent"
                   action="Alternate Idle" file="ANIMS\Gltf\Animations\alternate-idle.glb" fps="24" /> -->
   <AnimationSet id="rifle-standard">
+    <!-- Each stance transition plays its own clip forward once. -->
+    <Animation state="KNEEL_DOWN" surface="RGMCROUCHING"
+               playback="normalized" loop="false" action="Stand to Crouch"
+               file="ANIMS\Gltf\Animations\stand to crouch.glb" />
+    <Animation state="KNEEL_UP" surface="RGMCROUCHING"
+               playback="normalized" loop="false" action="Crouch to Stand"
+               file="ANIMS\Gltf\Animations\crouch to stand.glb" />
+    <Animation state="PRONE_DOWN" surface="RGMPRONE"
+               playback="normalized" speed="0.6" loop="false" action="Crouch to Prone"
+               file="ANIMS\Gltf\Animations\crouch to prone.glb" />
+    <Animation state="PRONE_UP" surface="RGMPRONE"
+               playback="normalized" speed="0.6" loop="false" action="Prone to Crouch"
+               file="ANIMS\Gltf\Animations\prone to crouch.glb" />
+    <Animation state="CROUCHING" surface="RGMCROUCHING"
+               playback="independent" speed="0.3" loop="true" fps="24"
+               action="Crouch - Rifle - Idle"
+               file="ANIMS\Gltf\Animations\crouch rifle idle.glb" />
+    <!-- JA2 calls crouch walking SWATTING. Both transitions play forward once. -->
+    <Animation state="START_SWAT" surface="RGMSNEAKING"
+               playback="normalized" loop="false"
+               action="Crouch - Rifle - Walk Start"
+               file="ANIMS\Gltf\Animations\crouch rifle walk start.glb" />
+    <Animation state="SWATTING" surface="RGMSNEAKING"
+               playback="normalized" speed="0.9" loop="true"
+               action="Crouch - Rifle - Walk"
+               file="ANIMS\Gltf\Animations\crouch rifle walk.glb" />
+    <Animation state="END_SWAT" surface="RGMSNEAKING"
+               playback="normalized" loop="false"
+               action="Crouch - Rifle - Walk End"
+               file="ANIMS\Gltf\Animations\crouch rifle walk end.glb" />
 	<Animation state="PRONE" surface="RGMPRONE"
            playback="independent" speed="0.2" loop="true"
            action="Prone - Rifle - Idle"

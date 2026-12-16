@@ -33,6 +33,7 @@
 #pragma pop_macro("CINTERFACE")
 
 #include "GltfSoldier.h"
+#include "GameSettings.h"
 #include "Animated ProgressBar.h"
 #include "INIReader.h"
 #include "ItemVisualFamily.h"
@@ -805,7 +806,8 @@ struct EquipmentFilters
     {
         static const std::unordered_map<std::string, unsigned> names{
             {"helmet", HELMETPOS}, {"vest", VESTPOS}, {"legs", LEGPOS},
-            {"hand", HANDPOS}, {"offhand", SECONDHANDPOS}, {"backpack", BPACKPOCKPOS}
+            {"hand", HANDPOS}, {"offhand", SECONDHANDPOS}, {"backpack", BPACKPOCKPOS},
+            {"sling", GUNSLINGPOCKPOS}
         };
         const auto found = names.find(VisualNameKey(slot.c_str()));
         if (found != names.end())
@@ -1228,6 +1230,7 @@ struct RenderSettings
     float yaw = XM_PIDIV4;
     float elevation = std::atan(0.5f);
     float directionStep = XM_PIDIV4;
+    XMFLOAT3 slingOffset{};
     float offsetX = 0;
     float offsetY = 0;
     float pixelSize = 1.f;
@@ -1288,6 +1291,9 @@ struct RenderSettings
         directionStep = XMConvertToRadians(read("Camera", "DIRECTION_STEP", 45.f, -360, 360));
         offsetX = read("Camera", "OFFSET_X", 0.f, -127, 127);
         offsetY = read("Camera", "OFFSET_Y", 0.f, -127, 127);
+        slingOffset.x = read("Shoulder Sling", "OFFSET_X", 0.f, -2, 2);
+        slingOffset.y = read("Shoulder Sling", "OFFSET_Y", 0.f, -2, 2);
+        slingOffset.z = read("Shoulder Sling", "OFFSET_Z", 0.f, -2, 2);
         pixelSize = read("Appearance", "PIXEL_SIZE", 1.f, 1, imageSize);
         char mode[32]{};
         ini.ReadString("Appearance", "OUTLINE_MODE", "", mode, sizeof(mode));
@@ -1682,6 +1688,8 @@ struct Config : RenderSettings, ModelCache
     {
         bool operator()(const Gear* a, const Gear* b) const
         {
+            if ((a->slot == GUNSLINGPOCKPOS) != (b->slot == GUNSLINGPOCKPOS))
+                return a->slot == GUNSLINGPOCKPOS;
             return std::tie(a->path, a->socket, a->rigidFallback, a->hideBody) <
                    std::tie(b->path, b->socket, b->rigidFallback, b->hideBody);
         }
@@ -1808,6 +1816,16 @@ struct Config : RenderSettings, ModelCache
                 }
             }
         }
+        // Explicit sling rows win. Otherwise reuse the hand candidates in their
+        // original priority order, without inheriting action sets or hand filters.
+        for (const auto& row : bySlot[HANDPOS])
+            for (const auto* hand : row.second)
+            {
+                auto& sling = slingModels[hand->path];
+                sling.slot = GUNSLINGPOCKPOS;
+                sling.path = hand->path;
+                add(row.first, sling);
+            }
     }
 
     std::vector<const Gear*> Equipped(const SOLDIERTYPE& soldier)
@@ -1816,7 +1834,7 @@ struct Config : RenderSettings, ModelCache
         const auto& inventory = soldier.inv.get();
         for (const auto& slot : bySlot)
         {
-            if (slot.first >= inventory.size())
+            if (slot.first >= inventory.size() || (slot.first == GUNSLINGPOCKPOS && !UsingNewInventorySystem()))
                 continue;
             const auto found = slot.second.find(inventory[slot.first].usItem);
             if (found == slot.second.end())
@@ -1926,7 +1944,7 @@ struct Config : RenderSettings, ModelCache
             for (bool hand : {true, false})
                 for (const auto* gear : worn)
                 {
-                    if ((gear->slot == HANDPOS) != hand || (variant && !gear->base))
+                    if (gear->slot == GUNSLINGPOCKPOS || (gear->slot == HANDPOS) != hand || (variant && !gear->base))
                         continue;
                     if (const auto* clip = findSet((!variant && gear->base ? gear->base : gear)->animationSet))
                         return clip;
@@ -1966,6 +1984,7 @@ struct Config : RenderSettings, ModelCache
     Families families;
     EquipmentFilters filters;
     std::vector<Gear> equipment;
+    std::map<std::string, Gear> slingModels;
     std::map<unsigned, std::unordered_map<unsigned, std::vector<const Gear*>>> bySlot;
     std::unordered_map<const cgltf_animation*, ClipRange> ranges;
 };
@@ -2799,7 +2818,7 @@ struct PosedFrame
 template<class Sources>
 bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
                  const PoseNodes* bodyJoints, const XMMATRIX* socket,
-                 Sources& config, bool body)
+                 Sources& config, bool body, bool forceRigid = false)
 {
     bool hasMesh = false;
     // Body parts often share the same skin. Resolve each weighted joint once per pose.
@@ -2811,13 +2830,14 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
         const auto& node = meshNodes[meshIndex];
         if (!node.mesh)
             continue;
-        if ((node.skin != nullptr) == (socket != nullptr))
+        const bool skinned = node.skin && !forceRigid;
+        if (skinned == (socket != nullptr))
             continue;
         hasMesh = true;
         const auto rigidTransform = socket ? WorldMatrix(node) * *socket : XMMatrixIdentity();
         const auto rigidNormal = socket && !config.lights.empty()
             ? XMMatrixTranspose(XMMatrixInverse(nullptr, rigidTransform)) : XMMatrixIdentity();
-        if (node.skin && node.skin != activeSkin)
+        if (skinned && node.skin != activeSkin)
         {
             activeSkin = node.skin;
             ready.assign(activeSkin->joints_count, 0);
@@ -2849,7 +2869,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
             const auto* jointIndices = Attribute(primitive, cgltf_attribute_type_joints);
             const auto* weights = Attribute(primitive, cgltf_attribute_type_weights);
             if (primitive.type != cgltf_primitive_type_triangles || !positions ||
-                (node.skin && (!jointIndices || !weights)) || primitive.targets_count ||
+                (skinned && (!jointIndices || !weights)) || primitive.targets_count ||
                 positions->count > 65536)
                 return false;
             auto& part = frame.parts.emplace_back();
@@ -2866,7 +2886,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                 if (!cgltf_accessor_read_float(positions, v, position, 3))
                     return false;
                 const auto point = XMVectorSet(position[0], position[1], position[2], 1.f);
-                auto result = node.skin ? XMVectorZero() : XMVector3TransformCoord(point, rigidTransform);
+                auto result = skinned ? XMVectorZero() : XMVector3TransformCoord(point, rigidTransform);
                 XMVECTOR normal = XMVectorZero();
                 XMVECTOR skinnedNormal = XMVectorZero();
                 if (normals)
@@ -2875,10 +2895,10 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                     if (!cgltf_accessor_read_float(normals, v, &sourceNormal.x, 3))
                         return false;
                     normal = XMLoadFloat3(&sourceNormal);
-                    if (!node.skin)
+                    if (!skinned)
                         skinnedNormal = XMVector3TransformNormal(normal, rigidNormal);
                 }
-                if (node.skin)
+                if (skinned)
                 {
                     if (!cgltf_accessor_read_float(weights, v, weight, 4) ||
                         !cgltf_accessor_read_uint(jointIndices, v, joint, 4))
@@ -3270,6 +3290,33 @@ struct PendingFrame
     size_t bytes;
 };
 
+// Sling meshes are rigid in the exported rest pose, even if weighted to
+// the hand. Center the entire object (all primitives) along Blender Y
+// (glTF -Z). Keep lateral and vertical offsets relative to the rest grip.
+void PlaceSling(PosedFrame& frame, size_t first, const XMMATRIX& shoulder, XMVECTOR grip, const XMFLOAT3& offset)
+{
+    float low = std::numeric_limits<float>::infinity(), high = -low;
+    for (size_t i = first; i < frame.parts.size(); ++i)
+        for (const auto& point : frame.parts[i].positions)
+        {
+            low = (std::min)(low, point.z);
+            high = (std::max)(high, point.z);
+        }
+    if (low > high)
+        return;
+    // Blender local XYZ maps to glTF (X, Z, -Y). Apply before the posed Empty.
+    const auto transform = XMMatrixTranslation(offset.x - XMVectorGetX(grip), offset.z - XMVectorGetY(grip),
+                                               -offset.y - 0.25f * (low + high)) * shoulder;
+    const auto normal = XMMatrixTranspose(XMMatrixInverse(nullptr, transform));
+    for (size_t i = first; i < frame.parts.size(); ++i)
+    {
+        for (auto& point : frame.parts[i].positions)
+            XMStoreFloat3(&point, XMVector3TransformCoord(XMLoadFloat3(&point), transform));
+        for (auto& n : frame.parts[i].normals)
+            XMStoreFloat3(&n, XMVector3TransformNormal(XMLoadFloat3(&n), normal));
+    }
+}
+
 template<class Sources>
 bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
 {
@@ -3290,6 +3337,21 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
         const auto* asset = config.Load(gear->path);
         if (!asset)
             return false;
+        if (gear->slot == GUNSLINGPOCKPOS)
+        {
+            const auto* shoulder = FindNode(named, "Shoulder weapon position");
+            if (!shoulder)
+                continue; // Older bodies can still render the rest of the loadout.
+            const auto* hand = FindNode(named, "weapon.r");
+            const auto grip = hand ? WorldMatrix(key.model->nodes[hand - pose.data()]).r[3] : XMVectorZero();
+            const auto first = frame.parts.size();
+            const auto identity = XMMatrixIdentity();
+            if (PrepareMesh(frame, *asset, asset->nodes, nullptr, &identity, config, false, true))
+                PlaceSling(frame, first, WorldMatrix(*shoulder), grip, config.slingOffset);
+            else
+                frame.parts.resize(first);
+            continue;
+        }
         // An unweighted mesh exported in body space already includes its rest offset.
         // Move it by the bone's pose delta. A skinned re-export uses its weights instead.
         const bool rigid = gear->socket == "-" && !gear->rigidFallback.empty() && !asset->skins_count;
@@ -4211,33 +4273,50 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
 struct FrameSpan
 {
     unsigned first, count;
+    bool descending = false;
+
+    unsigned Pose(unsigned sheetFrame) const
+    {
+        const unsigned offset = std::clamp(sheetFrame, first, first + count - 1) - first;
+        return descending ? count - 1 - offset : offset;
+    }
 };
 
 FrameSpan PlaybackFrames(UINT16 state, UINT16 surface, const Clip& clip)
 {
     const auto count = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
-    // The prone sheet also contains transitions, idle and aim. Only the
-    // contiguous crawl sequence should drive a normalized crawl cycle.
-    const bool crawl = state == CRAWLING && clip.playback == Playback::Normalized;
-    if (count && !crawl)
+    // Shared sheets contain several actions. Rising reuses the lowering
+    // frames in descending order, but each GLB follows its own timeline.
+    const bool stance = state == KNEEL_DOWN || state == KNEEL_UP || state == PRONE_DOWN || state == PRONE_UP;
+    const bool useStateRange = clip.playback == Playback::Normalized &&
+        (stance || state == CRAWLING || state == START_SWAT || state == SWATTING || state == END_SWAT);
+    if (count && !useStateRange)
         return {0, count};
-    unsigned first = 0, frames = 0;
+    unsigned first = 0, frames = 0, initial = 0;
     for (const auto code : gusAnimInst[state])
     {
         if (!code || code == 999)
             break;
         if (code < 399)
         {
+            if (!frames)
+                initial = code - 1u;
             if (!frames || code - 1u < first)
                 first = code - 1u;
             frames = (std::max)(frames, static_cast<unsigned>(code));
         }
     }
-    if (crawl && frames && (!count || frames <= count))
-        return {first, frames - first};
+    if (useStateRange && frames && (!count || frames <= count))
+        return {first, frames - first, stance && initial > first};
     return {0, count ? count : frames};
 }
 }
+
+// Full equipped cycles are needed both on entry and after a gear change.
+static constexpr UINT16 movementStates[] = {
+    WALKING, RUNNING, CRAWLING, START_SWAT, SWATTING, END_SWAT,
+    KNEEL_DOWN, KNEEL_UP, PRONE_DOWN, PRONE_UP
+};
 
 // Re-resolve on completion rather than retaining live soldiers across frames.
 // This also handles a failed specific asset selecting a fallback with a different clip.
@@ -4254,12 +4333,9 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
         bool player;
     };
     std::vector<Plan> ready;
-    for (const UINT16 state : {WALKING, RUNNING, CRAWLING, STANDING, CROUCHING, PRONE,
-                               AIM_RIFLE_STAND, AIM_RIFLE_CROUCH, AIM_RIFLE_PRONE,
-                               AIM_DUAL_STAND, AIM_DUAL_CROUCH, AIM_DUAL_PRONE, AIM_ALTERNATIVE_STAND})
-    {
+    const auto planState = [&](UINT16 state, bool movement) {
         if (!config.HasState(state))
-            continue;
+            return;
         for (UINT32 i = 0; i < guiNumMercSlots; ++i)
         {
             auto* soldier = MercSlots[i];
@@ -4276,9 +4352,15 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
             if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
                 ready.push_back({std::move(*key), clip, PlaybackFrames(state, surface, *clip).count,
                                  gAnimSurfaceDatabase[surface].uiNumDirections == 8, static_cast<unsigned>(soldier->ubID),
-                                 state == WALKING || state == RUNNING || state == CRAWLING, soldier->bTeam == OUR_TEAM});
+                                 movement, soldier->bTeam == OUR_TEAM});
         }
-    }
+    };
+    for (const auto state : movementStates)
+        planState(state, true);
+    for (const UINT16 state : {STANDING, CROUCHING, PRONE, AIM_RIFLE_STAND, AIM_RIFLE_CROUCH,
+                               AIM_RIFLE_PRONE, AIM_DUAL_STAND, AIM_DUAL_CROUCH, AIM_DUAL_PRONE,
+                               AIM_ALTERNATIVE_STAND})
+        planState(state, false);
     config.sectorPending = config.Busy();
     if (!config.sectorPending)
     {
@@ -4360,7 +4442,7 @@ void ServiceGltfWarmup()
                 continue;
             present.insert(soldier->ubID);
             const auto equipment = config.Equipped(*soldier);
-            for (const UINT16 state : {RUNNING, WALKING, CRAWLING})
+            for (const auto state : movementStates)
             {
                 if (!config.HasState(state))
                     continue;
@@ -4415,7 +4497,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
     const auto span = PlaybackFrames(soldier.usAnimState, surface, *clipConfig);
     const unsigned sheetFrame = frame % framesPerDirection;
-    unsigned poseFrame = std::clamp(sheetFrame, span.first, span.first + span.count - 1) - span.first;
+    unsigned poseFrame = span.Pose(sheetFrame);
     if (slot < clocks.size() && clipConfig->playback == Playback::Normalized && clipConfig->speed != 1.0)
         poseFrame = clocks[slot].PoseFrame(poseFrame, span.count);
     const unsigned direction = soldier.ubDirection;

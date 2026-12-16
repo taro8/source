@@ -38,6 +38,18 @@
 
   <Body type="REGMALE" mesh="regular-male" />
 
+  <!-- SHOULDER SLING (new inventory, slot 12)
+    Export an Empty named "Shoulder weapon position" parented to the spine
+    with the body. Move and rotate it in Blender to adjust the carry pose.
+    The sling automatically reuses the item's hand model, without changing
+    the current action. To override that model or add a sling-only object:
+      <Gear item="123" slot="sling" mesh="ak47" />
+    Use the same rest placement as the hand meshes. The renderer centers
+    Blender Y across all parts and preserves X and Z relative to weapon.r
+    in the body rest pose. Both weighted and rigid meshes follow the Empty.
+    Bodies without the Empty omit the sling. Vanilla sprites are unchanged.
+  -->
+
   <!-- QUICK START
     Put a GLB in ANIMS\Gltf\Meshes and add one Gear row below this comment.
     Copy the live Red Beret row and change item, slot and file. Restart JA2.
