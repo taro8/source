@@ -445,7 +445,7 @@ public:
                     ReadCell(rasterizer, map, i, ground);
                     if (rasterizer.image.left >= rasterizer.image.right)
                         break;
-                    result.emplace_back(directions[i], rasterizer.Finish(cfg));
+                    result.emplace_back(directions[i], rasterizer.Finish(cfg, frame.flash));
                 }
             }
             catch (...)

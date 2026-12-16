@@ -112,9 +112,17 @@
   <Family id="DefaultPistol" slot="hand" mesh="default-pistol" socket="weapon.r" />
   <Family id="DefaultPistolLeft" slot="offhand" mesh="default-pistol" socket="weapon.l" />
 
+  <!-- Optional flashScale on a hand Family or direct Gear multiplies the INI
+       scale (0 disables, default 1, maximum 10).
+       Optional precision override: export one Empty with the equipment GLB.
+       Include "muzzle flash position" in its name, e.g. "Muzzle flash Position - FN-FAL".
+       Case is ignored. The exact name wins over decorated names. No XML link
+       is needed. Missing or ambiguous markers use the triangle estimate along
+       glTF +Z. Loose vertices are ignored.
+       Shared plane uses local X/Z, full rectangular UVs and the mesh origin. -->
   <Family id="AK" mesh="ak47" slot="5" animationSet="ak" />
   <Family id="MP5" mesh="MP5" slot="5" animationSet="smg" />
-  <Family id="GenericRifle" mesh="fn-fal" slot="5" animationSet="rifle-standard" />
+  <Family id="GenericRifle" mesh="fn-fal" flashScale="1" slot="5" animationSet="rifle-standard" />
   <Family id="GenericShotgun" mesh="shotgun" slot="5" animationSet="shotgun" />
   <!-- Worn LBE slots: 7 vest, 8/9 thigh, 10 combat pack, 11 backpack. -->
   <Family id="GenericCombatPack" mesh="combat-backpack" slot="10" rigidFallback="DEF-spine.003" />

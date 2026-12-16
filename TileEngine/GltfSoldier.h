@@ -4,6 +4,8 @@
 
 class SOLDIERTYPE;
 
+void RestartGltfFireAnimation(UINT16 slot);
+
 void PreloadGltfMovement(const char* source);
 
 // Poll once per tactical frame, outside the draw and bounds passes.

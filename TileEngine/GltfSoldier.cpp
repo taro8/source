@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 #include <chrono>
 #include <fstream>
 #include <future>
@@ -291,6 +292,8 @@ struct Clip
     std::string path;
     std::string name;
     std::string action;
+    std::string flashFile;
+    unsigned flashStart = 0, flashEnd = 0;
     Playback playback = Playback::Legacy;
     float samplesPerSecond = 0;
     double speed = 1.0;
@@ -381,6 +384,27 @@ struct PlaybackClock
     unsigned previousFrame = 0;
     unsigned previousCount = 0;
     unsigned cycleBase = 0;
+    bool flashSeen = false;
+    UINT32 flashCycle = 0;
+
+    // At 4x playback the entire 2..4 window lasts only 31 ms. If no
+    // drawable frame landed in it, present the effect for one game cycle.
+    bool ShowFlash(const Clip& clip, float time, UINT32 cycle, bool measureOnly)
+    {
+        const double frame = 1 + std::floor(time * clip.samplesPerSecond + 0.0001);
+        if (frame < clip.flashStart)
+            return false;
+        if (clip.loop || clip.playback != Playback::Independent)
+            return frame <= clip.flashEnd;
+        if (flashSeen)
+            return frame <= clip.flashEnd || cycle == flashCycle;
+        if (!measureOnly)
+        {
+            flashSeen = true;
+            flashCycle = cycle;
+        }
+        return true;
+    }
 
     // Unwrap the directional frame before scaling. Repeated bounds/draw passes
     // and changes of facing must not advance the animation.
@@ -401,6 +425,7 @@ struct PlaybackClock
         {
             elapsed = 0;
             previousCount = 0;
+            flashSeen = false;
         }
         else if (!paused)
             elapsed += now - previous;
@@ -526,6 +551,10 @@ struct AnimationXml
             std::istringstream input(value);
             return (input >> result) && std::isfinite(result) && (input >> std::ws).eof();
         };
+        // One-based frames relative to the sampled clip start, inclusive.
+        if (readNumber(attribute("flashStart"), clip.flashStart) && clip.flashStart &&
+            readNumber(attribute("flashEnd"), clip.flashEnd) && clip.flashEnd >= clip.flashStart)
+            clip.flashFile = attribute("flashFile");
         const char* mode = attribute("playback");
         if (std::strcmp(mode, "normalized") == 0)
             clip.playback = Playback::Normalized;
@@ -618,6 +647,7 @@ struct Gear
     std::string rigidFallback;
     std::string path;
     std::string socket;
+    float flashScale = 1.f;
 };
 
 using Families = std::unordered_map<std::string, Gear>;
@@ -895,6 +925,7 @@ struct EquipmentFilters
             gear.base = &base;
             gear.slot = base.slot;
             gear.socket = base.socket;
+            gear.flashScale = base.flashScale;
             gear.rigidFallback = base.rigidFallback;
             variant.root = root->second;
         }
@@ -1014,6 +1045,10 @@ struct MeshXml
             std::istringstream item(attribute("item"));
             entry.path = attribute("mesh");
             entry.socket = attribute("socket");
+            float scale;
+            std::istringstream flash(attribute("flashScale"));
+            if ((flash >> scale) && (flash >> std::ws).eof() && scale >= 0 && scale <= 10)
+                entry.flashScale = scale;
             entry.rigidFallback = attribute("rigidFallback");
             entry.animationSet = attribute("animationSet");
             if (std::strcmp(name, "Rule") == 0)
@@ -1245,6 +1280,7 @@ struct RenderSettings
     float elevation = std::atan(0.5f);
     float directionStep = XM_PIDIV4;
     XMFLOAT3 slingOffset{};
+    float flashScale = 1.f;
     float offsetX = 0;
     float offsetY = 0;
     float pixelSize = 1.f;
@@ -1305,6 +1341,7 @@ struct RenderSettings
         directionStep = XMConvertToRadians(read("Camera", "DIRECTION_STEP", 45.f, -360, 360));
         offsetX = read("Camera", "OFFSET_X", 0.f, -127, 127);
         offsetY = read("Camera", "OFFSET_Y", 0.f, -127, 127);
+        flashScale = read("Muzzle Flash", "SCALE", 1.f, 0, 10);
         slingOffset.x = read("Shoulder Sling", "OFFSET_X", 0.f, -2, 2);
         slingOffset.y = read("Shoulder Sling", "OFFSET_Y", 0.f, -2, 2);
         slingOffset.z = read("Shoulder Sling", "OFFSET_Z", 0.f, -2, 2);
@@ -1588,7 +1625,8 @@ private:
                     QueueTexture(it->second);
             }
             const auto* base = material.pbr_metallic_roughness.base_color_texture.texture;
-            const auto* image = base ? base->image : nullptr;
+            const auto* emission = material.emissive_texture.texture;
+            const auto* image = base ? base->image : emission ? emission->image : nullptr;
             if (!image || textures.count(image))
                 continue;
             const Texture* result = nullptr;
@@ -1710,8 +1748,8 @@ struct Config : RenderSettings, ModelCache
                 return a->slot == HANDPOS;
             if ((a->slot == GUNSLINGPOCKPOS) != (b->slot == GUNSLINGPOCKPOS))
                 return a->slot == GUNSLINGPOCKPOS;
-            return std::tie(a->path, a->socket, a->rigidFallback, a->hideBody) <
-                   std::tie(b->path, b->socket, b->rigidFallback, b->hideBody);
+            return std::tie(a->path, a->socket, a->rigidFallback, a->hideBody, a->flashScale) <
+                   std::tie(b->path, b->socket, b->rigidFallback, b->hideBody, b->flashScale);
         }
     };
     std::set<const Gear*, VisualLess> visuals;
@@ -2311,10 +2349,11 @@ struct SpriteKey
     std::vector<const Gear*> equipment;
     const HandModels* handDefaults = nullptr;
     bool base = false;
+    bool needsAnchor = false;
 
     SpriteKey Base() const
     {
-        return {model, animation, direction, time, {}, handDefaults, true};
+        return {model, animation, direction, time, {}, handDefaults, true, needsAnchor};
     }
 
     bool operator==(const SpriteKey& other) const
@@ -2329,7 +2368,7 @@ struct SpriteKey
 
     bool SameAppearance(const SpriteKey& other) const
     {
-        return base == other.base && model == other.model && animation == other.animation &&
+        return needsAnchor == other.needsAnchor && base == other.base && model == other.model && animation == other.animation &&
                handDefaults == other.handDefaults && equipment == other.equipment;
     }
 };
@@ -2342,6 +2381,7 @@ struct SpriteHash
         const auto mix = [&hash](auto value) {
             hash ^= std::hash<decltype(value)>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
         };
+        mix(key.needsAnchor);
         mix(key.base);
         mix(key.handDefaults);
         mix(key.model);
@@ -2378,8 +2418,15 @@ struct CroppedLayer
     }
 };
 
+struct FlashAnchor
+{
+    XMFLOAT3 tip{}, axis{};
+    float scale = 0;
+};
+
 struct RenderedSprite
 {
+    FlashAnchor flash;
     // All 65536 packed colors are valid, including black. Keep coverage separately from RGB.
     static constexpr UINT32 transparent = 0x10000;
     CroppedLayer<UINT32> body;
@@ -2897,6 +2944,7 @@ struct PosedPart
 
 struct PosedFrame
 {
+    FlashAnchor flash;
     std::vector<PosedPart> parts;
 
     size_t Bytes() const
@@ -2928,7 +2976,6 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
         const bool skinned = node.skin && !forceRigid;
         if (skinned == (socket != nullptr))
             continue;
-        hasMesh = true;
         const auto rigidTransform = socket ? WorldMatrix(node) * *socket : XMMatrixIdentity();
         const auto rigidNormal = socket && !config.lights.empty()
             ? XMMatrixTranspose(XMMatrixInverse(nullptr, rigidTransform)) : XMMatrixIdentity();
@@ -2963,6 +3010,9 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
             const auto* positions = Attribute(primitive, cgltf_attribute_type_position);
             const auto* jointIndices = Attribute(primitive, cgltf_attribute_type_joints);
             const auto* weights = Attribute(primitive, cgltf_attribute_type_weights);
+            // Loose points have no reliable semantic identity in glTF.
+            if (primitive.type == cgltf_primitive_type_points)
+                continue;
             if (primitive.type != cgltf_primitive_type_triangles || !positions ||
                 (skinned && (!jointIndices || !weights)) || primitive.targets_count ||
                 positions->count > 65536)
@@ -3026,6 +3076,7 @@ bool PrepareMesh(PosedFrame& frame, const cgltf_data& asset, const cgltf_node* m
                     XMStoreFloat3(&part.normals[v], skinnedNormal);
             }
 
+            hasMesh = true;
             const float fallback[4]{0.6f, 0.6f, 0.6f, 1.f};
             const float* tint = primitive.material && primitive.material->has_pbr_metallic_roughness
                 ? primitive.material->pbr_metallic_roughness.base_color_factor : fallback;
@@ -3412,6 +3463,94 @@ void PlaceSling(PosedFrame& frame, size_t first, const XMMATRIX& shoulder, XMVEC
     }
 }
 
+// Main-hand meshes share the body rest coordinates. Prefer an exported
+// Empty. Older exports can use the center of the furthest +Z ring instead.
+FlashAnchor WeaponAnchor(const cgltf_data& asset, const XMMATRIX& delta, float scale)
+{
+    XMVECTOR tip = XMVectorZero();
+    const cgltf_node* marker = nullptr;
+    int best = 0;
+    constexpr char label[] = "muzzle flash position";
+    const auto boundary = [](char c) {
+        return !c || std::strchr(" .-_:/()[]", c) != nullptr;
+    };
+    for (size_t i = 0; i < asset.nodes_count; ++i)
+    {
+        const auto& node = asset.nodes[i];
+        if (node.mesh || !node.name)
+            continue;
+        for (const char* p = node.name; *p; ++p)
+        {
+            if ((*p != 'm' && *p != 'M') || (p != node.name && !boundary(p[-1])) ||
+                _strnicmp(p, label, sizeof(label) - 1))
+                continue;
+            const char after = p[sizeof(label) - 1];
+            if (!boundary(after))
+                continue;
+            // Keep exact legacy names authoritative. Ambiguous matches
+            // of equal priority use geometry rather than file order.
+            const int rank = p == node.name && !after ? 2 : 1;
+            if (rank >= best)
+            {
+                marker = rank == best ? nullptr : &node;
+                best = rank;
+            }
+            break;
+        }
+    }
+    if (marker)
+        tip = WorldMatrix(*marker).r[3];
+    else
+    {
+        // Only vertices referenced by rendered triangles can influence the
+        // estimate. Even a POSITION accessor's max may include unused points.
+        float end = -std::numeric_limits<float>::infinity();
+        XMFLOAT2 lo{FLT_MAX, FLT_MAX}, hi{-FLT_MAX, -FLT_MAX};
+        for (int pass = 0; pass < 2; ++pass)
+            for (size_t i = 0; i < asset.nodes_count; ++i)
+            {
+                const auto* mesh = asset.nodes[i].mesh;
+                if (!mesh)
+                    continue;
+                for (size_t p = 0; p < mesh->primitives_count; ++p)
+                {
+                    const auto& primitive = mesh->primitives[p];
+                    if (primitive.type != cgltf_primitive_type_triangles)
+                        continue;
+                    const auto* pos = Attribute(primitive, cgltf_attribute_type_position);
+                    if (!pos)
+                        continue;
+                    const auto* indices = primitive.indices;
+                    const size_t count = indices ? indices->count : pos->count;
+                    for (size_t v = 0; v < count; ++v)
+                    {
+                        const auto index = indices ? cgltf_accessor_read_index(indices, v) : v;
+                        XMFLOAT3 point;
+                        if (index >= pos->count || !cgltf_accessor_read_float(pos, index, &point.x, 3))
+                            continue;
+                        if (!pass)
+                            end = (std::max)(end, point.z);
+                        else if (point.z >= end - 0.003f)
+                        {
+                            lo.x = (std::min)(lo.x, point.x);
+                            lo.y = (std::min)(lo.y, point.y);
+                            hi.x = (std::max)(hi.x, point.x);
+                            hi.y = (std::max)(hi.y, point.y);
+                        }
+                    }
+                }
+            }
+        if (lo.x > hi.x || !std::isfinite(end))
+            return {};
+        tip = XMVectorSet((lo.x + hi.x)*0.5f, (lo.y + hi.y)*0.5f, end, 1.f);
+    }
+    FlashAnchor anchor;
+    XMStoreFloat3(&anchor.tip, XMVector3TransformCoord(tip, delta));
+    XMStoreFloat3(&anchor.axis, XMVector3TransformNormal(XMVectorSet(0,0,1,0), delta));
+    anchor.scale = scale;
+    return anchor;
+}
+
 template<class Sources>
 bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
 {
@@ -3466,6 +3605,18 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
         {
             frame.parts.resize(first);
             return false;
+        }
+        if (key.needsAnchor && gear->slot == HANDPOS && gear->flashScale > 0)
+        {
+            const bool local = gear->socket != "-";
+            const auto* joint = FindNode(named, local ? gear->socket.c_str() : "weapon.r");
+            if (joint)
+            {
+                auto delta = WorldMatrix(*joint);
+                if (!local)
+                    delta = XMMatrixInverse(nullptr, WorldMatrix(key.model->nodes[joint - pose.data()])) * delta;
+                frame.flash = WeaponAnchor(*config.Load(gear->path), delta, gear->flashScale);
+            }
         }
         // Only a successfully rendered replacement can hide a body part.
         if (!gear->hideBody.empty())
@@ -3580,10 +3731,10 @@ struct SpriteRaster
         if (!DrawFacing(image, shadows ? &shadow : nullptr, frame, config, key.direction, sunDepth) ||
             image.left >= image.right)
             return std::nullopt;
-        return Finish(config);
+        return Finish(config, frame.flash);
     }
 
-    RenderedSprite Finish(const RenderSettings& config)
+    RenderedSprite Finish(const RenderSettings& config, const FlashAnchor& flash)
     {
         if (config.lighting.grade || (config.separateEquipment && config.equipmentLighting.grade))
             GradeSprite(image, config);
@@ -3595,7 +3746,9 @@ struct SpriteRaster
             const float fringe = config.outlineWidth - wholePixels;
             ApplyOutline(image, wholePixels, fullRamp, fringeRamp, fringe > 0);
         }
-        return RenderedSprite(image, shadow);
+        RenderedSprite sprite(image, shadow);
+        sprite.flash = flash;
+        return sprite;
     }
 
 };
@@ -3657,6 +3810,7 @@ class FacingRenderer
 
     using Clock = std::chrono::steady_clock;
     Clock::time_point nextScan{};
+    std::array<std::array<UINT16, 3>, MAX_NUM_SOLDIERS> hands{};
     std::map<std::pair<unsigned, unsigned>, PreloadJob> planned;
     std::list<PreloadJob> movement;
     struct Batch
@@ -4008,7 +4162,7 @@ public:
                                  gpu.Status() == S_OK ? "ready" : "idle")
             << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
-            << " | player movement views=" << movementReady << "/" << movementExpected
+            << " | player movement/action views=" << movementReady << "/" << movementExpected
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
             << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
             << " | assets pending=" << (config.Busy() ? "yes" : "no")
@@ -4050,7 +4204,7 @@ public:
         if (!config.asyncRendering || !count || baseFull)
             return;
         const bool all = turns && config.renderAllDirections;
-        // A single shared first pose covers long idle and aiming clips.
+        // A single shared first pose covers long idle clips during sector loading.
         if (!movementClip)
             count = 1;
         if (!basePlans.emplace(key.model, &clip, key.handDefaults, count, all ? 8u : key.direction).second)
@@ -4060,12 +4214,8 @@ public:
         sharedPoses.push_back(std::move(job));
     }
 
-    void QueuePreload(SpriteKey key, const Clip& clip, unsigned count, bool fillDirections,
-                      unsigned owner, bool fullCycle, bool player)
+    static unsigned SampleCount(const Clip& clip, ClipRange range, unsigned count)
     {
-        if (!config.spriteCacheBytes)
-            return;
-        const auto range = config.Range(*key.animation);
         if (clip.playback == Playback::Independent)
         {
             // Cover [start, end) once, plus the held end pose for a one-shot.
@@ -4076,6 +4226,16 @@ public:
             if (duration > 0 && samples <= 4096)
                 count = static_cast<unsigned>(samples) + (clip.loop ? 0u : 1u);
         }
+        return count;
+    }
+
+    void QueuePreload(SpriteKey key, const Clip& clip, unsigned count, bool fillDirections,
+                      unsigned owner, bool fullCycle, bool player)
+    {
+        if (!config.spriteCacheBytes)
+            return;
+        const auto range = config.Range(*key.animation);
+        count = SampleCount(clip, range, count);
         QueueBase(key, clip, count, fillDirections, fullCycle);
         if (count)
             preload.push_back({std::move(key), &clip, range, count, fillDirections, 0, owner, 0, fullCycle, player});
@@ -4105,7 +4265,7 @@ public:
             PumpPreload((Clock::time_point::max)());
             loadingPlayer = false;
             sharedPoses.swap(bases);
-            // Remaining idle/aim frames can continue after the loading screen.
+            // Remaining idle frames can continue after the loading screen.
             optional.remove_if([](const PreloadJob& job) { return job.player && job.fullCycle; });
             preload.swap(optional);
         }
@@ -4159,6 +4319,8 @@ public:
     void TrackMovement(unsigned owner, unsigned state, const Clip* clip,
                        const std::optional<SpriteKey>& key, unsigned count, bool turns)
     {
+        if (key && clip)
+            count = SampleCount(*clip, config.Range(*key->animation), count);
         const auto id = std::make_pair(owner, state);
         const auto previous = planned.find(id);
         const bool all = turns && config.renderAllDirections;
@@ -4173,9 +4335,9 @@ public:
             });
             planned.erase(previous);
         }
-        if (!key || !clip || !count || clip->playback == Playback::Independent)
+        if (!key || !clip || !count)
             return;
-        QueueBase(*key, *clip, count, turns, true);
+        QueueBase(*key, *clip, count, turns, state != STANDING && state != CROUCHING && state != PRONE);
         // Replace the load-time plan with the latest equipment and frame count.
         preload.remove_if([&](const PreloadJob& job) {
             return job.owner == owner && (job.clip == clip || job.key.handDefaults != key->handDefaults || job.key.equipment != key->equipment);
@@ -4188,7 +4350,29 @@ public:
     bool ScanDue()
     {
         const auto now = Clock::now();
-        if (!config.backgroundMovement || warmFull || now < nextScan)
+        if (!config.backgroundMovement || warmFull)
+            return false;
+        // A hand swap can change both the animation set and the resolved
+        // surface. Rescan immediately, including transitions to item zero.
+        bool changed = false;
+        for (UINT32 i = 0; i < guiNumMercSlots; ++i)
+        {
+            const auto* soldier = MercSlots[i];
+            if (!soldier || soldier->bTeam != OUR_TEAM || static_cast<unsigned>(soldier->ubID) >= hands.size())
+                continue;
+            const auto& inv = soldier->inv.get();
+            const auto item = [&](unsigned slot) -> UINT16 {
+                return slot < inv.size() ? inv[slot].usItem : 0;
+            };
+            const std::array<UINT16, 3> current{item(HANDPOS), item(SECONDHANDPOS), item(GUNSLINGPOCKPOS)};
+            auto& previous = hands[soldier->ubID];
+            if (previous != current)
+            {
+                previous = current;
+                changed = true;
+            }
+        }
+        if (!changed && now < nextScan)
             return false;
         nextScan = now + std::chrono::milliseconds(250);
         return true;
@@ -4365,6 +4549,8 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
         return std::nullopt;
     const auto* model = config.Load(body->second);
     const auto* animations = config.Load(clip.path);
+    if (!clip.flashFile.empty())
+        config.Load(clip.flashFile);
     if (!model || !model->nodes_count || !animations)
         return std::nullopt;
     // Only ready meshes enter worker snapshots. A pending item gets a
@@ -4378,7 +4564,7 @@ std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldie
 
     for (auto& gear : equipment)
         gear = *config.visuals.insert(gear).first;
-    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f, std::move(equipment), handDefaults};
+    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f, std::move(equipment), handDefaults, false, !clip.flashFile.empty()};
 }
 
 // The vanilla STI may still be unloaded. Its animation script already lists
@@ -4426,10 +4612,22 @@ FrameSpan PlaybackFrames(UINT16 state, UINT16 surface, const Clip& clip)
 }
 
 // Full equipped cycles are needed both on entry and after a gear change.
-static constexpr UINT16 movementStates[] = {
+static constexpr UINT16 cycleStates[] = {
     WALKING, RUNNING, CRAWLING, START_SWAT, SWATTING, END_SWAT,
-    KNEEL_DOWN, KNEEL_UP, PRONE_DOWN, PRONE_UP
+    KNEEL_DOWN, KNEEL_UP, PRONE_DOWN, PRONE_UP, RAISE_RIFLE, LOWER_RIFLE,
+    READY_RIFLE_STAND, AIM_RIFLE_STAND, SHOOT_RIFLE_STAND, STANDING_BURST, END_RIFLE_STAND,
+    READY_RIFLE_CROUCH, AIM_RIFLE_CROUCH, SHOOT_RIFLE_CROUCH, CROUCHED_BURST, END_RIFLE_CROUCH,
+    READY_RIFLE_PRONE, AIM_RIFLE_PRONE, SHOOT_RIFLE_PRONE, PRONE_BURST, END_RIFLE_PRONE,
+    READY_DUAL_STAND, AIM_DUAL_STAND, SHOOT_DUAL_STAND, BURST_DUAL_STAND, END_DUAL_STAND,
+    READY_DUAL_CROUCH, AIM_DUAL_CROUCH, SHOOT_DUAL_CROUCH, BURST_DUAL_CROUCH, END_DUAL_CROUCH,
+    READY_DUAL_PRONE, AIM_DUAL_PRONE, SHOOT_DUAL_PRONE, BURST_DUAL_PRONE, END_DUAL_PRONE,
+    READY_ALTERNATIVE_STAND, AIM_ALTERNATIVE_STAND, SHOOT_ALTERNATIVE_STAND,
+    BURST_ALTERNATIVE_STAND, UNREADY_ALTERNATIVE_STAND, LOW_SHOT_ALTERNATIVE_STAND,
+    LOW_BURST_ALTERNATIVE_STAND, FIRE_LOW_STAND, FIRE_BURST_LOW_STAND, PISTOL_SHOOT_LOW,
+    FIRE_STAND_BURST_SPREAD, WALKING_WEAPON_RDY, WALKING_DUAL_RDY, WALKING_ALTERNATIVE_RDY,
+    CROUCHEDMOVE_RIFLE_READY, CROUCHEDMOVE_PISTOL_READY, CROUCHEDMOVE_DUAL_READY
 };
+static constexpr UINT16 idleStates[] = {STANDING, CROUCHING, PRONE};
 
 // Re-resolve on completion rather than retaining live soldiers across frames.
 // This also handles a failed specific asset selecting a fallback with a different clip.
@@ -4468,11 +4666,9 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
                                  movement, soldier->bTeam == OUR_TEAM});
         }
     };
-    for (const auto state : movementStates)
+    for (const auto state : cycleStates)
         planState(state, true);
-    for (const UINT16 state : {STANDING, CROUCHING, PRONE, AIM_RIFLE_STAND, AIM_RIFLE_CROUCH,
-                               AIM_RIFLE_PRONE, AIM_DUAL_STAND, AIM_DUAL_CROUCH, AIM_DUAL_PRONE,
-                               AIM_ALTERNATIVE_STAND})
+    for (const auto state : idleStates)
         planState(state, false);
     config.sectorPending = config.Busy();
     if (!config.sectorPending)
@@ -4555,10 +4751,9 @@ void ServiceGltfWarmup()
                 continue;
             present.insert(soldier->ubID);
             const auto equipment = config.Equipped(*soldier);
-            for (const auto state : movementStates)
-            {
+            const auto track = [&](UINT16 state) {
                 if (!config.HasState(state))
-                    continue;
+                    return;
                 const auto surface = DetermineSoldierAnimationSurface(soldier, state);
                 const auto* clip = surface < NUMANIMATIONSURFACETYPES
                     ? config.FindClip(*soldier, state, surface, equipment) : nullptr;
@@ -4566,12 +4761,112 @@ void ServiceGltfWarmup()
                 activeRenderer->TrackMovement(soldier->ubID, state, clip, key,
                     clip ? PlaybackFrames(state, surface, *clip).count : 0,
                     clip && gAnimSurfaceDatabase[surface].uiNumDirections == 8);
-            }
+            };
+            for (const auto state : cycleStates)
+                track(state);
+            for (const auto state : idleStates)
+                track(state);
         }
         activeRenderer->ForgetAbsent(present);
     }
     activeRenderer->BackgroundStep();
 }
+
+static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
+
+void RestartGltfFireAnimation(UINT16 slot)
+{
+    // Rapid single shots can return to the same clip between render passes.
+    if (slot < clocks.size())
+        clocks[slot] = PlaybackClock{};
+}
+
+// Shared, unlit billboard composited after the cached sprite on either
+// backend. Local plane X is forward and Z is down. Keep the authored origin.
+struct FlashBillboard
+{
+    const Texture* texture = nullptr;
+    float x = 0, y = 0, dx = 0, dy = 0, left = 0, top = 0, width = 0, height = 0;
+    SGPRect rect{};
+
+    void Setup(Config& config, const Clip& clip, const FlashAnchor& anchor,
+               unsigned direction, int ox, int oy, SGPRect& bounds)
+    {
+        if (clip.flashFile.empty() || !anchor.scale || !config.flashScale)
+            return;
+        const auto* asset = config.Load(clip.flashFile);
+        if (!asset || !asset->meshes_count || !asset->meshes[0].primitives_count)
+            return;
+        const auto& plane = asset->meshes[0].primitives[0];
+        const auto* pos = Attribute(plane, cgltf_attribute_type_position);
+        if (!pos || !pos->has_min || !pos->has_max || !plane.material)
+            return;
+        const auto* map = plane.material->pbr_metallic_roughness.base_color_texture.texture;
+        if (!map)
+            map = plane.material->emissive_texture.texture;
+        if (!map || !map->image)
+            return;
+        const auto* image = config.LoadTexture(map->image);
+        if (!image)
+            return;
+        const auto view = XMMatrixRotationY(config.yaw + direction * config.directionStep) *
+                          XMMatrixRotationX(config.elevation);
+        const auto point = XMVector3TransformCoord(XMLoadFloat3(&anchor.tip), view);
+        const auto axis = XMVector3TransformNormal(XMLoadFloat3(&anchor.axis), view);
+        x = ox + imageOrigin + config.offsetX + XMVectorGetX(point) * config.scale;
+        y = oy + imageOrigin + config.offsetY - XMVectorGetY(point) * config.scale;
+        dx = XMVectorGetX(axis);
+        dy = -XMVectorGetY(axis);
+        const float length = std::sqrt(dx*dx + dy*dy);
+        if (!(length > 0.0001f))
+            return;
+        dx /= length;
+        dy /= length;
+        const float scale = config.scale * config.flashScale * anchor.scale;
+        left = pos->min[0] * scale;
+        top = pos->min[2] * scale;
+        width = pos->max[0] * scale - left;
+        height = pos->max[2] * scale - top;
+        if (!(width > 0 && height > 0))
+            return;
+        const float cx = x + dx*(left + width/2) - dy*(top + height/2);
+        const float cy = y + dy*(left + width/2) + dx*(top + height/2);
+        const float rx = (std::abs(dx)*width + std::abs(dy)*height)/2;
+        const float ry = (std::abs(dy)*width + std::abs(dx)*height)/2;
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(rx + ry))
+            return;
+        const auto edge = [](float v, int origin) {
+            return origin + static_cast<int>(std::clamp(v - origin, 0.f, float(imageSize)));
+        };
+        rect = {edge(std::floor(cx-rx), ox), edge(std::floor(cy-ry), oy),
+                edge(std::ceil(cx+rx), ox), edge(std::ceil(cy+ry), oy)};
+        if (rect.iLeft >= rect.iRight || rect.iTop >= rect.iBottom)
+            return;
+        bounds.iLeft = (std::min)(bounds.iLeft, rect.iLeft);
+        bounds.iTop = (std::min)(bounds.iTop, rect.iTop);
+        bounds.iRight = (std::max)(bounds.iRight, rect.iRight);
+        bounds.iBottom = (std::max)(bounds.iBottom, rect.iBottom);
+        texture = image;
+    }
+
+    void Blend(int px, int py, UINT16& destination) const
+    {
+        const float a = px + 0.5f - x, b = py + 0.5f - y;
+        const float u = (a*dx + b*dy - left) / width;
+        const float v = (b*dx - a*dy - top) / height;
+        if (!(u >= 0 && u < 1 && v >= 0 && v < 1))
+            return;
+        const auto& texel = texture->Sample(u, v, nullptr);
+        if (!texel[3] || !(texel[0] | texel[1] | texel[2]))
+            return;
+        const auto rgb = GetRGBColor(destination);
+        const auto plus = [&](int base, int channel) {
+            return (std::min)(255, base + (texel[channel] * texel[3] + 127) / 255);
+        };
+        destination = Get16BPPColor(FROMRGB(plus(SGPGetRValue(rgb), 0), plus(SGPGetGValue(rgb), 1),
+                                            plus(SGPGetBValue(rgb), 2)));
+    }
+};
 
 bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                      int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,
@@ -4594,7 +4889,6 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         cycle = guiGameCycleCounter;
         now = GetJA2Clock();
     }
-    static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
     UINT32 elapsed = 0;
     const UINT16 slot = soldier.ubID;
     if (slot < clocks.size())
@@ -4637,6 +4931,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             nextTime = SampleTime(*clipConfig, range, next, span.count, 0);
         }
     }
+    const float flashTime = key->time - clipConfig->startTime.value_or(range.first);
     const auto* sprite = renderer.RequestDraw(slot, std::move(*key),
         gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime, clipConfig->startTime.value_or(range.first));
     if (!sprite)
@@ -4665,6 +4960,14 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                       (std::max)(bounds.iRight, shadowBounds.iRight), (std::max)(bounds.iBottom, shadowBounds.iBottom)};
         }
     }
+    FlashBillboard flash;
+    if (slot < clocks.size() && !clipConfig->flashFile.empty() && sprite->flash.scale &&
+        clocks[slot].ShowFlash(*clipConfig, flashTime, cycle, measureOnly))
+        flash.Setup(config, *clipConfig, sprite->flash, direction, x, y, bounds);
+    bounds.iLeft = (std::max)(bounds.iLeft, clip.iLeft);
+    bounds.iTop = (std::max)(bounds.iTop, clip.iTop);
+    bounds.iRight = (std::min)(bounds.iRight, clip.iRight);
+    bounds.iBottom = (std::min)(bounds.iBottom, clip.iBottom);
     if (measureOnly)
         return true;
 
@@ -4725,5 +5028,13 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             if (testZ && writeZ)
                 depth[offset] = depthAt(px);
         }
+    if (flash.texture)
+        for (int py = (std::max)(bounds.iTop, flash.rect.iTop); py < (std::min)(bounds.iBottom, flash.rect.iBottom); ++py)
+            for (int px = (std::max)(bounds.iLeft, flash.rect.iLeft); px < (std::min)(bounds.iRight, flash.rect.iRight); ++px)
+            {
+                const auto offset = py * stride + px;
+                if (!testZ || depth[offset] <= depthAt(px))
+                    flash.Blend(px, py, color[offset]);
+            }
     return true;
 }

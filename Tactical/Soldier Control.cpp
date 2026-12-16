@@ -10,6 +10,7 @@
 #include "Animation Cache.h"
 #include "Animation Data.h"
 #include "Animation Control.h"
+#include "GltfSoldier.h"
 #define _USE_MATH_DEFINES // for C
 #include <math.h>
 #include "PATHAI.H"
@@ -4221,6 +4222,8 @@ BOOLEAN SOLDIERTYPE::EVENT_InitNewSoldierAnim( UINT16 usNewState, UINT16 usStart
 
 	// Change state value!
 	this->usAnimState = usNewState;
+	if (uiNewAnimFlags & ANIM_FIRE)
+		RestartGltfFireAnimation(this->ubID);
 	// Set current frame
 	this->usAniCode = usStartingAniCode;
 
