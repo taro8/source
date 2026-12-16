@@ -71,6 +71,32 @@ class GltfGpu
         context->Unmap(buffer, 0);
     }
 
+    // Caller holds guard. Both the loading screen and a first draw outside
+    // normal sector entry use the same one-time device initialization.
+    bool EnsureReady()
+    {
+        if (Status() == S_FALSE)
+        {
+            try { Init(); status.store(S_OK); }
+            catch (HRESULT error) { status.store(error); }
+            catch (const std::exception&) { status.store(E_FAIL); }
+        }
+        return Status() == S_OK;
+    }
+
+    void EnsureStaging(Ptr<ID3D11Texture2D>& staging)
+    {
+        if (!staging)
+        {
+            D3D11_TEXTURE2D_DESC desc{};
+            output->GetDesc(&desc);
+            desc.BindFlags = 0;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            Check(device->CreateTexture2D(&desc, nullptr, &staging));
+        }
+    }
+
     void Init()
     {
         runtime = std::make_unique<Library>(L"d3d11.dll");
@@ -285,15 +311,7 @@ class GltfGpu
             }
         }
         context->OMSetRenderTargets(0, nullptr, nullptr);
-        if (!staging)
-        {
-            D3D11_TEXTURE2D_DESC desc{};
-            output->GetDesc(&desc);
-            desc.BindFlags = 0;
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            Check(device->CreateTexture2D(&desc, nullptr, &staging));
-        }
+        EnsureStaging(staging);
         const D3D11_BOX box{0,0,0,count*imageSize,ground ? 2u*imageSize : UINT(imageSize),1};
         context->CopySubresourceRegion(staging.Get(),0,0,0,0,output.Get(),0,&box);
         context->Flush();
@@ -342,6 +360,25 @@ class GltfGpu
 public:
     using Views = std::vector<std::pair<unsigned, RenderedSprite>>;
     HRESULT Status() const { return status.load(); }
+
+    bool Initialize()
+    {
+        if (Status() != S_FALSE) return Status() == S_OK;
+        std::lock_guard<std::mutex> lock(guard);
+        return EnsureReady();
+    }
+
+    // Only called for idle workers. Allocation is optional here. Draw will
+    // retry on demand if the driver cannot reserve a readback surface now.
+    bool ReserveReadback(Ptr<ID3D11Texture2D>& staging)
+    {
+        if (staging) return true;
+        std::lock_guard<std::mutex> lock(guard);
+        if (Status() != S_OK) return false;
+        try { EnsureStaging(staging); }
+        catch (HRESULT) { return false; }
+        return true;
+    }
 
     bool Draw(SpriteRaster& rasterizer, const RenderSettings& cfg, const PosedFrame& frame,
               unsigned start, unsigned mask, Ptr<ID3D11Texture2D>& staging, Views& result)
@@ -423,13 +460,7 @@ public:
             timing.locking = timing.Now();
             std::unique_lock<std::mutex> lock(guard);
             timing.locked = timing.Now();
-            if (FAILED(Status())) return false;
-            if (Status() == S_FALSE)
-            {
-                try { Init(); }
-                catch (HRESULT error) { status.store(error); return false; }
-                status.store(S_OK);
-            }
+            if (!EnsureReady()) return false;
             Submit(scene, cfg, frame, vertices, indices, shadows, ground, staging);
             timing.sent = timing.Now();
             D3D11_MAPPED_SUBRESOURCE map{};

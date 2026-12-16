@@ -4019,6 +4019,8 @@ class FacingRenderer
     GltfGpu gpu;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
     size_t gpuViews = 0, cpuViews = 0;
+    double gpuInitMs = 0;
+    unsigned reservedReadbacks = 0;
     Config& config;
     SpriteCache cache;
     SpriteRaster raster;
@@ -4477,6 +4479,37 @@ public:
     bool HasPreloadJobs() const { return !preload.empty() || !sharedPoses.empty(); }
     size_t CachedSprites() const { return cache.Count(); }
 
+    void PrepareGpu()
+    {
+        gpuInitMs = 0;
+        reservedReadbacks = 0;
+        if (!config.useGpu || config.bodies.empty() || FAILED(gpu.Status()))
+            return;
+
+        const bool cold = gpu.Status() == S_FALSE;
+        if (cold) ShowLoadingScreenStatus(L"Initializing character renderer...");
+        const auto start = Clock::now();
+        if (gpu.Initialize())
+        {
+            if (config.asyncRendering && config.spriteCacheBytes)
+            {
+                const auto count = config.preloadBudget.count() ?
+                    (std::max)(config.preloadWorkers, config.renderWorkers) : config.renderWorkers;
+                for (unsigned i = 0; i < count; ++i)
+                {
+                    // A discarded job from the previous sector may still own this surface.
+                    auto& worker = workers[i];
+                    if (!worker.task.valid() && gpu.ReserveReadback(worker.readback))
+                        ++reservedReadbacks;
+                }
+            }
+            else if (gpu.ReserveReadback(staging))
+                ++reservedReadbacks;
+        }
+        gpuInitMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        if (cold) ShowLoadingScreenStatus(L"");
+    }
+
     void LogPreload(const char* source, std::chrono::steady_clock::time_point start, size_t before) const
     {
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start);
@@ -4507,6 +4540,7 @@ public:
             << " | GPU views=" << gpuViews << " CPU views=" << cpuViews
             << " D3D11=" << (!config.useGpu ? "disabled" : FAILED(gpu.Status()) ? "failed" :
                                  gpu.Status() == S_OK ? "ready" : "idle")
+            << " gpuSetupMs=" << gpuInitMs << " readbacksReady=" << reservedReadbacks
             << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
             << " | player movement/action views=" << movementReady << "/" << movementExpected
@@ -5320,6 +5354,11 @@ void PreloadGltfMovement(const char* source)
     renderer.SetLoading(true);
     const auto before = renderer.CachedSprites();
     config.sectorPending = false;
+    // Start asset I/O first so it can overlap shader compilation. Device
+    // setup is independent of sprite preloading and the optional cache.
+    if (!config.bodies.empty() && config.spriteCacheBytes)
+        PlanSector(config, renderer);
+    renderer.PrepareGpu();
     if (config.bodies.empty() || !config.spriteCacheBytes)
     {
         renderer.SetLoading(false);
@@ -5328,7 +5367,6 @@ void PreloadGltfMovement(const char* source)
     }
 
     const auto until = std::chrono::steady_clock::now() + config.preloadBudget;
-    PlanSector(config, renderer);
     const bool showStatus = config.preloadBudget.count() > 0 &&
                             (config.sectorPending || renderer.HasPreloadJobs());
     if (showStatus)
