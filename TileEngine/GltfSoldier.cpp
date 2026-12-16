@@ -47,6 +47,7 @@
 #include "LogicalBodyTypes/EnumeratorDB.h"
 #include "Soldier Control.h"
 #include "Overhead.h"
+#include "Soldier Find.h"
 #include "strategicmap.h"
 #include "Isometric Utils.h"
 #include "Weapons.h"
@@ -1340,6 +1341,12 @@ struct RenderSettings
     bool backgroundMovement = true;
     bool asyncRendering = true;
     bool useGpu = true;
+    struct Priorities
+    {
+        bool enabled = true;
+        unsigned selected = 60, player = 10, visible = 30, acting = 70;
+        unsigned turn = 70, queued = 35, current = 25, first = 15, aging = 10;
+    } priority;
     unsigned renderWorkers = 2, preloadWorkers = 2;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
@@ -1429,6 +1436,16 @@ struct RenderSettings
                 valid = false;
         }
         asyncRendering = flag("Performance", "ASYNC_RENDERING", true);
+        priority.enabled = flag("Priorities", "ENABLED", true);
+        priority.selected = read("Priorities", "SELECTED", 60, 0, 1000);
+        priority.player = read("Priorities", "PLAYER_TEAM", 10, 0, 1000);
+        priority.visible = read("Priorities", "ON_SCREEN", 30, 0, 1000);
+        priority.acting = read("Priorities", "ACTING", 70, 0, 1000);
+        priority.turn = read("Priorities", "ACTIVE_TURN", 70, 0, 1000);
+        priority.queued = read("Priorities", "QUEUED_ORDER", 35, 0, 1000);
+        priority.current = read("Priorities", "CURRENT_STATE", 25, 0, 1000);
+        priority.first = read("Priorities", "FIRST_SAMPLE", 15, 0, 1000);
+        priority.aging = read("Priorities", "AGING", 10, 0, 1000);
         renderWorkers = read("Performance", "RENDER_WORKERS", 2, 1, 4);
         preloadWorkers = read("Performance", "PRELOAD_WORKERS", renderWorkers, 1, 4);
         backgroundMovement = flag("Performance", "BACKGROUND_MOVEMENT", true);
@@ -4018,6 +4035,7 @@ class FacingRenderer
         unsigned movementState = 0;
         bool fullCycle = false;
         bool player = false;
+        unsigned age = 0;
 
         SpriteKey Sample() const
         {
@@ -4114,6 +4132,7 @@ class FacingRenderer
         bool turns;
         bool uncovered;
         Clock::time_point queued;
+        unsigned age = 0;
     };
     std::list<Request> visible, upcoming;
     // Capacity pressure is local to each insertion, never a sector-wide latch.
@@ -4277,7 +4296,7 @@ class FacingRenderer
         else if (it == queue.end())
             queue.push_back({owner, key, turns, uncovered, Logging() ? Clock::now() : Clock::time_point{}});
         else
-            *it = {owner, key, turns, uncovered, same ? it->queued : (Logging() ? Clock::now() : Clock::time_point{})};
+            *it = {owner, key, turns, uncovered, same ? it->queued : (Logging() ? Clock::now() : Clock::time_point{}), it->age};
     }
 
     const RenderedSprite* Render(const SpriteKey& key, const PosedFrame& frame, bool speculative)
@@ -4631,6 +4650,7 @@ public:
     void ResetSector()
     {
         RuntimeTick(true);
+        priorities = {};
         positions.clear();
         characters.clear();
         stats = {};
@@ -4892,11 +4912,82 @@ public:
     }
 
 private:
+    // Game thread only. Resolve the live owner at dispatch time, never in a
+    // worker. A team having the turn does not make all its members actors.
+    struct CachedPriority
+    {
+        UINT32 cycle = 0;
+        unsigned points = 0;
+        bool valid = false;
+    };
+    std::array<CachedPriority, TOTAL_SOLDIERS> priorities{};
+
+    unsigned CharacterPriority(unsigned owner)
+    {
+        if (owner >= priorities.size()) return 0;
+        auto& cached = priorities[owner];
+        if (!cached.valid || cached.cycle != guiGameCycleCounter)
+            cached = {guiGameCycleCounter, ScoreCharacter(owner), true};
+        return cached.points;
+    }
+
+    unsigned ScoreCharacter(unsigned owner) const
+    {
+        if (owner >= TOTAL_SOLDIERS) return 0;
+        const auto* unit = MercPtrs[owner];
+        if (!unit || !unit->bActive || !unit->bInSector || TileIsOutOfBounds(unit->sGridNo))
+            return 0;
+        const auto& weights = config.priority;
+        const bool player = unit->bTeam == OUR_TEAM;
+        const bool selected = player && (unit->ubID == gusSelectedSoldier ||
+            (unit->flags.uiStatusFlags & SOLDIER_MULTI_SELECTED));
+        const auto flags = gAnimControl[unit->usAnimState].uiFlags;
+        const bool acting = !unit->flags.fPauseAllAnimation &&
+            (unit->aiData.bActionInProgress ||
+             ((flags & (ANIM_MOVING | ANIM_SPECIALMOVE)) && !unit->flags.fNoAPToFinishMove) ||
+             (flags & (ANIM_ATTACK | ANIM_STANCECHANGEANIM | ANIM_RAISE_WEAPON |
+                       ANIM_LOWER_WEAPON | ANIM_HITSTART | ANIM_TURNING)));
+        const bool turn = acting && (gTacticalStatus.uiFlags & INCOMBAT) &&
+            gTacticalStatus.ubCurrentTeam == unit->bTeam;
+        const bool order = player && (unit->aiData.ubPendingAction != NO_PENDING_ACTION ||
+            (unit->pathing.sFinalDestination != unit->sGridNo &&
+             !TileIsOutOfBounds(unit->pathing.sFinalDestination)));
+        const bool seen = (player || unit->bVisible >= 0) && GridNoOnScreen(unit->sGridNo);
+        return player * weights.player + selected * weights.selected + seen * weights.visible +
+            acting * weights.acting + turn * weights.turn + order * weights.queued;
+    }
+
+    // Stable ties preserve FIFO. Age belongs to the soldier's place in line
+    // even if the requested sample changes before the worker becomes free.
+    template<class Job, class Score>
+    void Promote(std::list<Job>& queue, Score score)
+    {
+        if (!config.priority.enabled || loading || queue.size() < 2) return;
+        auto best = queue.begin();
+        unsigned high = 0;
+        for (auto it = queue.begin(); it != queue.end(); ++it)
+        {
+            const unsigned points = CharacterPriority(it->owner) + score(*it) + it->age;
+            if (points > high)
+            {
+                high = points;
+                best = it;
+            }
+            it->age = (std::min)(100000u, it->age + config.priority.aging);
+        }
+        best->age = 0;
+        queue.splice(queue.begin(), queue, best);
+    }
+
     bool DispatchVisible(Worker& worker, bool uncoveredOnly)
     {
         while (!visible.empty())
         {
-            // Keep FIFO within each priority, including simultaneous squad turns.
+            if (uncoveredOnly && std::none_of(visible.begin(), visible.end(),
+                [](const Request& request) { return request.uncovered; }))
+                break;
+            // Absolute priority over covered misses, even at maximum age.
+            Promote(visible, [](const Request& request) { return request.uncovered ? 200000u : 0u; });
             auto it = std::find_if(visible.begin(), visible.end(),
                 [](const Request& request) { return request.uncovered; });
             if (it == visible.end())
@@ -4966,6 +5057,7 @@ private:
             sharedPoses.clear();
         while (!upcoming.empty())
         {
+            Promote(upcoming, [](const Request&) { return 0u; });
             auto request = std::move(upcoming.front());
             upcoming.pop_front();
             if (Submit(worker, std::move(request.key), false))
@@ -4987,7 +5079,17 @@ private:
                     preferShared || (movement.empty() && preload.empty()));
                 const bool moving = !shared && !movement.empty();
                 auto& queue = shared ? sharedPoses : (moving ? movement : preload);
-                if (moving)
+                if (!shared && config.priority.enabled && !loading)
+                {
+                    Promote(queue, [&](const PreloadJob& job) {
+                        unsigned score = job.next ? 0u : config.priority.first;
+                        if (moving && job.owner < TOTAL_SOLDIERS && MercPtrs[job.owner] &&
+                            MercPtrs[job.owner]->usAnimState == job.movementState)
+                            score += config.priority.current;
+                        return score;
+                    });
+                }
+                else if (moving)
                 {
                     // First steps for everyone, then prioritize group runs.
                     const auto rank = [](const PreloadJob& job) {
