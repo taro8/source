@@ -5,6 +5,7 @@
 class SOLDIERTYPE;
 
 void RestartGltfFireAnimation(UINT16 slot);
+void NotifyGltfShot(UINT16 slot, UINT32 owner);
 
 void PreloadGltfMovement(const char* source);
 

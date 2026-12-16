@@ -110,6 +110,66 @@
 			action="Standing - Rifle - Fire" forward="-2.2" right="0"
 			file="ANIMS\Gltf\Animations\stand rifle fire.glb"
 			fps="24" />
+
+    <!-- Rifle bursts and alternative (hip) stance.
+         For perShot="true" export ONE recoil and recovery, starting and
+         ending in the same pose. JA2 retriggers the clip on each shot event.
+         Requires independent playback and loop="false". Speed changes visual
+         timing only. Flash frames are inclusive and relative to each shot.
+         Spread shares the standing burst. Low hip shots have separate files.
+         Unavailable files use the normal JA2 sprite path. -->
+    <Animation state="STANDING_BURST" surface="RGMSTANDAIM"
+               playback="independent" fps="24" speed="4" loop="false" perShot="true"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Standing - Rifle - Burst" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle burst.glb" />
+    <Animation state="FIRE_STAND_BURST_SPREAD" surface="RGMSTANDAIM"
+               playback="independent" fps="24" speed="4" loop="false" perShot="true"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Standing - Rifle - Burst" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle burst.glb" />
+    <Animation state="CROUCHED_BURST" surface="RGMCROUCHAIM"
+               playback="independent" fps="24" speed="4" loop="false" perShot="true"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Crouch - Rifle - Burst"
+               file="ANIMS\Gltf\Animations\crouch rifle burst.glb" />
+    <Animation state="PRONE_BURST" surface="RGMPRONE"
+               playback="independent" fps="24" speed="4" loop="false" perShot="true"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Prone - Rifle - Burst"
+               file="ANIMS\Gltf\Animations\prone rifle burst.glb" />
+    <Animation state="READY_ALTERNATIVE_STAND" surface="RGM_HIP_AIM"
+               playback="independent" fps="24" speed="1.3" loop="false"
+               action="Standing - Rifle - Hip Ready" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle hip ready.glb" />
+    <Animation state="AIM_ALTERNATIVE_STAND" surface="RGM_HIP_AIM"
+               playback="independent" fps="24" speed="0.3" loop="true"
+               action="Standing - Rifle - Hip Aim" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle hip aim.glb" />
+    <Animation state="SHOOT_ALTERNATIVE_STAND" surface="RGM_HIP_AIM"
+               playback="independent" fps="24" speed="4" loop="false"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Standing - Rifle - Hip Fire" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle hip fire.glb" />
+    <Animation state="BURST_ALTERNATIVE_STAND" surface="RGM_HIP_AIM"
+               playback="independent" fps="24" speed="4" loop="false" perShot="true"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Standing - Rifle - Hip Burst" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle hip burst.glb" />
+    <Animation state="UNREADY_ALTERNATIVE_STAND" surface="RGM_HIP_AIM"
+               playback="independent" fps="24" speed="1.3" loop="false"
+               action="Standing - Rifle - Hip Unready" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle hip unready.glb" />
+    <Animation state="LOW_SHOT_ALTERNATIVE_STAND" surface="RGM_HIP_LOW"
+               playback="independent" fps="24" speed="4" loop="false"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Standing - Rifle - Hip Low Fire" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle hip low fire.glb" />
+    <Animation state="LOW_BURST_ALTERNATIVE_STAND" surface="RGM_HIP_LOW"
+               playback="independent" fps="24" speed="4" loop="false" perShot="true"
+               flashFile="ANIMS\Gltf\Meshes\muzzle flash rifle.glb" flashStart="2" flashEnd="4"
+               action="Standing - Rifle - Hip Low Burst" forward="-2.2"
+               file="ANIMS\Gltf\Animations\stand rifle hip low burst.glb" />
   </AnimationSet>
   <AnimationSet id="ak" inherits="rifle-standard" />
   <AnimationSet id="smg" inherits="rifle-standard" />

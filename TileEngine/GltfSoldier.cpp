@@ -298,6 +298,7 @@ struct Clip
     float samplesPerSecond = 0;
     double speed = 1.0;
     bool loop = true;
+    bool perShot = false;
     std::optional<float> startTime;
     float forward = 0, right = 0;
     std::array<int, 8> shiftX{};
@@ -385,6 +386,14 @@ struct PlaybackClock
     unsigned previousCount = 0;
     unsigned cycleBase = 0;
     bool flashSeen = false;
+    bool shotPending = false, shotActive = false;
+    UINT32 shotOwner = 0;
+
+    void Shot(UINT32 id)
+    {
+        shotOwner = id;
+        shotPending = true;
+    }
     UINT32 flashCycle = 0;
 
     // At 4x playback the entire 2..4 window lasts only 31 ms. If no
@@ -392,7 +401,7 @@ struct PlaybackClock
     bool ShowFlash(const Clip& clip, float time, UINT32 cycle, bool measureOnly)
     {
         const double frame = 1 + std::floor(time * clip.samplesPerSecond + 0.0001);
-        if (frame < clip.flashStart)
+        if ((clip.perShot && !shotActive) || frame < clip.flashStart)
             return false;
         if (clip.loop || clip.playback != Playback::Independent)
             return frame <= clip.flashEnd;
@@ -421,13 +430,18 @@ struct PlaybackClock
 
     UINT32 Update(const Clip* clip, UINT32 id, UINT32 now, bool paused)
     {
-        if (clip != active || owner != id || now < previous)
+        // Script 430 can repeat without leaving the burst state. Hold the
+        // initial pose until the first event and restart only the visual clock.
+        const bool startShot = clip && clip->perShot && shotPending && shotOwner == id;
+        shotPending = false;
+        if (startShot || clip != active || owner != id || now < previous)
         {
+            shotActive = startShot;
             elapsed = 0;
             previousCount = 0;
             flashSeen = false;
         }
-        else if (!paused)
+        else if (!paused && (!clip || !clip->perShot || shotActive))
             elapsed += now - previous;
         active = clip;
         owner = id;
@@ -580,6 +594,13 @@ struct AnimationXml
             if (std::strcmp(loop, "false") == 0)
                 clip.loop = false;
             else if (std::strcmp(loop, "true") != 0)
+                return;
+        }
+        if (const char* perShot = attribute("perShot"); *perShot)
+        {
+            clip.perShot = std::strcmp(perShot, "true") == 0;
+            if (clip.perShot ? (clip.playback != Playback::Independent || clip.loop)
+                             : std::strcmp(perShot, "false") != 0)
                 return;
         }
         if (const char* start = attribute("start"); *start)
@@ -2524,6 +2545,30 @@ class SpriteCache
     // unordered_map keeps key addresses stable across rehashes.
     std::unordered_map<SpriteKey, Entry, SpriteHash> entries;
     Recency recency;
+    // Keep an ordered view of the existing keys. LRU touches and worker
+    // completion order must not decide which pose a cache miss displays.
+    struct PoseOrder
+    {
+        bool operator()(const SpriteKey* a, const SpriteKey* b) const
+        {
+            if (a->animation != b->animation)
+                return std::less<const cgltf_animation*>{}(a->animation, b->animation);
+            if (a->model != b->model)
+                return std::less<const cgltf_data*>{}(a->model, b->model);
+            if (a->direction != b->direction)
+                return a->direction < b->direction;
+            if (a->needsAnchor != b->needsAnchor)
+                return a->needsAnchor < b->needsAnchor;
+            if (a->handDefaults != b->handDefaults)
+                return std::less<const HandModels*>{}(a->handDefaults, b->handDefaults);
+            if (a->equipment != b->equipment)
+                return std::lexicographical_compare(a->equipment.begin(), a->equipment.end(),
+                    b->equipment.begin(), b->equipment.end(), std::less<const Gear*>{});
+            return a->time < b->time;
+        }
+    };
+    using Timeline = std::set<const SpriteKey*, PoseOrder>;
+    Timeline poses, basePoses;
     // Shared silhouettes are protected from ordinary sprite LRU churn.
     std::unordered_map<SpriteKey, RenderedSprite, SpriteHash> bases;
     size_t baseBytes = 0;
@@ -2537,6 +2582,7 @@ public:
     void Reset(size_t bytes)
     {
         ClearBases();
+        poses.clear();
         entries.clear();
         recency.clear();
         uncached.reset();
@@ -2546,6 +2592,7 @@ public:
 
     void ClearBases()
     {
+        basePoses.clear();
         bases.clear();
         used -= baseBytes;
         baseBytes = 0;
@@ -2570,17 +2617,22 @@ public:
         return &found->second.sprite;
     }
 
-    const SpriteKey* Recent(const SpriteKey& key) const
+    const RenderedSprite* Compatible(const SpriteKey& key)
     {
-        unsigned checked = 0;
-        for (const auto* candidate : recency)
+        const auto& timeline = key.base ? basePoses : poses;
+        const auto next = timeline.upper_bound(&key);
+        const auto matches = [&](const SpriteKey* other) {
+            return other->direction == key.direction && other->SameAppearance(key);
+        };
+        // Hold the most recent earlier sample. At a cold start or loop
+        // boundary, the earliest available pose can cover a missing first.
+        if (next != timeline.begin())
         {
-            if (candidate->direction == key.direction && candidate->SameAppearance(key))
-                return candidate;
-            if (++checked == 64)
-                break;
+            const auto* earlier = *std::prev(next);
+            if (matches(earlier))
+                return Find(*earlier);
         }
-        return nullptr;
+        return next != timeline.end() && matches(*next) ? Find(**next) : nullptr;
     }
 
     bool Contains(const SpriteKey& key) const
@@ -2591,7 +2643,7 @@ public:
     const RenderedSprite* Store(SpriteKey key, RenderedSprite sprite, bool speculative = false)
     {
         // Charge for both containers' nodes and an allowance for hash buckets.
-        const size_t bytes = sizeof(SpriteKey) + sizeof(Entry) + 12 * sizeof(void*) +
+        const size_t bytes = sizeof(SpriteKey) + sizeof(Entry) + 18 * sizeof(void*) +
                              key.equipment.capacity() * sizeof(const Gear*) + sprite.Bytes();
         // Reserve at most a quarter for protected bases. Ordinary warmup never evicts.
         if (key.base && baseBytes + bytes > budget / 4)
@@ -2605,6 +2657,7 @@ public:
         {
             const auto oldest = entries.find(*recency.back());
             used -= oldest->second.bytes;
+            poses.erase(&oldest->first);
             recency.pop_back();
             entries.erase(oldest);
         }
@@ -2614,11 +2667,13 @@ public:
             if (result.second)
             {
                 used += bytes;
+                basePoses.insert(&result.first->first);
                 baseBytes += bytes;
             }
             return &result.first->second;
         }
         auto inserted = entries.emplace(std::move(key), Entry{std::move(sprite), recency.end(), bytes}).first;
+        poses.insert(&inserted->first);
         const auto position = speculative ? recency.end() : recency.begin();
         inserted->second.position = recency.insert(position, &inserted->first);
         used += bytes;
@@ -3923,9 +3978,9 @@ class FacingRenderer
         unsigned owner;
         SpriteKey key;
         bool turns;
+        bool uncovered;
     };
     std::list<Request> visible, upcoming;
-    std::map<unsigned, SpriteKey> lastDrawn;
     bool warmFull = false;
 
     struct Worker
@@ -4039,16 +4094,12 @@ class FacingRenderer
                 else
                     warmFull = true;
             }
-            if (demand)
-                for (auto& previous : lastDrawn)
-                    if (previous.second.direction == view.first && previous.second.SameAppearance(batch.key))
-                        previous.second.time = batch.key.time;
         }
     }
 
     // One outstanding request per soldier per priority. Updating an existing
     // request in place keeps groups fair and drops superseded animation times.
-    void RequestView(std::list<Request>& queue, unsigned owner, const SpriteKey& key, bool turns)
+    void RequestView(std::list<Request>& queue, unsigned owner, const SpriteKey& key, bool turns, bool uncovered = false)
     {
         const auto it = std::find_if(queue.begin(), queue.end(),
             [owner](const Request& request) { return request.owner == owner; });
@@ -4058,9 +4109,9 @@ class FacingRenderer
                 queue.erase(it);
         }
         else if (it == queue.end())
-            queue.push_back({owner, key, turns});
+            queue.push_back({owner, key, turns, uncovered});
         else
-            *it = {owner, key, turns};
+            *it = {owner, key, turns, uncovered};
     }
 
     const RenderedSprite* Render(const SpriteKey& key, const PosedFrame& frame, bool speculative)
@@ -4178,51 +4229,51 @@ public:
         return result;
     }
 
-    const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns, float nextTime, float firstTime)
+    const RenderedSprite* RequestDraw(unsigned owner, SpriteKey key, bool turns,
+                                      const Clip& clip, ClipRange range, unsigned pose, unsigned count)
     {
         if (!config.asyncRendering || !config.spriteCacheBytes)
             return Demand(std::move(key), turns);
 
         const auto* hit = cache.Find(key);
-        RequestView(visible, owner, key, turns);
-        if (!warmFull && nextTime != key.time)
+        const auto* dressed = hit ? hit : cache.Compatible(key);
+        RequestView(visible, owner, key, turns, !dressed);
+        // Start an uncovered action immediately if a worker is free. Do
+        // not publish completed sprites between dirty bounds and blitting.
+        if (!dressed && !visible.empty())
+            StartUncovered();
+        if (!warmFull)
         {
+            // Keep one fair speculative request per owner. Advance past
+            // cached or in-flight samples instead of idling behind them.
             auto next = key;
-            next.time = nextTime;
+            const float start = clip.startTime.value_or(range.first);
+            const double fps = clip.samplesPerSecond;
+            double sample = std::round((key.time - start) * fps);
+            for (unsigned step = 1; step <= 4; ++step)
+            {
+                if (clip.playback == Playback::Independent)
+                {
+                    next.time = IndependentSample(start, ++sample, fps);
+                    if (next.time >= range.last)
+                    {
+                        sample = 0;
+                        next.time = clip.loop ? start : range.last;
+                    }
+                }
+                else
+                {
+                    unsigned frame = pose + step;
+                    if (clip.playback == Playback::Legacy || clip.speed == 1.0)
+                        frame = clip.loop ? frame % count : (std::min)(frame, count - 1);
+                    next.time = SampleTime(clip, range, frame, count, 0);
+                }
+                if (next.time == key.time || (!cache.Contains(next) && !InFlight(next, false)))
+                    break;
+            }
             RequestView(upcoming, owner, next, false);
         }
-        if (hit)
-        {
-            lastDrawn.insert_or_assign(owner, key);
-            return hit;
-        }
-        // Keep the outfit visible even when the exact bare pose is ready.
-        // Every substitute must still match the clip, equipment and direction.
-        const auto previous = lastDrawn.find(owner);
-        if (previous != lastDrawn.end() && previous->second.direction == key.direction &&
-            previous->second.SameAppearance(key))
-            if (const auto* sprite = cache.Find(previous->second))
-                return sprite;
-        // A first request may finish after the clock has advanced. Try the
-        // latest completed compatible view without scanning the entire cache.
-        if (const auto* compatible = cache.Recent(key))
-        {
-            lastDrawn.insert_or_assign(owner, *compatible);
-            return cache.Find(*compatible);
-        }
-        // The first pose for this facing may be hundreds of entries behind
-        // the recent views. Keep the requested clip, equipment and direction.
-        auto base = key.Base();
-        key.time = firstTime;
-        if (const auto* first = cache.Find(key))
-        {
-            lastDrawn.insert_or_assign(owner, key);
-            return first;
-        }
-        if (const auto* shared = cache.Find(base))
-            return shared;
-        base.time = firstTime;
-        return cache.Find(base);
+        return dressed ? dressed : cache.Compatible(key.Base());
     }
 
     bool HasPreloadJobs() const { return !preload.empty() || !sharedPoses.empty(); }
@@ -4289,7 +4340,6 @@ public:
         warmFull = false;
         visible.clear();
         upcoming.clear();
-        lastDrawn.clear();
         for (auto& worker : workers)
         {
             worker.discard = true;
@@ -4394,7 +4444,7 @@ public:
     {
         while (Clock::now() < deadline)
         {
-            BackgroundStep();
+            BackgroundStep(false, true);
             const auto active = std::count_if(workers.begin(), workers.end(),
                 [](const Worker& worker) { return worker.task.valid(); });
             if (!active && (warmFull || (sharedPoses.empty() && preload.empty() && pending.empty())))
@@ -4486,18 +4536,26 @@ public:
         movement.remove_if([&](const PreloadJob& job) { return !present.count(job.owner); });
     }
 
-    void BackgroundStep()
+    void BackgroundStep(bool collectOnly = false, bool preloading = false)
     {
         try
         {
             for (auto& worker : workers)
                 Collect(worker);
+            if (collectOnly)
+                return;
             unsigned active = 0;
             for (auto& worker : workers)
                 active += worker.task.valid();
             for (auto& worker : workers)
             {
                 if (active >= (loadingPlayer ? config.preloadWorkers : config.renderWorkers))
+                    break;
+                // During play leave one lane available for an unexpected
+                // action. Visible work may use every worker. Never throttle
+                // the loading screen or a single-worker configuration.
+                if (!preloading && visible.empty() && config.renderWorkers > 1 &&
+                    active + 1 >= config.renderWorkers)
                     break;
                 if (!worker.task.valid())
                 {
@@ -4519,16 +4577,74 @@ public:
     }
 
 private:
-    void Dispatch(Worker& worker)
+    bool DispatchVisible(Worker& worker, bool uncoveredOnly)
     {
         while (!visible.empty())
         {
-            auto request = std::move(visible.front());
-            visible.pop_front();
-            if (Submit(worker, std::move(request.key), false, {}, true,
+            // Keep FIFO within each priority, including simultaneous squad turns.
+            auto it = std::find_if(visible.begin(), visible.end(),
+                [](const Request& request) { return request.uncovered; });
+            if (it == visible.end())
+            {
+                if (uncoveredOnly)
+                    break;
+                it = visible.begin();
+            }
+            auto request = std::move(*it);
+            visible.erase(it);
+            if (cache.Contains(request.key) || InFlight(request.key, true))
+                continue;
+            // Posed geometry is independent of direction. Promote an exact
+            // pending turn instead of skinning the same outfit a second time.
+            PosedFrame frame;
+            const auto pose = std::find_if(pending.begin(), pending.end(),
+                [&](const PendingFrame& job) { return job.key.SamePose(request.key); });
+            if (pose != pending.end())
+            {
+                queuedBytes -= pose->bytes;
+                frame = std::move(pose->frame);
+                pending.erase(pose);
+            }
+            if (Submit(worker, std::move(request.key), false, std::move(frame), true,
                        request.turns && config.renderAllDirections && !warmFull))
-                return;
+                return true;
         }
+        return false;
+    }
+
+    void StartUncovered()
+    {
+        Worker* idle = nullptr;
+        unsigned active = 0;
+        for (auto& worker : workers)
+        {
+            if (!worker.task.valid())
+                idle = &worker;
+            else
+            {
+                ++active;
+                if (!worker.demanded)
+                    worker.yieldTurns.store(true);
+            }
+        }
+        if (idle && active < config.renderWorkers)
+        {
+            try
+            {
+                DispatchVisible(*idle, true);
+            }
+            catch (const std::exception&)
+            {
+                warmFull = true;
+                config.asyncRendering = false;
+            }
+        }
+    }
+
+    void Dispatch(Worker& worker)
+    {
+        if (DispatchVisible(worker, false))
+            return;
         if (warmFull)
         {
             upcoming.clear();
@@ -4824,6 +4940,10 @@ void PollGltfRenderSettings()
         SoldierConfig().sectorPending = true;
         SetRenderFlags(RENDER_FLAG_FULL);
     }
+    // Workers may have completed since presentation. Publish ready views
+    // before bounds measurement, never between measurement and blitting.
+    if (activeRenderer)
+        activeRenderer->BackgroundStep(true);
 }
 
 void ServiceGltfWarmup()
@@ -4871,6 +4991,12 @@ void ServiceGltfWarmup()
 }
 
 static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
+
+void NotifyGltfShot(UINT16 slot, UINT32 owner)
+{
+    if (slot < clocks.size())
+        clocks[slot].Shot(owner);
+}
 
 void RestartGltfFireAnimation(UINT16 slot)
 {
@@ -5009,29 +5135,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         return false;
     const auto range = config.Range(*key->animation);
     key->time = SampleTime(*clipConfig, range, poseFrame, span.count, elapsed);
-    float nextTime = key->time;
-    if (config.asyncRendering && config.spriteCacheBytes)
-    {
-        if (clipConfig->playback == Playback::Independent)
-        {
-            const float start = clipConfig->startTime.value_or(range.first);
-            const double fps = clipConfig->samplesPerSecond;
-            const double next = std::round((key->time - start) * fps) + 1;
-            nextTime = IndependentSample(start, next, fps);
-            if (nextTime >= range.last)
-                nextTime = clipConfig->loop ? start : range.last;
-        }
-        else
-        {
-            unsigned next = poseFrame + 1;
-            if (clipConfig->playback == Playback::Legacy || clipConfig->speed == 1.0)
-                next = next < span.count ? next : (clipConfig->loop ? 0u : span.count - 1);
-            nextTime = SampleTime(*clipConfig, range, next, span.count, 0);
-        }
-    }
     const float flashTime = key->time - clipConfig->startTime.value_or(range.first);
     const auto* sprite = renderer.RequestDraw(slot, std::move(*key),
-        gAnimSurfaceDatabase[surface].uiNumDirections == 8, nextTime, clipConfig->startTime.value_or(range.first));
+        gAnimSurfaceDatabase[surface].uiNumDirections == 8, *clipConfig, range, poseFrame, span.count);
     if (!sprite)
         return false;
     const auto& bodyLayer = sprite->body;

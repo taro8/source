@@ -5,6 +5,7 @@
 #include "Soldier Control.h" // I need this here - SANDRO
 #include "Animation Data.h"
 #include "Animation Control.h"
+#include "GltfSoldier.h"
 #include "Weapons.h"
 #include "Soldier Ani.h"
 #include "random.h"
@@ -403,6 +404,7 @@ BOOLEAN AdjustToNextAnimationFrame( SOLDIERTYPE *pSoldier )
 					DebugMsg(TOPIC_JA2,DBG_LEVEL_3,"AdjustToNextAnimationFrame: case 430");
 					// SHOOT GUN
 					// MAKE AN EVENT, BUT ONLY DO STUFF IF WE OWN THE GUY!
+					NotifyGltfShot(pSoldier->ubID, pSoldier->uiUniqueSoldierIdValue);
 					SFireWeapon.usSoldierID			= pSoldier->ubID;
 					SFireWeapon.uiUniqueId			= pSoldier->uiUniqueSoldierIdValue;
 					SFireWeapon.sTargetGridNo		= pSoldier->sTargetGridNo;
