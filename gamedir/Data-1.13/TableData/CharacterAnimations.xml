@@ -67,7 +67,7 @@
 	
 	<!-- Standing rifle -->
     <Animation state="WALKING" surface="RGMBASICWALKING"
-			playback="normalized" speed="1" loop="true"
+			playback="normalized" speed="0.9" loop="true"
 			action="Standing - Rifle - Walk"
 			file="ANIMS\Gltf\Animations\stand rifle walk.glb"
 			fps="24" />

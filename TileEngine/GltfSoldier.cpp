@@ -628,8 +628,11 @@ void LoadAnimationMappings(ClipMap& clips, AnimationSets& sets, AnimationOverrid
 
 enum class ItemNameField { None, Long, Short, Weapon };
 
+enum class Placement { Equipped, Attachment, Both };
+
 struct Gear
 {
+    Placement placement = Placement::Equipped;
     unsigned slot;
     unsigned item;
     int weaponClass = NOGUNCLASS;
@@ -644,6 +647,7 @@ struct Gear
     bool directFile = false;
     const Gear* base = nullptr;
     std::string hideBody;
+    std::string replaceBody, bodyPath;
     std::string rigidFallback;
     std::string path;
     std::string socket;
@@ -839,6 +843,10 @@ struct EquipmentFilters
         static const std::unordered_map<std::string, unsigned> names{
             {"helmet", HELMETPOS}, {"vest", VESTPOS}, {"legs", LEGPOS},
             {"hand", HANDPOS}, {"offhand", SECONDHANDPOS}, {"backpack", BPACKPOCKPOS},
+            {"lbevest", VESTPOCKPOS},
+            {"leftholster", LTHIGHPOCKPOS},
+            {"rightholster", RTHIGHPOCKPOS},
+            {"combatpack", CPACKPOCKPOS},
             {"sling", GUNSLINGPOCKPOS}
         };
         const auto found = names.find(VisualNameKey(slot.c_str()));
@@ -902,7 +910,17 @@ struct EquipmentFilters
             if (target == families.end() || root == roots.end() || !Bind(root->second, families))
                 continue;
             auto& gear = variant.visual;
-            if (gear.path.empty() && gear.animationSet.empty() && gear.hideBody.empty() && variant.extra.path.empty())
+            if (gear.replaceBody.empty() != gear.bodyPath.empty())
+                continue;
+            if (!gear.bodyPath.empty())
+            {
+                const auto mesh = meshes.find(gear.bodyPath);
+                if (mesh == meshes.end() || gear.hideBody == gear.replaceBody)
+                    continue;
+                gear.bodyPath = mesh->second;
+            }
+            if (gear.path.empty() && gear.animationSet.empty() && gear.hideBody.empty() &&
+                variant.extra.path.empty() && gear.bodyPath.empty())
                 continue;
             const auto& base = target->second;
             if (!gear.path.empty())
@@ -996,6 +1014,8 @@ struct MeshXml
             variant.visual.path = attribute("mesh");
             variant.visual.animationSet = attribute("animationSet");
             variant.visual.hideBody = attribute("hideBody");
+            variant.visual.replaceBody = attribute("replaceBody");
+            variant.visual.bodyPath = attribute("bodyMesh");
             variant.extra.path = attribute("extraMesh");
             variant.extra.socket = attribute("extraSocket");
             if (variant.extra.socket.empty())
@@ -1064,6 +1084,13 @@ struct MeshXml
                 if (!slot || (*file && !entry.path.empty()) || (!*file && entry.path.empty()))
                     return;
                 entry.slot = *slot;
+                const auto* placement = attribute("placement");
+                if (!_stricmp(placement, "both"))
+                    entry.placement = Placement::Both;
+                else if (!_stricmp(placement, "attachment"))
+                    entry.placement = Placement::Attachment;
+                else if (*placement && _stricmp(placement, "equipped"))
+                    return;
                 if (*file)
                 {
                     entry.path = file;
@@ -1197,6 +1224,7 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
         {
             const auto old = std::find_if(equipment.begin(), equipment.end(), [&entry](const Gear& other) {
                 return other.family.empty() && other.item == entry.item && other.slot == entry.slot &&
+                       other.placement == entry.placement &&
                        other.weaponClass == entry.weaponClass && other.armourClass == entry.armourClass &&
                        other.lbeClass == entry.lbeClass && other.nameField == entry.nameField &&
                        other.exactName == entry.exactName &&
@@ -1748,8 +1776,10 @@ struct Config : RenderSettings, ModelCache
                 return a->slot == HANDPOS;
             if ((a->slot == GUNSLINGPOCKPOS) != (b->slot == GUNSLINGPOCKPOS))
                 return a->slot == GUNSLINGPOCKPOS;
-            return std::tie(a->path, a->socket, a->rigidFallback, a->hideBody, a->flashScale) <
-                   std::tie(b->path, b->socket, b->rigidFallback, b->hideBody, b->flashScale);
+            return std::tie(a->path, a->socket, a->rigidFallback, a->hideBody,
+                            a->replaceBody, a->bodyPath, a->flashScale) <
+                   std::tie(b->path, b->socket, b->rigidFallback, b->hideBody,
+                            b->replaceBody, b->bodyPath, b->flashScale);
         }
     };
     std::set<const Gear*, VisualLess> visuals;
@@ -1846,9 +1876,15 @@ struct Config : RenderSettings, ModelCache
             assignments = AssignmentXml{};
 
         const auto add = [&](unsigned id, const Gear& gear) {
-            auto& options = bySlot[gear.slot][id];
-            if (std::find(options.begin(), options.end(), &gear) == options.end())
-                options.push_back(&gear);
+            const auto index = [&](SlotModels& table) {
+                auto& options = table[gear.slot][id];
+                if (std::find(options.begin(), options.end(), &gear) == options.end())
+                    options.push_back(&gear);
+            };
+            if (gear.placement != Placement::Attachment)
+                index(bySlot);
+            if (gear.placement != Placement::Equipped)
+                index(byAttachment);
         };
         const auto addFamily = [&](unsigned id, const std::string& name) {
             if (const auto family = families.find(name); family != families.end())
@@ -1977,6 +2013,36 @@ struct Config : RenderSettings, ModelCache
             else if ((slot.first == HANDPOS || slot.first == SECONDHANDPOS) && !options.empty())
                 result.push_back(options.front()); // Keep the action set even if every GLB failed.
         }
+        // Attachments belong to the worn slot, even if the host has no
+        // visual. Resolve on the game thread before evaluating family filters.
+        for (const auto& slot : byAttachment)
+        {
+            if (slot.first >= inventory.size() || (slot.first == GUNSLINGPOCKPOS && !UsingNewInventorySystem()))
+                continue;
+            const auto visit = [&](const auto& self, const OBJECTTYPE& host) -> void {
+                if (!host.exists())
+                    return;
+                const auto* object = host[0];
+                if (!object)
+                    return;
+                for (const auto& child : object->attachments)
+                {
+                    if (!child.exists())
+                        continue;
+                    const auto found = slot.second.find(child.usItem);
+                    if (found != slot.second.end())
+                        for (const auto* visual : found->second)
+                            if (AvailableOrPending(visual->path))
+                            {
+                                if (std::find(result.begin(), result.end(), visual) == result.end())
+                                    result.push_back(visual);
+                                break;
+                            }
+                    self(self, child);
+                }
+            };
+            visit(visit, inventory[slot.first]);
+        }
         if (!filters.variants.empty())
         {
             filters.Evaluate(result);
@@ -1988,7 +2054,10 @@ struct Config : RenderSettings, ModelCache
                     continue;
                 // Replacing the base pointer makes the first viable variant win.
                 const auto target = std::find(result.begin(), result.end(), gear.base);
+                // Keep the original family (and original body) until both
+                // assets are ready. The variant then gets a distinct cache key.
                 if (target == result.end() || !AvailableOrPending(gear.path) ||
+                    (!gear.bodyPath.empty() && !Load(gear.bodyPath)) ||
                     (!variant.extra.path.empty() && !AvailableOrPending(variant.extra.path)))
                     continue;
                 *target = &gear;
@@ -2007,7 +2076,7 @@ struct Config : RenderSettings, ModelCache
             const auto combat = std::find_if(result.begin(), result.end(), [backpack](const Gear* gear) {
                 return gear->slot == CPACKPOCKPOS && gear->path == backpack->path &&
                        gear->socket == backpack->socket && gear->rigidFallback == backpack->rigidFallback &&
-                       gear->animationSet.empty() && gear->hideBody.empty();
+                       gear->animationSet.empty() && gear->hideBody.empty() && gear->bodyPath.empty();
             });
             if (combat != result.end())
                 result.erase(combat);
@@ -2116,7 +2185,8 @@ struct Config : RenderSettings, ModelCache
     EquipmentFilters filters;
     std::vector<Gear> equipment;
     std::map<std::string, Gear> slingModels;
-    std::map<unsigned, std::unordered_map<unsigned, std::vector<const Gear*>>> bySlot;
+    using SlotModels = std::map<unsigned, std::unordered_map<unsigned, std::vector<const Gear*>>>;
+    SlotModels bySlot, byAttachment;
     std::unordered_map<const cgltf_animation*, ClipRange> ranges;
 };
 
@@ -3618,6 +3688,29 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame)
                 frame.flash = WeaponAnchor(*config.Load(gear->path), delta, gear->flashScale);
             }
         }
+        // Replacement GLBs are skinned body geometry. Keep the original
+        // visible unless the complete replacement produced triangles.
+        if (!gear->bodyPath.empty())
+        {
+            const auto target = std::find_if(pose.begin(), pose.end(), [&](const cgltf_node& node) {
+                return node.mesh && node.name && gear->replaceBody == node.name;
+            });
+            if (target != pose.end())
+            {
+                const auto* bodyPart = config.Load(gear->bodyPath);
+                const auto start = frame.parts.size();
+                if (bodyPart && PrepareMesh(frame, *bodyPart, bodyPart->nodes, &named, nullptr, config, true) &&
+                    std::any_of(frame.parts.begin() + start, frame.parts.end(),
+                                [](const PosedPart& part) { return !part.indices.empty(); }))
+                {
+                    target->mesh = nullptr;
+                    // Keep replacements before equipment for depth ties.
+                    std::rotate(frame.parts.begin(), frame.parts.begin() + start, frame.parts.end());
+                }
+                else
+                    frame.parts.resize(start);
+            }
+        }
         // Only a successfully rendered replacement can hide a body part.
         if (!gear->hideBody.empty())
             for (auto& node : pose)
@@ -3682,10 +3775,15 @@ struct WarmSources : RenderSettings
             }
         };
         capture(*key.model);
-        const auto captureGear = [&](const Gear* gear) {
-            if (const auto* asset = config.Load(gear->path))
-                if (models.emplace(gear->path, asset).second)
+        const auto capturePath = [&](const std::string& path) {
+            if (const auto* asset = config.Load(path))
+                if (models.emplace(path, asset).second)
                     capture(*asset);
+        };
+        const auto captureGear = [&](const Gear* gear) {
+            capturePath(gear->path);
+            if (!gear->bodyPath.empty())
+                capturePath(gear->bodyPath);
         };
         for (const auto* gear : key.equipment)
             captureGear(gear);

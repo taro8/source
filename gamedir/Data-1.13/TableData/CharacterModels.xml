@@ -57,8 +57,10 @@
     file = path relative to the data root. No other XML entry is needed.
 
     Slot names and numbers
-      helmet 0, vest 1 (armour), legs 2, hand 5, offhand 6, backpack 11.
-      Other slots use numbers. LBE vest 7, thigh packs 8 and 9, combat pack 10.
+      helmet 0, vest 1 (armour), legs 2, hand 5, offhand 6, sling 12.
+      lbevest 7, leftholster 8, rightholster 9, combatpack 10, backpack 11.
+      Names ignore case. Numeric slots still work. The holster slots also
+      accept thigh packs. Use vest for armour and lbevest for load-bearing gear.
     Skinned GLBs use their own weights. For an unskinned mesh positioned on
     the rest body, add rigidFallback="DEF-spine.006" for the current head.
     For an object authored relative to a bone, use socket="BoneName" instead.
@@ -67,6 +69,46 @@
   -->
   <Gear item="288" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />
   <Gear item="161" slot="vest" file="ANIMS\Gltf\Meshes\vest flak.glb" />
+
+  <!-- WORN ITEMS AND ATTACHMENTS
+    Gear and Family accept placement="equipped" (default, slot item only),
+    "attachment" (children only, including nested attachments), or "both".
+    slot is the inventory slot worn by the parent. The child uses its own
+    item ID or name. The parent does not need a model. Each matching family
+    is drawn once alongside the parent. These rules do not change what JA2
+    allows you to equip. Export weighted meshes on the shared body rig.
+
+    Example of a separate attachment-only visual for a mod item:
+      <Gear item="1234" slot="vest" placement="attachment"
+            file="ANIMS\Gltf\Meshes\vest accessory.glb" />
+    Or add <Rule item="1234" family="ElbowPads" /> to reuse the family below.
+    Use the active mod's Items.xml names or CharacterEquipmentAssignments.xml.
+  -->
+  <Family id="KneePads" slot="legs" placement="both" file="ANIMS\Gltf\Meshes\knee pads.glb" />
+  <Family id="ElbowPads" slot="vest" placement="both" file="ANIMS\Gltf\Meshes\elbow pads.glb" />
+  <Family id="UniformJacket" slot="vest" placement="both" file="ANIMS\Gltf\Meshes\uniform jacket.glb" />
+  <!-- BODY PART REPLACEMENT
+       replaceBody is the exact body GLB node name. bodyMesh is a Mesh ID.
+       Export only the replacement part with its rig. The replacement uses
+       body lighting and body material rules. For profile-colored pants use
+       an untextured material named "pants" without an INI color override.
+       The pads keep equipment lighting. Do not also hideBody="pants".
+       Missing or incompatible replacements leave the original part visible.
+       This applies to both direct wear and attachments via KneePads above. -->
+  <Mesh id="pants-kneepads" file="ANIMS\Gltf\Meshes\pants kneepads.glb" />
+  <Filter name="WearingKneePads">
+    <EquipmentFamily slot="legs">KneePads</EquipmentFamily>
+  </Filter>
+  <Variant family="KneePads" filter="WearingKneePads"
+           replaceBody="pants" bodyMesh="pants-kneepads" />
+
+  <Rule szLongItemName="Leg Protectors" family="KneePads" />
+  <Rule szLongItemName="Knee Pads" family="KneePads" />
+  <Rule szLongItemName="Elbow Pads" family="ElbowPads" />
+  <Rule szLongItemName="Uniform Jacket" family="UniformJacket" />
+  <Rule szLongItemName="Woodland BDU Jacket" family="UniformJacket" />
+  <Rule szLongItemName="Desert BDU Jacket" family="UniformJacket" />
+  <Rule szLongItemName="Urban BDU Jacket" family="UniformJacket" />
 
   <!-- ASSIGN BY NAME
     Choose ONE selector per Gear or Rule. Use a numeric item for a specific
@@ -124,9 +166,19 @@
   <Family id="MP5" mesh="MP5" slot="5" animationSet="smg" />
   <Family id="GenericRifle" mesh="fn-fal" flashScale="1" slot="5" animationSet="rifle-standard" />
   <Family id="GenericShotgun" mesh="shotgun" slot="5" animationSet="shotgun" />
-  <!-- Worn LBE slots: 7 vest, 8/9 thigh, 10 combat pack, 11 backpack. -->
-  <Family id="GenericCombatPack" mesh="combat-backpack" slot="10" rigidFallback="DEF-spine.003" />
-  <Family id="GenericBackpack" mesh="big-backpack" slot="11" rigidFallback="DEF-spine.003" />
+  <!-- LBE examples. Copy the desired Family and Rule pairs outside this
+       comment and supply the matching GLBs. The slot selects where JA2 looks.
+       lbeClass selects which items qualify. Keep the class names uppercase.
+       Use separate families for the two sides when matching THIGH_PACK.
+       <Family id="LbeVest" slot="lbevest" file="ANIMS\Gltf\Meshes\lbe vest.glb" />
+       <Rule lbeClass="VEST_PACK" family="LbeVest" />
+       <Family id="LeftThigh" slot="leftholster" file="ANIMS\Gltf\Meshes\left thigh.glb" />
+       <Rule lbeClass="THIGH_PACK" family="LeftThigh" />
+       <Family id="RightThigh" slot="rightholster" file="ANIMS\Gltf\Meshes\right thigh.glb" />
+       <Rule lbeClass="THIGH_PACK" family="RightThigh" />
+  -->
+  <Family id="GenericCombatPack" mesh="combat-backpack" slot="combatpack" rigidFallback="DEF-spine.003" />
+  <Family id="GenericBackpack" mesh="big-backpack" slot="backpack" rigidFallback="DEF-spine.003" />
   <Family id="GenericVest" mesh="kevlar-vest" slot="1" rigidFallback="DEF-spine.003" />
   <Family id="GenericHelmet" mesh="kevlar-helmet" slot="0" rigidFallback="DEF-spine.006" />
 
@@ -172,7 +224,7 @@
 
   <!-- Optional example. Filters test the original equipped families before any variants.
        Combine conditions with AND, OR or single-child NOT. FilterRef reuses a named filter.
-       Slot is optional and accepts a slot number or helmet, vest, legs, hand, offhand, backpack.
+       Slot is optional. Use any name or number from the slot list in QUICK START.
        <Filter name="WearingVest">
          <EquipmentFamily slot="vest">GenericVest</EquipmentFamily>
        </Filter>
