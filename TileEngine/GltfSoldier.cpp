@@ -5008,7 +5008,7 @@ struct SpriteRaster
 
 // Cache publication is game-thread only. No service point is allowed
 // between a world's dirty-bounds pass and its final soldier blit.
-enum class SpriteService { BeforeDraw, BeforePresent, AfterPresent, Background, Preload };
+enum class SpriteService { Early, BeforeDraw, BeforePresent, AfterPresent, Background, Preload };
 
 class FacingRenderer
 {
@@ -5108,11 +5108,14 @@ class FacingRenderer
         size_t watchdogMs = 0, watchdogStarts = 0;
         size_t eventProbes = 0, mapEarly = 0, mapBusy = 0, mapParks = 0;
         Timing signalWait, afterSignal;
+        Timing loopToDraw, serviceGap, early, heavyReadyWait, publishTime;
+        size_t earlyStarts = 0, readyWorkers = 0, heavyBlockedReady = 0;
         Timing beforeDraw, beforePresent, afterPresent, background, demandedCollect;
         size_t presentStarts = 0;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
         Timing visibleWait, predictionWait, launch, pose, gpuLock, submit, readback, finish, software, job, collect, sync;
     } stats;
+    Clock::time_point loopStart{}, lastService{};
     struct CharacterStats
     {
         std::string name;
@@ -5432,11 +5435,16 @@ class FacingRenderer
         }
     }
 
+    static bool Ready(const Worker& worker)
+    {
+        return worker.task.valid() &&
+            worker.task.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready;
+    }
+
     void Collect(Worker& worker, SpriteService point)
     {
-        if (!worker.task.valid() ||
-            worker.task.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
-            return;
+        if (!Ready(worker)) return;
+        if (Logging()) ++stats.readyWorkers;
         auto batch = worker.task.get();
         if (worker.discard)
             return;
@@ -5473,10 +5481,12 @@ class FacingRenderer
             stats.job.Add(t.started, t.finished);
             const auto pickedUp = Clock::now();
             stats.collect.Add(t.finished, pickedUp);
+            if (worker.HeavyBatch()) stats.heavyReadyWait.Add(t.finished, pickedUp);
             if (worker.demanded)
                 stats.demandedCollect.Add(t.finished, pickedUp);
             switch (point)
             {
+            case SpriteService::Early: stats.early.Add(t.finished, pickedUp); break;
             case SpriteService::BeforeDraw: stats.beforeDraw.Add(t.finished, pickedUp); break;
             case SpriteService::BeforePresent: stats.beforePresent.Add(t.finished, pickedUp); break;
             case SpriteService::AfterPresent: stats.afterPresent.Add(t.finished, pickedUp); break;
@@ -5520,6 +5530,7 @@ class FacingRenderer
         if (batch.skinned) gpuSkinViews += batch.sprites.size();
         if (batch.remaining)
             QueueDirections(batch.key, std::move(*batch.remaining));
+        const auto publishing = measured ? Clock::now() : Clock::time_point{};
         for (auto& view : batch.sprites)
         {
             const unsigned views = worker.ViewsPerPose();
@@ -5538,6 +5549,7 @@ class FacingRenderer
                     baseFull = true;
             }
         }
+        if (measured) stats.publishTime.Add(publishing, Clock::now());
     }
 
     void RequestVisible(unsigned owner, const SpriteKey& key, bool turns, bool uncovered)
@@ -6027,6 +6039,8 @@ public:
                     << " poseRows=" << stats.poseRows << " poseViews=" << stats.poseViews
                     << " heavyLimit=" << config.heavyBatchLimit << " heavyPeak=" << stats.heavyPeak
                     << " heavyDeferrals=" << stats.heavyDeferrals
+                    << " readyWorkers=" << stats.readyWorkers << " earlyStarts=" << stats.earlyStarts
+                    << " heavyBlockedReady=" << stats.heavyBlockedReady
                     << " cycleSheets=" << stats.cycleSheets << " cyclePoses=" << stats.cyclePoses
                     << " cycleSplits=" << stats.cycleSplits
                     << " gpuSkinBatches=" << stats.skinBatches << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
@@ -6048,6 +6062,11 @@ public:
                 stats.job.Print(out, "worker");
                 stats.collect.Print(out, "awaitCollect");
                 stats.demandedCollect.Print(out, "awaitDemanded");
+                stats.loopToDraw.Print(out, "loopToDraw");
+                stats.serviceGap.Print(out, "serviceGap");
+                stats.early.Print(out, "collectEarly");
+                stats.heavyReadyWait.Print(out, "heavyReadyWait");
+                stats.publishTime.Print(out, "publishTime");
                 stats.beforeDraw.Print(out, "collectBeforeDraw");
                 stats.beforePresent.Print(out, "collectBeforePresent");
                 stats.afterPresent.Print(out, "collectAfterPresent");
@@ -6082,6 +6101,7 @@ public:
     void ResetSector()
     {
         RuntimeTick(true);
+        loopStart = lastService = {};
         preparation = std::make_shared<SharedPreparation>(config);
         priorities = {};
         positions.clear();
@@ -6322,8 +6342,25 @@ public:
     {
         try
         {
+            const bool early = point == SpriteService::Early;
+            if (early && loading) return;
+            if (Logging())
+            {
+                const auto now = Clock::now();
+                stats.serviceGap.Add(lastService, now);
+                lastService = now;
+                if (early) loopStart = now;
+                if (point == SpriteService::BeforeDraw)
+                {
+                    stats.loopToDraw.Add(loopStart, now);
+                    loopStart = {}; // Only the first world pass in each loop.
+                }
+            }
+            else loopStart = lastService = {};
             for (auto& worker : workers)
                 Collect(worker, point);
+            if (early && (!config.asyncRendering || !config.spriteCacheBytes || config.sectorPending))
+                return;
             if (point == SpriteService::BeforeDraw || point == SpriteService::AfterPresent)
                 return;
             const bool preloading = point == SpriteService::Preload;
@@ -6367,9 +6404,12 @@ public:
                             if (preloading) ++preloadOverlaps;
                             else if (Logging()) ++stats.overlapStarts;
                         }
+                        if (early && Logging()) ++stats.earlyStarts;
                         ++active;
                         ++total;
                     }
+                    // Bound pre-simulation work even if Dispatch only found cache hits.
+                    if (early) break;
                 }
             }
             if (!visible.empty())
@@ -6575,7 +6615,15 @@ private:
                 warm = NextLight(preload);
                 if (i == 0 && Logging() && (base != sharedPoses.begin() ||
                     move != movement.begin() || warm != preload.begin()))
+                {
                     ++stats.heavyDeferrals;
+                    // Count only deferrals where collecting newly ready sheets
+                    // would actually put us below the cap.
+                    unsigned running = 0;
+                    for (const auto& slot : workers)
+                        if (slot.task.valid() && slot.HeavyBatch() && !Ready(slot)) ++running;
+                    if (running < config.heavyBatchLimit) ++stats.heavyBlockedReady;
+                }
             }
             if (base != sharedPoses.end() || move != movement.end() || warm != preload.end())
             {
@@ -6869,6 +6917,12 @@ void PreloadGltfMovement(const char* source)
         ShowLoadingScreenStatus(L"");
     renderer.SetLoading(false);
     renderer.LogPreload(source, start, before);
+}
+
+void ServiceGltfEarly()
+{
+    if (activeRenderer)
+        activeRenderer->BackgroundStep(SpriteService::Early);
 }
 
 void CollectGltfBeforeDraw()

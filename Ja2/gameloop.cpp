@@ -232,6 +232,9 @@ void GameLoop(void)
 	POINT		MousePos;
 	UINT32		uiOldScreen=guiCurrentScreen;
 
+	if (guiCurrentScreen == GAME_SCREEN)
+		ServiceGltfEarly();
+
 	if(_LeftButtonDown | _RightButtonDown)//dnl ch77 191113 to prevent memory corruption during resize
 		ResizeWorldItems();
 

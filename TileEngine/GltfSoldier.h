@@ -9,6 +9,9 @@ void NotifyGltfShot(UINT16 slot, UINT32 owner);
 
 void PreloadGltfMovement(const char* source);
 
+// Collect completed jobs and attempt one dispatch before tactical simulation.
+void ServiceGltfEarly();
+
 // Publish ready jobs before the first world pass. Never wait for a worker.
 void CollectGltfBeforeDraw();
 
