@@ -1502,6 +1502,7 @@ struct RenderSettings
     bool renderAllDirections = true;
     bool backgroundMovement = true;
     bool asyncRendering = true;
+    unsigned equipmentAuditMs = 500;
     unsigned gpuPoseLimit = 4, heavyBatchLimit = 1;
     size_t gpuTextureBytes = 128u << 20, cpuTextureBytes = 16u << 20;
     size_t softwareTextureBytes = 128u << 20;
@@ -1637,6 +1638,7 @@ struct RenderSettings
             valid = false;
         }
         gpuPost = flag("Rendering Backend", "GPU_POST_PROCESSING", true);
+        equipmentAuditMs = read("Performance", "EQUIPMENT_AUDIT_MS", 500, 0, 60000);
         heavyBatchLimit = read("Rendering Backend", "GPU_HEAVY_BACKGROUND_BATCHES", 1, 0, 8);
         gpuPoseLimit = read("Rendering Backend", "GPU_POSES_PER_BATCH", 4, 1, 8);
         textureLimit = read("Texture Management", "MAX_TEXTURE_RESOLUTION", 512, 32, 4096);
@@ -1844,6 +1846,7 @@ struct ModelCache
 {
     std::unordered_map<std::string, std::string> materialTextures;
     bool sectorPending = false;
+    unsigned assetRevision = 0;
 
 private:
     struct Entry
@@ -1943,9 +1946,10 @@ private:
         }
         // FIFO barrier includes textures queued by earlier assets. Never cache
         // a white or partially equipped pose while a dependency is in flight.
-        jobs.push_back({{}, {}, [&entry, asset] {
+        jobs.push_back({{}, {}, [this, &entry, asset] {
             entry.ready = asset;
             entry.complete = true;
+            ++assetRevision; // Includes failures that unlock a fallback binding.
         }});
     }
 
@@ -2072,7 +2076,7 @@ struct Config : RenderSettings, ModelCache
 {
     SettingsWatch watch;
 
-    // Item rules and animation sets have already been resolved by MakeSpriteKey.
+    // Item rules and animation sets have already been resolved before constructing the sprite key.
     // Only the fields consumed by PrepareFrame affect the rendered attachment.
     struct VisualLess
     {
@@ -5145,6 +5149,60 @@ struct DrawSample
 
 unsigned paletteGeneration = 0;
 
+// Notifications only advance game-thread revisions. No asset access, renderer
+// initialization or soldier pointers retained by inventory operations.
+unsigned equipmentRevision[TOTAL_SOLDIERS]{};
+unsigned globalEquipmentRevision = 0, equipmentNotifications = 0;
+
+const cgltf_animation* SelectAnimation(const cgltf_data& asset, const Clip& clip);
+
+struct Appearance
+{
+    bool valid = false;
+    UINT32 identity = 0;
+    unsigned revision = 0, global = 0, assets = 0, body = 0, profile = 0;
+    UINT16 mainHand = 0, offHand = 0;
+    std::chrono::steady_clock::time_point audit{};
+    UINT32 lastCheckedCycle = 0;
+    // Binding rules need original gear pointers, sprite keys need canonical visuals.
+    std::vector<const Gear*> worn;
+    SpriteKey key{};
+    const cgltf_data* model = nullptr;
+    const HandModels* defaults = nullptr;
+    unsigned lastState = ~0u;
+    UINT16 lastSurface = 0;
+    const Clip* lastClip = nullptr;
+};
+
+struct AppearanceStats
+{
+    size_t hits = 0, rebuilds = 0, audits = 0, missed = 0, assets = 0, identities = 0;
+    size_t clipHits = 0, clipMisses = 0, cancelled = 0;
+    double assetMs = 0, canonicalMs = 0, animationMs = 0;
+    std::map<unsigned, unsigned> unmapped;
+    void Report(std::ostream& out, unsigned notifications) const
+    {
+        out << " equipmentNotifications=" << notifications << " appearanceHits=" << hits
+            << " appearanceHitRate=" << (hits + rebuilds ? 100.0 * hits / (hits + rebuilds) : 0.0)
+            << " assetLookupMs=" << assetMs << " canonicalizationMs=" << canonicalMs
+            << " animationLookupMs=" << animationMs
+            << " appearanceRebuilds=" << rebuilds << " equipmentAudits=" << audits
+            << " missedNotifications=" << missed << " assetInvalidations=" << assets
+            << " identityInvalidations=" << identities << " preparationHits=" << clipHits
+            << " preparationMisses=" << clipMisses << " cancelledPredictions=" << cancelled;
+        if (!unmapped.empty())
+        {
+            out << " unmappedByState=";
+            const char* separator = "";
+            for (const auto& pair : unmapped)
+            {
+                out << separator << pair.first << ':' << pair.second;
+                separator = ",";
+            }
+        }
+    }
+};
+
 class FacingRenderer
 {
     // Declared before workers so all futures and readback resources die first.
@@ -5156,6 +5214,10 @@ class FacingRenderer
     unsigned reservedReadbacks = 0, preloadOverlaps = 0;
     Config& config;
     SpriteCache cache;
+    std::array<Appearance, TOTAL_SOLDIERS> appearances;
+    Appearance untracked;
+    std::unordered_map<const Clip*, const cgltf_animation*> animations;
+    unsigned animationRevision = 0, lastNotifications = 0, servicedNotifications = 0;
     // A settings reload starts a fresh generation. Old workers only retain
     // their own generation and cannot publish old material data into the new one.
     std::shared_ptr<SharedPreparation> preparation;
@@ -5244,6 +5306,7 @@ class FacingRenderer
         size_t eventProbes = 0, mapEarly = 0, mapBusy = 0, mapParks = 0;
         Timing signalWait, afterSignal;
         DrawProfile drawProfile;
+        AppearanceStats appearance;
         SpriteCache::Profile spriteProfile;
         Timing loopToDraw, serviceGap, early, heavyReadyWait, publishTime;
         size_t earlyStarts = 0, readyWorkers = 0, heavyBlockedReady = 0;
@@ -5294,6 +5357,7 @@ class FacingRenderer
         Clock::time_point due{};
     };
     std::list<Request> visible, upcoming;
+    SpriteKey forecastKey{}; // Game-thread scratch. Queued requests own their copies.
     // Capacity pressure is local to each insertion, never a sector-wide latch.
 
     enum class CycleQueue { Preload, Shared, Movement };
@@ -5809,13 +5873,19 @@ class FacingRenderer
                 it = upcoming.erase(it);
             }
         }
-        auto next = key;
+        // Reuse vector capacity. Never mutate the key shared with the drawing pass.
+        bool initialized = false;
         for (unsigned i = 0; i < n; ++i)
         {
             if (samples[i].queued) continue;
-            next.time = samples[i].time;
-            if (!cache.Contains(next) && !InFlight(next, false))
-                upcoming.push_back({owner, next, false, false, now, 0, samples[i].due});
+            if (!initialized)
+            {
+                forecastKey = key;
+                initialized = true;
+            }
+            forecastKey.time = samples[i].time;
+            if (!cache.Contains(forecastKey) && !InFlight(forecastKey, false))
+                upcoming.push_back({owner, forecastKey, false, false, now, 0, samples[i].due});
         }
         if (Logging()) stats.peakPredictions = (std::max)(stats.peakPredictions, upcoming.size());
     }
@@ -5894,6 +5964,143 @@ public:
     }
 
     using BodyTables = std::array<ColorTable*, 4>;
+
+    Appearance& AppearanceFor(const SOLDIERTYPE& soldier)
+    {
+        const unsigned slot = soldier.ubID;
+        const bool tracked = slot < appearances.size();
+        auto& a = tracked ? appearances[slot] : untracked;
+        const unsigned revision = tracked ? equipmentRevision[slot] : 0;
+        const auto& inv = soldier.inv.get();
+        const auto item = [&](unsigned pos) -> UINT16 { return pos < inv.size() ? inv[pos].usItem : 0; };
+        // Hand IDs are cheap guards for direct AI/script writes and clip overrides.
+        const auto main = item(HANDPOS), off = item(SECONDHANDPOS);
+        const bool identity = a.valid && a.identity != soldier.uiUniqueSoldierIdValue;
+        const bool assets = a.valid && a.assets != config.assetRevision;
+        const bool notified = a.revision != revision || a.global != globalEquipmentRevision;
+        const bool handsChanged = a.mainHand != main || a.offHand != off;
+        const bool stable = tracked && a.valid && !identity && !assets && !notified &&
+            a.body == soldier.ubBodyType && a.profile == soldier.ubProfile;
+        auto* counters = Logging() ? &stats.appearance : nullptr;
+        // A periodic audit cannot change the key between bounds and blit.
+        // Explicit events and hand changes still take effect immediately.
+        const bool sameCycle = a.lastCheckedCycle == guiGameCycleCounter;
+        a.lastCheckedCycle = guiGameCycleCounter;
+        if (stable && !handsChanged && (sameCycle || !config.equipmentAuditMs || Clock::now() < a.audit))
+        {
+            if (counters) ++counters->hits;
+            return a;
+        }
+
+        auto worn = config.Equipped(soldier);
+        const auto* defaults = config.HandDefaults(soldier);
+        const bool changed = handsChanged || a.worn != worn || a.defaults != defaults;
+        a.audit = Clock::now() + std::chrono::milliseconds(config.equipmentAuditMs);
+        if (stable && !handsChanged && counters) ++counters->audits;
+        if (stable && !changed)
+        {
+            if (counters) ++counters->hits;
+            return a;
+        }
+        if (counters)
+        {
+            ++counters->rebuilds;
+            counters->assets += assets;
+            counters->identities += identity;
+            counters->missed += stable && changed;
+        }
+        const bool profile = counters && config.profileSpriteDraw;
+        const auto lookupStart = profile ? Clock::now() : Clock::time_point{};
+        const auto body = config.bodies.find(soldier.ubBodyType);
+        const auto* model = body == config.bodies.end() ? nullptr : config.Load(body->second);
+        std::vector<const Gear*> ready;
+        ready.reserve(worn.size());
+        for (const auto* gear : worn)
+            if (config.Load(gear->path)) ready.push_back(gear);
+        const auto canonicalStart = profile ? Clock::now() : Clock::time_point{};
+        for (auto& gear : ready) gear = *config.visuals.insert(gear).first;
+        if (profile)
+        {
+            counters->assetMs += std::chrono::duration<double, std::milli>(canonicalStart - lookupStart).count();
+            counters->canonicalMs += std::chrono::duration<double, std::milli>(Clock::now() - canonicalStart).count();
+        }
+
+        if (tracked && a.valid && (identity || changed || a.profile != soldier.ubProfile ||
+            a.body != soldier.ubBodyType || a.model != model || a.key.equipment != ready))
+        {
+            CancelRequests(slot);
+            cache.outfits.erase(slot);
+            movement.remove_if([slot](const PreloadJob& job) { return job.owner == slot; });
+            preload.remove_if([slot](const PreloadJob& job) { return job.owner == slot; });
+            auto it = planned.lower_bound({slot, 0});
+            while (it != planned.end() && it->first.first == slot) it = planned.erase(it);
+            nextScan = {};
+        }
+        a.identity = soldier.uiUniqueSoldierIdValue;
+        a.body = soldier.ubBodyType;
+        a.profile = soldier.ubProfile;
+        a.mainHand = main;
+        a.offHand = off;
+        a.model = model;
+        a.defaults = defaults;
+        a.worn = std::move(worn);
+        a.key.equipment = std::move(ready);
+        a.revision = revision;
+        a.global = globalEquipmentRevision;
+        a.assets = config.assetRevision;
+        a.lastState = ~0u;
+        a.valid = tracked;
+        return a;
+    }
+
+    const Clip* ClipFor(Appearance& a, const SOLDIERTYPE& soldier, unsigned state, UINT16 surface)
+    {
+        if (a.lastState == state && a.lastSurface == surface)
+        {
+            if (Logging()) ++stats.appearance.clipHits;
+            return a.lastClip;
+        }
+        if (Logging()) ++stats.appearance.clipMisses;
+        a.lastState = state;
+        a.lastSurface = surface;
+        return a.lastClip = config.FindClip(soldier, state, surface, a.worn);
+    }
+
+    SpriteKey* KeyFor(Appearance& a, const Clip& clip, unsigned direction)
+    {
+        if (direction >= 8) return nullptr;
+        if (animationRevision != config.assetRevision)
+        {
+            animations.clear();
+            animationRevision = config.assetRevision;
+        }
+        auto binding = animations.try_emplace(&clip, nullptr);
+        if (binding.second)
+        {
+            const bool profile = Logging() && config.profileSpriteDraw;
+            const auto start = profile ? Clock::now() : Clock::time_point{};
+            const auto* asset = config.Load(clip.path);
+            if (!clip.flashFile.empty()) config.Load(clip.flashFile);
+            const auto select = profile ? Clock::now() : Clock::time_point{};
+            if (asset) binding.first->second = SelectAnimation(*asset, clip);
+            if (profile)
+            {
+                stats.appearance.assetMs += std::chrono::duration<double, std::milli>(select - start).count();
+                stats.appearance.animationMs += std::chrono::duration<double, std::milli>(Clock::now() - select).count();
+            }
+        }
+        const auto* animation = binding.first->second;
+        if (!a.model || !a.model->nodes_count || !animation) return nullptr;
+        a.key.model = a.model;
+        a.key.animation = animation;
+        a.key.direction = direction;
+        a.key.time = 0.f;
+        a.key.handDefaults = a.defaults;
+        a.key.needsAnchor = !clip.flashFile.empty();
+        return &a.key;
+    }
+
+    void RecordUnmapped(unsigned state) { ++stats.appearance.unmapped[state]; }
 
     DrawProfile* ActiveProfile()
     {
@@ -5990,16 +6197,16 @@ public:
         return result;
     }
 
-    const RenderedSprite* RequestDraw(const SOLDIERTYPE& soldier, UINT32 elapsed, SpriteKey key, bool turns, bool measureOnly,
+    const RenderedSprite* RequestDraw(const SOLDIERTYPE& soldier, UINT32 elapsed, const SpriteKey& key, bool turns, bool measureOnly,
                                       const Clip& clip, ClipRange range, unsigned pose, unsigned count, DrawSample& sample)
     {
         if (!config.asyncRendering || !config.spriteCacheBytes)
         {
             if (!Logging())
-                return Demand(std::move(key), turns);
+                return Demand(key, turns);
             const auto start = Clock::now();
             const bool hit = cache.Contains(key);
-            auto result = Demand(std::move(key), turns);
+            auto result = Demand(key, turns);
             if (!hit) stats.sync.Add(start, Clock::now());
             if (!measureOnly)
                 ++(hit ? stats.hits : result ? stats.syncMiss : stats.vanilla);
@@ -6168,17 +6375,25 @@ public:
         row.shown = shown;
     }
 
-    void Unavailable(unsigned owner, bool asset)
+    void CancelRequests(unsigned owner)
     {
         const auto stale = [owner](const Request& r) { return r.owner == owner; };
         visible.remove_if(stale);
+        const auto before = upcoming.size();
         upcoming.remove_if(stale);
+        if (Logging()) stats.appearance.cancelled += before - upcoming.size();
+    }
+
+    void Unavailable(unsigned owner, bool asset)
+    {
+        CancelRequests(owner);
         if (Logging()) ++(asset ? stats.assets : stats.unmapped);
     }
 
     void SetLoading(bool value)
     {
         loading = value;
+        lastNotifications = equipmentNotifications;
         cache.evictions = cache.staleEvictions = 0;
     }
 
@@ -6247,6 +6462,7 @@ public:
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions
                     << " staleEvictions=" << cache.staleEvictions << " rejected=" << stats.rejected;
                 if (config.profileSpriteCache) cache.Report(out, stats.spriteProfile);
+                stats.appearance.Report(out, equipmentNotifications - lastNotifications);
                 if (config.profileSpriteDraw) stats.drawProfile.Report(out);
                 out << " | ms(avg/max/count)";
                 stats.visibleWait.Print(out, "visibleQueue");
@@ -6295,6 +6511,7 @@ public:
         }
         characters.clear();
         stats = {};
+        lastNotifications = equipmentNotifications;
         stats.start = now;
         cache.evictions = cache.staleEvictions = 0;
     }
@@ -6302,6 +6519,10 @@ public:
     void ResetSector()
     {
         RuntimeTick(true);
+        forecastKey = {};
+        for (auto& a : appearances) a = {};
+        animations.clear();
+        lastNotifications = servicedNotifications = equipmentNotifications;
         loopStart = lastService = {};
         preparation = std::make_shared<SharedPreparation>(config);
         priorities = {};
@@ -6463,7 +6684,7 @@ public:
     // A changed visual key replaces outstanding work for this action. Turning
     // alone does not restart an eight-facing cycle. Never hold soldier pointers.
     void TrackMovement(unsigned owner, unsigned state, const Clip* clip,
-                       const std::optional<SpriteKey>& key, unsigned count, bool turns)
+                       const SpriteKey* key, unsigned count, bool turns)
     {
         if (key && clip)
             count = SampleCount(*clip, config.Range(*key->animation), count);
@@ -6559,6 +6780,22 @@ public:
             else loopStart = lastService = {};
             for (auto& worker : workers)
                 Collect(worker, point);
+            // Avoid dispatching old forecasts before the next character draw.
+            // No renderer work is done inside inventory mutation callbacks.
+            if (!loading && servicedNotifications != equipmentNotifications)
+            {
+                servicedNotifications = equipmentNotifications;
+                const auto stale = [&](const Request& r) {
+                    if (r.owner >= appearances.size()) return true;
+                    const auto& a = appearances[r.owner];
+                    return a.revision != equipmentRevision[r.owner] || a.global != globalEquipmentRevision;
+                };
+                const auto before = upcoming.size();
+                upcoming.remove_if(stale);
+                visible.remove_if(stale);
+                if (Logging()) stats.appearance.cancelled += before - upcoming.size();
+                nextScan = {};
+            }
             if (early && (!config.asyncRendering || !config.spriteCacheBytes || config.sectorPending))
                 return;
             if (point == SpriteService::BeforeDraw || point == SpriteService::AfterPresent)
@@ -6935,32 +7172,6 @@ const cgltf_animation* SelectAnimation(const cgltf_data& asset, const Clip& clip
     return match;
 }
 
-std::optional<SpriteKey> MakeSpriteKey(Config& config, const SOLDIERTYPE& soldier, const Clip& clip,
-                                       std::vector<const Gear*> equipment)
-{
-    const auto body = config.bodies.find(soldier.ubBodyType);
-    if (body == config.bodies.end() || soldier.ubDirection >= 8)
-        return std::nullopt;
-    const auto* model = config.Load(body->second);
-    const auto* animations = config.Load(clip.path);
-    if (!clip.flashFile.empty())
-        config.Load(clip.flashFile);
-    if (!model || !model->nodes_count || !animations)
-        return std::nullopt;
-    // Only ready meshes enter worker snapshots. A pending item gets a
-    // distinct key when it arrives, leaving other slots visible meanwhile.
-    const auto* handDefaults = config.HandDefaults(soldier);
-    equipment.erase(std::remove_if(equipment.begin(), equipment.end(),
-        [&](const Gear* gear) { return !config.Load(gear->path); }), equipment.end());
-    const auto* animation = SelectAnimation(*animations, clip);
-    if (!animation)
-        return std::nullopt;
-
-    for (auto& gear : equipment)
-        gear = *config.visuals.insert(gear).first;
-    return SpriteKey{model, animation, static_cast<unsigned>(soldier.ubDirection), 0.f, std::move(equipment), handDefaults, false, !clip.flashFile.empty()};
-}
-
 // The vanilla STI may still be unloaded. Its animation script already lists
 // the one-based sprite frames, interspersed with event and loop instructions.
 struct FrameSpan
@@ -7050,12 +7261,12 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
             const auto surface = DetermineSoldierAnimationSurface(soldier, state);
             if (surface >= NUMANIMATIONSURFACETYPES)
                 continue;
-            auto equipment = config.Equipped(*soldier);
-            const auto* clip = config.FindClip(*soldier, state, surface, equipment);
+            auto& appearance = renderer.AppearanceFor(*soldier);
+            const auto* clip = config.FindClip(*soldier, state, surface, appearance.worn);
             if (!clip)
                 continue;
-            if (auto key = MakeSpriteKey(config, *soldier, *clip, std::move(equipment)))
-                ready.push_back({std::move(*key), clip, PlaybackFrames(state, surface, *clip).count,
+            if (const auto* key = renderer.KeyFor(appearance, *clip, soldier->ubDirection))
+                ready.push_back({*key, clip, PlaybackFrames(state, surface, *clip).count,
                                  gAnimSurfaceDatabase[surface].uiNumDirections == 8, static_cast<unsigned>(soldier->ubID),
                                  movement, soldier->bTeam == OUR_TEAM});
         }
@@ -7119,6 +7330,15 @@ void PreloadGltfMovement(const char* source)
     renderer.LogPreload(source, start, before);
 }
 
+void NotifyGltfEquipmentChanged(const SOLDIERTYPE* soldier)
+{
+    if (soldier && static_cast<unsigned>(soldier->ubID) < TOTAL_SOLDIERS)
+        ++equipmentRevision[soldier->ubID];
+    else
+        ++globalEquipmentRevision;
+    ++equipmentNotifications;
+}
+
 void InvalidateGltfPalettes()
 {
     ++paletteGeneration;
@@ -7176,14 +7396,14 @@ void ServiceGltfWarmup()
                 !config.bodies.count(soldier->ubBodyType) || soldier->ubDirection >= 8)
                 continue;
             present.insert(soldier->ubID);
-            const auto equipment = config.Equipped(*soldier);
+            auto& appearance = activeRenderer->AppearanceFor(*soldier);
             const auto track = [&](UINT16 state) {
                 if (!config.HasState(state))
                     return;
                 const auto surface = DetermineSoldierAnimationSurface(soldier, state);
                 const auto* clip = surface < NUMANIMATIONSURFACETYPES
-                    ? config.FindClip(*soldier, state, surface, equipment) : nullptr;
-                const auto key = clip ? MakeSpriteKey(config, *soldier, *clip, equipment) : std::nullopt;
+                    ? config.FindClip(*soldier, state, surface, appearance.worn) : nullptr;
+                const auto* key = clip ? activeRenderer->KeyFor(appearance, *clip, soldier->ubDirection) : nullptr;
                 activeRenderer->TrackMovement(soldier->ubID, state, clip, key,
                     clip ? PlaybackFrames(state, surface, *clip).count : 0,
                     clip && gAnimSurfaceDatabase[surface].uiNumDirections == 8);
@@ -7314,9 +7534,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     auto& renderer = SoldierRenderer();
     auto* profile = renderer.ActiveProfile();
     DrawSample sample{profile, measureOnly};
-    auto equipment = config.Equipped(soldier);
+    auto& appearance = renderer.AppearanceFor(soldier);
     sample.Finish(&DrawProfile::equipment);
-    const auto* clipConfig = config.FindClip(soldier, soldier.usAnimState, surface, equipment);
+    const auto* clipConfig = renderer.ClipFor(appearance, soldier, soldier.usAnimState, surface);
     sample.Finish(&DrawProfile::clip);
     // Bounds measurement and drawing must see the same clock, even across a timer tick.
     static UINT32 cycle = guiGameCycleCounter;
@@ -7334,11 +7554,15 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
     if (!clipConfig || !framesPerDirection)
     {
-        if (!measureOnly) renderer.Unavailable(slot, false);
+        if (!measureOnly)
+        {
+            if (profile) renderer.RecordUnmapped(soldier.usAnimState);
+            renderer.Unavailable(slot, false);
+        }
         return false;
     }
     sample.Begin();
-    auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment));
+    auto* key = renderer.KeyFor(appearance, *clipConfig, soldier.ubDirection);
     sample.Finish(&DrawProfile::key);
     if (!key)
     {
@@ -7358,7 +7582,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     key->time = SampleTime(*clipConfig, range, poseFrame, span.count, elapsed);
     const float flashTime = key->time - clipConfig->startTime.value_or(range.first);
     const float requestedTime = key->time;
-    const auto* sprite = renderer.RequestDraw(soldier, elapsed, std::move(*key),
+    const auto* sprite = renderer.RequestDraw(soldier, elapsed, *key,
         gAnimSurfaceDatabase[surface].uiNumDirections == 8, measureOnly, *clipConfig, range, poseFrame, span.count, sample);
     if (!measureOnly) renderer.RecordCharacter(soldier, now, poseFrame, requestedTime, sprite);
     if (!sprite)

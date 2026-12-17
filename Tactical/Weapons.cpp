@@ -4,6 +4,7 @@
 	#include "Overhead.h"
 	#include "Event Pump.h"
 	#include "Weapons.h"
+	#include "GltfSoldier.h"
 	#include "ItemVisualFamily.h"
 	#include <unordered_map>
 	#include <string>
@@ -9997,6 +9998,7 @@ BOOLEAN IsGunBurstCapable(OBJECTTYPE* pObject, BOOLEAN fNotify, SOLDIERTYPE* pSo
 
 void HandleTacticalEffectsOfEquipmentChange( SOLDIERTYPE *pSoldier, UINT32 uiInvPos, UINT16 usOldItem, UINT16 usNewItem )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 #ifdef ADB_TODO
 	SetBurstAndAutoFireMode(pSoldier, GetWeaponMode(&pSoldier->inv[uiInvPos]));
 #endif

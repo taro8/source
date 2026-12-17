@@ -2,6 +2,7 @@
 	#include "Items.h"
 	#include "Action Items.h"
 	#include "Handle Items.h"
+	#include "GltfSoldier.h"
 	#include "Overhead.h"
 	#include "Weapons.h"
 	#include "Points.h"
@@ -2108,6 +2109,7 @@ void HandleSoldierDefuseTripwire( SOLDIERTYPE *pSoldier, INT32 sGridNo, INT32 sI
 
 void SoldierHandleDropItem( SOLDIERTYPE *pSoldier )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	// LOOK IN PANDING DATA FOR ITEM TO DROP, AND LOCATION
 	if ( pSoldier->pTempObject != NULL )
 	{
@@ -2141,6 +2143,7 @@ void SoldierHandleDropItem( SOLDIERTYPE *pSoldier )
 
 void HandleSoldierThrowItem( SOLDIERTYPE *pSoldier, INT32 sGridNo )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	// Determine what to do
 	UINT8 ubDirection;
 
@@ -2735,6 +2738,7 @@ void SoldierGetItemFromWorld( SOLDIERTYPE *pSoldier, INT32 iItemIndex, INT32 sGr
 
 void HandleSoldierPickupItem( SOLDIERTYPE *pSoldier, INT32 iItemIndex, INT32 sGridNo, INT8 bZLevel )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	ITEM_POOL		*pItemPool;
 	UINT16				usNum;
 
@@ -4868,6 +4872,7 @@ BOOLEAN VerifyGiveItem( SOLDIERTYPE *pSoldier, SOLDIERTYPE **ppTargetSoldier )
 
 void SoldierGiveItemFromAnimation( SOLDIERTYPE *pSoldier )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	SOLDIERTYPE *pTSoldier;
 	INT8				bInvPos;
 	UINT8				ubProfile;
@@ -7493,6 +7498,7 @@ BOOLEAN BuildFortification( INT32 sGridNo, SOLDIERTYPE *pSoldier, OBJECTTYPE *pO
 		{
 			UINT16 usItem = pObj->usItem;
 
+			NotifyGltfEquipmentChanged(pSoldier);
 			// Erase 'material' item from our hand - we 'use' it to build the structure
 			DeleteObj( &(pSoldier->inv[HANDPOS]) );
 
@@ -9773,6 +9779,7 @@ void GetEquipmentTemplates()
 
 void ReadEquipmentTable( SOLDIERTYPE* pSoldier, std::string name )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	// make sure the merc is actually in this sector
 	if ( pSoldier )
 	{

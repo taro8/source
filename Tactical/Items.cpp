@@ -1,4 +1,5 @@
 	#include "Items.h"
+	#include "GltfSoldier.h"
 	#include "Action Items.h"
 	#include "Weapons.h"
 	#include "Soldier Control.h"
@@ -3229,6 +3230,7 @@ void SwapObjs( OBJECTTYPE * pObj1, OBJECTTYPE * pObj2 )
 //but never handles the effects of that swap!
 void SwapObjs(SOLDIERTYPE* pSoldier, int leftSlot, int rightSlot, BOOLEAN fPermanent)
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	SwapObjs(&pSoldier->inv[ leftSlot ], &pSoldier->inv[ rightSlot ]);
 
 	if ( fPermanent && !ARMED_VEHICLE( pSoldier ) && !ENEMYROBOT( pSoldier ) )//dnl ch64 290813 for current tank don't go further as it lead to invalid animation
@@ -3241,6 +3243,7 @@ void SwapObjs(SOLDIERTYPE* pSoldier, int leftSlot, int rightSlot, BOOLEAN fPerma
 
 void SwapObjs(SOLDIERTYPE* pSoldier, int slot, OBJECTTYPE* pObject, BOOLEAN fPermanent)
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	SwapObjs(&pSoldier->inv[ slot ], pObject);
 
 	if (fPermanent)
@@ -3358,6 +3361,7 @@ BOOLEAN PlaceObjectAtObjectIndex( OBJECTTYPE * pSourceObj, OBJECTTYPE * pTargetO
 
 BOOLEAN ReloadGun( SOLDIERTYPE * pSoldier, OBJECTTYPE * pGun, OBJECTTYPE * pAmmo, UINT32 subObject )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	UINT16			ubBulletsToMove;
 	INT16			bAPs;
 	UINT16			usReloadSound;
@@ -4205,6 +4209,7 @@ void PerformAttachmentComboMerge( OBJECTTYPE * pObj, INT8 bAttachmentComboMerge 
 
 BOOLEAN OBJECTTYPE::AttachObjectOAS( SOLDIERTYPE * pSoldier, OBJECTTYPE * pAttachment, BOOLEAN playSound, UINT8 subObject )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	//CHRISL: This makes it impossible to add attachments to objects in a stack.  Let's remove this and make this possible.
 	//if ( this->ubNumberOfObjects > 1 )
 	//{
@@ -4834,6 +4839,7 @@ BOOLEAN OBJECTTYPE::AttachObject( SOLDIERTYPE * pSoldier, OBJECTTYPE * pAttachme
 //WarmSteel - if uiItemPos is -1, we're not checking for a specific slot, but scrolling through them all. TODO comment the rest
 BOOLEAN OBJECTTYPE::AttachObjectNAS( SOLDIERTYPE * pSoldier, OBJECTTYPE * pAttachment, BOOLEAN playSound, UINT8 subObject, INT32 iItemPos, BOOLEAN fRemoveProhibited, std::vector<UINT16> usAttachmentSlotIndexVector )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	if (pAttachment->exists() == false) {
 		return FALSE;
 	}
@@ -6730,6 +6736,7 @@ BOOLEAN PlaceObject( SOLDIERTYPE * pSoldier, INT8 bPos, OBJECTTYPE * pObj, BOOLE
 
 BOOLEAN PlaceObject( SOLDIERTYPE * pSoldier, INT8 bPos, OBJECTTYPE * pObj )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	// returns object to have in hand after placement... same as original in the
 	// case of error
 
@@ -7454,6 +7461,7 @@ BOOLEAN AutoPlaceObjectToWorld(SOLDIERTYPE * pSoldier, OBJECTTYPE * pObj, INT8 b
 // CHRISL: Function needed for LBENODE
 BOOLEAN AutoPlaceObject( SOLDIERTYPE * pSoldier, OBJECTTYPE * pObj, BOOLEAN fNewItem, INT8 bExcludeSlot, BOOLEAN fStackOrSingleSlot )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	INVTYPE	* pItem;
 	UINT32			packCombo, backCombo;
 
@@ -8681,6 +8689,7 @@ BOOLEAN ArmBomb( OBJECTTYPE * pObj, INT8 bSetting )
 // pAttachment will be filled with garbage data, pass a new OBJECTTYPE as pNewObj to get the removed attachment or pass NULL to indicate the attachment is to be deleted
 BOOLEAN OBJECTTYPE::RemoveAttachment( OBJECTTYPE * pAttachment, OBJECTTYPE * pNewObj, UINT8 subObject, SOLDIERTYPE * pSoldier, BOOLEAN fForceInseperable, BOOLEAN fRemoveProhibited )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	BOOLEAN		objDeleted = FALSE;
 	std::vector<UINT16> usAttachmentSlotIndexVector;
 	std::vector<UINT16> usRemAttachmentSlotIndexVector;
@@ -9059,6 +9068,7 @@ BOOLEAN ObjectExistsInSoldierProfile( UINT8 ubProfile, UINT16 usItem )
 
 void RemoveInvObject( SOLDIERTYPE *pSoldier, UINT16 usItem )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	INT8 bInvPos;
 
 	// find object
@@ -9448,6 +9458,7 @@ INT8 IsMedicalKitItem( OBJECTTYPE *pObject )
 
 void SwapHandItems( SOLDIERTYPE * pSoldier )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	BOOLEAN		fOk;
 
 	CHECKV( pSoldier );
@@ -9512,6 +9523,7 @@ void SwapHandItems( SOLDIERTYPE * pSoldier )
 
 void SwapOutHandItem( SOLDIERTYPE * pSoldier )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	BOOLEAN			fOk;
 
 	CHECKV( pSoldier );
@@ -14899,6 +14911,7 @@ extern void HandleSight(SOLDIERTYPE *pSoldier, UINT8 ubSightFlags);
 
 BOOLEAN OBJECTTYPE::TransformObject( SOLDIERTYPE * pSoldier, UINT8 ubStatusIndex, TransformInfoStruct * Transform, OBJECTTYPE *pParent )
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	// The argument "Transform" is a pointer to an entry in the Transformation Data array. By looking at the pointer we
 	// can determine all the data we need. Therefore, this pointer must not be null!
 	AssertMsg( Transform != NULL, String( "OBJECTTYPE::TransformObject attempt with invalid Transformation data." ) );

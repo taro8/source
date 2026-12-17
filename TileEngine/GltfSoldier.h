@@ -5,6 +5,8 @@
 class SOLDIERTYPE;
 
 void RestartGltfFireAnimation(UINT16 slot);
+// Game-thread inventory mutations. A null owner invalidates all appearances.
+void NotifyGltfEquipmentChanged(const SOLDIERTYPE* soldier);
 void NotifyGltfShot(UINT16 slot, UINT32 owner);
 
 void PreloadGltfMovement(const char* source);

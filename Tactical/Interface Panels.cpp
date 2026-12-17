@@ -1,5 +1,6 @@
 	#include <stdio.h>
 	#include "sgp.h"
+	#include "GltfSoldier.h"
 	#include "himage.h"
 	#include "vobject.h"
 	#include "sysutil.h"
@@ -4120,6 +4121,7 @@ BOOLEAN  ChangeZipperStatus(SOLDIERTYPE *pSoldier, BOOLEAN newStatus)
 // CHRISL: Function to adjust droppack packpack button status
 BOOLEAN ChangeDropPackStatus(SOLDIERTYPE *pSoldier, BOOLEAN newStatus)
 {
+	NotifyGltfEquipmentChanged(pSoldier);
 	INT16	sAPCost = APBPConstants[AP_BACK_PACK];
 	INT32	iBPCost = APBPConstants[BP_BACK_PACK];
 	INT32	worldKey=1, iRange=0;
