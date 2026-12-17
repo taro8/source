@@ -97,7 +97,7 @@ Most implementation lives in [TileEngine/GltfSoldier.cpp](TileEngine/GltfSoldier
 | [Tactical/Animation Control.cpp](Tactical/Animation%20Control.cpp) | `DetermineSoldierAnimationSurface` resolves the actual surface. Inspect item substitutions, water, stance, body and direction here. |
 | [TileEngine/renderworld.cpp](TileEngine/renderworld.cpp) | Calls `DrawGltfSoldier` for eligible visible dynamic mercs, including supported multi-tile draws. A false result leaves the existing Logical Body Types or STI path available. |
 | [Soldier Control](Tactical/Soldier%20Control.cpp) and [Soldier Ani](Tactical/Soldier%20Ani.cpp) | Restart firing visuals on ANIM_FIRE and notify the renderer of individual shot events. See section 5. |
-| [TileEngine/GltfGpu.inl](TileEngine/GltfGpu.inl) and [GltfSpriteShader.inl](TileEngine/GltfSpriteShader.inl) | Offscreen D3D11 resources, instancing, shaders, readback and GPU failure handling. Included by the renderer. |
+| [TileEngine/GltfGpu.inl](TileEngine/GltfGpu.inl) and [GltfSpriteShader.hlsl](TileEngine/GltfSpriteShader.hlsl) | Offscreen D3D11 resources, instancing, shaders, readback and GPU failure handling. The GltfShaders target uses Windows SDK FXC to regenerate six embedded headers when the HLSL changes. Set JA2_FXC to the compiler path if detection fails. |
 
 ### From a request to a pixel
 

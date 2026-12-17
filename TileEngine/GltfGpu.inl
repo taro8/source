@@ -1,5 +1,12 @@
 // Included inside GltfSoldier.cpp's private namespace. The device never owns
 // a window or swap chain. The mutex protects the shared immediate context.
+#include "GltfVS.h"
+#include "GltfPS.h"
+#include "GltfDepthPS.h"
+#include "GltfSkinCS.h"
+#include "GltfBoundsCS.h"
+#include "GltfPackCS.h"
+
 class GltfGpu
 {
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
@@ -18,7 +25,7 @@ class GltfGpu
     struct Vertex { XMFLOAT3 pos, normal; XMFLOAT4 color; XMFLOAT2 uv; };
     static_assert(sizeof(Vertex) == 48 && sizeof(Part) == 32 && sizeof(Scene) == 18016);
 
-    // Keep graphics imports optional even on systems without the shader compiler.
+    // Keep D3D11 optional for software-only systems.
     struct Library
     {
         HMODULE handle;
@@ -166,39 +173,19 @@ class GltfGpu
                      &device, nullptr, &context));
         // Optional DXGI 1.2 notification. Older runtimes use nonblocking Map.
         device.As(&completionDevice);
-        Library compiler(L"d3dcompiler_47.dll");
-        const auto compile = compiler.Get<decltype(&D3DCompile)>("D3DCompile");
-        static constexpr char shader[] =
-#include "GltfSpriteShader.inl"
-        ;
-        const auto build = [&](const char* entry, const char* profile) {
-            Ptr<ID3DBlob> code, errors;
-            const char* mode = std::strcmp(entry, "SkinCS") == 0 ? "SKIN_COMPUTE" : "POST_COMPUTE";
-            const D3D_SHADER_MACRO options[] = {{mode, "1"}, {nullptr, nullptr}};
-            const auto hr = compile(shader, sizeof(shader)-1, "GltfSprite",
-                                    profile[0] == 'c' ? options : nullptr, nullptr, entry,
-                                    profile, D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
-            if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
-            Check(hr);
-            return code;
-        };
-        auto code = build("VS", "vs_5_0");
-        Check(device->CreateVertexShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &vs));
+        Check(device->CreateVertexShader(GltfVS, sizeof(GltfVS), nullptr, &vs));
         const D3D11_INPUT_ELEMENT_DESC elements[] = {
             {"POSITION",0,DXGI_FORMAT_R32G32B32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"NORMAL",0,DXGI_FORMAT_R32G32B32_FLOAT,0,12,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,24,D3D11_INPUT_PER_VERTEX_DATA,0},
             {"TEXCOORD",0,DXGI_FORMAT_R32G32_FLOAT,0,40,D3D11_INPUT_PER_VERTEX_DATA,0}
         };
-        Check(device->CreateInputLayout(elements, 4, code->GetBufferPointer(), code->GetBufferSize(), &layout));
-        code = build("PS", "ps_5_0");
-        Check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps));
-        code = build("DepthPS", "ps_5_0");
-        Check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &depthPS));
+        Check(device->CreateInputLayout(elements, 4, GltfVS, sizeof(GltfVS), &layout));
+        Check(device->CreatePixelShader(GltfPS, sizeof(GltfPS), nullptr, &ps));
+        Check(device->CreatePixelShader(GltfDepthPS, sizeof(GltfDepthPS), nullptr, &depthPS));
         try
         {
-            code = build("SkinCS", "cs_5_0");
-            Check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &skinCS));
+            Check(device->CreateComputeShader(GltfSkinCS, sizeof(GltfSkinCS), nullptr, &skinCS));
         }
         catch (HRESULT) { skinCS.Reset(); }
         D3D11_RASTERIZER_DESC rs{};
@@ -246,10 +233,8 @@ class GltfGpu
         // compute is unavailable or the user disables GPU post-processing.
         try
         {
-            code = build("BoundsCS", "cs_5_0");
-            Check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &boundsCS));
-            code = build("PackCS", "cs_5_0");
-            Check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &packCS));
+            Check(device->CreateComputeShader(GltfBoundsCS, sizeof(GltfBoundsCS), nullptr, &boundsCS));
+            Check(device->CreateComputeShader(GltfPackCS, sizeof(GltfPackCS), nullptr, &packCS));
             Check(device->CreateShaderResourceView(output.Get(), nullptr, &sheetView));
             auto packet = desc;
             packet.Width = imageSize * maxCells;
@@ -1182,7 +1167,18 @@ public:
                 timing.meshUploads += frame.parts.size();
                 timing.meshBytes += nv*(skinned ? sizeof(SkinVertex) : sizeof(Vertex)) + ni*sizeof(UINT);
             };
-            const bool cache = skinned && nv*sizeof(SkinVertex) + ni*sizeof(UINT) <= cfg.gpuMeshBytes;
+            // Posed vertices are distinct, but repeated poses usually reference
+            // the same immutable mesh buffers. Charge each upload ID only once.
+            size_t meshBytesNeeded = nv*sizeof(SkinVertex) + ni*sizeof(UINT);
+            if (multi && meshBytesNeeded > cfg.gpuMeshBytes)
+            {
+                std::set<uint64_t> seen;
+                meshBytesNeeded = 0;
+                for (const auto* part : frame.parts)
+                    if (seen.insert(part->uploadId).second)
+                        meshBytesNeeded += part->positions.size()*sizeof(SkinVertex) + part->indices.size()*sizeof(UINT);
+            }
+            const bool cache = skinned && meshBytesNeeded <= cfg.gpuMeshBytes;
             if (multi && !cache) return false;
             if (!cache) stream();
 
@@ -1198,7 +1194,7 @@ public:
             if (skinned && !skinCS) return false;
             Uploads pins;
             if (!PrepareTextures(frame, lock, pins)) return false;
-            if (cache && (nv*sizeof(SkinVertex) + ni*sizeof(UINT) > meshLimit ||
+            if (cache && (meshBytesNeeded > meshLimit ||
                           !ResolveMeshes(frame, (std::min)(cfg.gpuMeshBytes, meshLimit), resident, timing)))
             {
                 if (multi) return false;

@@ -1,6 +1,5 @@
-// Compiled once on first use. Up to 64 horizontal cells, one per requested view.
+// CMake regenerates all six FXC headers when this file changes. Up to 64 horizontal cells, one per requested view.
 // The second row of the color target stores independent ground coverage.
-R"hlsl(
 cbuffer Scene : register(b0) {
     row_major float4x4 view[8];
     row_major float4x4 sun[8];
@@ -353,4 +352,3 @@ void PackCS(uint3 id : SV_DispatchThreadID) {
     }
 }
 #endif
-)hlsl"

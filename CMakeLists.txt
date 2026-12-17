@@ -277,6 +277,8 @@ foreach(app IN LISTS ApplicationTargets)
   # for SGP only
   target_link_libraries(${app}_sgp PRIVATE "ddraw.lib" "${PROJECT_SOURCE_DIR}/fmodvc.lib")
   target_link_libraries(${app}_sgp PRIVATE libpng)
+  add_dependencies(${app}_TileEngine GltfShaders)
+  target_include_directories(${app}_TileEngine PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/TileEngine")
   target_link_libraries(${app}_TileEngine PRIVATE windowscodecs)
   target_compile_definitions(${app}_sgp PRIVATE ${compilationFlags} ${debugFlags} NO_ZLIB_COMPRESSION)
 endforeach()
