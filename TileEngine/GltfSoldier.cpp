@@ -21,6 +21,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <sstream>
 #include <unordered_map>
@@ -95,6 +96,7 @@ struct Texture
     UINT width = 0;
     UINT height = 0;
     std::vector<Texel> pixels;
+    bool preserve = false, scaled = false;
 
     const Texel& Sample(float u, float v, const cgltf_sampler* sampler) const
     {
@@ -119,7 +121,7 @@ struct Texture
     }
 };
 
-Texture DecodeTexture(const BYTE* encoded, size_t size)
+Texture DecodeTexture(const BYTE* encoded, size_t size, UINT limit, size_t available, bool preserve)
 {
     if (!encoded || !size || size > maxFileSize)
         return {};
@@ -158,8 +160,36 @@ Texture DecodeTexture(const BYTE* encoded, size_t size)
                                 nullptr, 0, WICBitmapPaletteTypeCustom)))
         return {};
 
+    texture.preserve = preserve;
+    const UINT longest = (std::max)(texture.width, texture.height);
+    UINT target = preserve ? longest : (std::min)(limit, longest);
+    ComPtr<IWICBitmapScaler> scaler;
+    IWICBitmapSource* source = rgba.Get();
+    // Bound the retained buffer before allocating it. Published images stay
+    // immutable because prepared geometry and worker snapshots refer to them.
+    for (;;)
+    {
+        const UINT w = (std::max)(1u, (texture.width * target + longest/2) / longest);
+        const UINT h = (std::max)(1u, (texture.height * target + longest/2) / longest);
+        if (size_t(w)*h*sizeof(Texel) <= available)
+        {
+            if (target < longest)
+            {
+                if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+                    FAILED(scaler->Initialize(source, w, h, WICBitmapInterpolationModeFant)))
+                    return {};
+                source = scaler.Get();
+                texture.scaled = true;
+                texture.width = w;
+                texture.height = h;
+            }
+            break;
+        }
+        if (preserve || target <= 32) return {};
+        target /= 2;
+    }
     texture.pixels.resize(texture.width * texture.height);
-    if (FAILED(rgba->CopyPixels(nullptr, texture.width * sizeof(Texel),
+    if (FAILED(source->CopyPixels(nullptr, texture.width * sizeof(Texel),
                                 static_cast<UINT>(texture.pixels.size() * sizeof(Texel)),
                                 reinterpret_cast<BYTE*>(texture.pixels.data()))))
         return {};
@@ -994,6 +1024,7 @@ struct EquipmentFilters
 
 struct MeshXml
 {
+    std::set<std::string> preserved;
     std::unordered_map<std::string, std::string> meshes;
     std::unordered_map<unsigned, std::string> bodies;
     std::unordered_map<std::string, std::string> materialTextures;
@@ -1057,7 +1088,11 @@ struct MeshXml
             const char* material = attribute("material");
             const char* file = attribute("file");
             if (*material && *file)
+            {
                 table.materialTextures[material] = file;
+                if (!_stricmp(attribute("preserve"), "true"))
+                    table.preserved.insert(file);
+            }
         }
         else if (std::strcmp(name, "Body") == 0)
         {
@@ -1212,7 +1247,7 @@ struct MeshXml
 };
 
 void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::vector<Gear>& equipment, Families& families,
-                      std::unordered_map<std::string, std::string>& materialTextures, EquipmentFilters& filters)
+                      std::unordered_map<std::string, std::string>& materialTextures, EquipmentFilters& filters, std::set<std::string>& preserved)
 {
     MeshXml table;
     if (!ReadMappingXml("TableData\\CharacterModels.xml", table, MeshXml::Text))
@@ -1234,6 +1269,7 @@ void LoadMeshMappings(std::unordered_map<unsigned, std::string>& bodies, std::ve
     filters.Compile(families, table.meshes);
     bodies = std::move(table.bodyFiles);
     materialTextures = std::move(table.materialTextures);
+    preserved = std::move(table.preserved);
     for (const auto& entry : table.bodies)
         if (const auto mesh = table.meshes.find(entry.second); mesh != table.meshes.end())
             bodies[entry.first] = mesh->second;
@@ -1344,6 +1380,9 @@ struct RenderSettings
     bool backgroundMovement = true;
     bool asyncRendering = true;
     unsigned gpuPoseLimit = 4;
+    size_t gpuTextureBytes = 128u << 20, cpuTextureBytes = 128u << 20;
+    UINT textureLimit = 512;
+    bool mipmaps = true, linearTextures = true;
     size_t gpuMeshBytes = 32 * 1024 * 1024;
     bool useGpu = true, gpuSkinning = true, gpuPost = true;
     struct Priorities
@@ -1470,6 +1509,11 @@ struct RenderSettings
         }
         gpuPost = flag("Rendering Backend", "GPU_POST_PROCESSING", true);
         gpuPoseLimit = read("Rendering Backend", "GPU_POSES_PER_BATCH", 4, 1, 8);
+        textureLimit = read("Texture Management", "MAX_TEXTURE_RESOLUTION", 512, 32, 4096);
+        cpuTextureBytes = size_t(read("Texture Management", "CPU_TEXTURE_CACHE_MB", 128, 1, 512)) << 20;
+        gpuTextureBytes = size_t(read("Texture Management", "GPU_TEXTURE_CACHE_MB", 128, 1, 512)) << 20;
+        mipmaps = flag("Texture Management", "GENERATE_MIPMAPS", true);
+        linearTextures = flag("Texture Management", "LINEAR_FILTERING", true);
         gpuMeshBytes = size_t(read("Rendering Backend", "GPU_MESH_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
         gpuSkinning = flag("Rendering Backend", "GPU_SKINNING", true);
         readbackSlots = read("Performance", "GPU_READBACK_SLOTS", 2, 0, 4);
@@ -1649,6 +1693,9 @@ struct SettingsWatch
             if (!valid || !std::includes(candidate.scalarKeys.begin(), candidate.scalarKeys.end(),
                                          current.scalarKeys.begin(), current.scalarKeys.end()))
                 return false;
+            // Decode policy and resident images have the same lifetime.
+            candidate.textureLimit = current.textureLimit;
+            candidate.cpuTextureBytes = current.cpuTextureBytes;
             current = std::move(candidate);
             return true;
         }
@@ -1684,7 +1731,12 @@ private:
     std::unordered_map<std::string, Entry> assets;
     std::unordered_map<std::string, Texture> shared;
     std::unordered_map<const cgltf_image*, const Texture*> textures;
-    std::unordered_map<const cgltf_image*, Texture> embedded;
+    // Keys point into immutable GLB buffers owned by assets. string_view
+    // compares bytes on hash collisions, including embedded NULs.
+    std::unordered_map<std::string_view, Texture> embedded;
+    std::set<std::string> preservedPaths;
+    size_t cpuUsed = 0, cpuLimit = 0, duplicates = 0, scaled = 0, failed = 0, decoded = 0;
+    UINT maxEdge = 512;
     std::list<Job> jobs;
     // Last member so destruction joins the task before releasing its inputs.
     std::future<void> task;
@@ -1698,14 +1750,27 @@ private:
         return key;
     }
 
+    void QueueDecode(Texture* texture, const std::string& path, std::string_view data, bool preserve)
+    {
+        jobs.push_back({path, [this, texture, data, preserve](std::vector<BYTE> bytes) {
+            const BYTE* input = data.empty() ? bytes.data() : reinterpret_cast<const BYTE*>(data.data());
+            *texture = DecodeTexture(input, data.empty() ? bytes.size() : data.size(),
+                                     maxEdge, cpuLimit - cpuUsed, preserve);
+        }, [this, texture] {
+            // PumpAssets joins the single decode task before publishing counters.
+            cpuUsed += texture->pixels.size()*sizeof(Texel);
+            scaled += texture->scaled;
+            if (texture->pixels.empty()) ++failed;
+            else ++decoded;
+        }});
+    }
+
     Texture* QueueTexture(const std::string& path)
     {
         auto entry = shared.try_emplace(PathKey(path));
         auto* texture = &entry.first->second;
         if (entry.second)
-            jobs.push_back({path, [texture](std::vector<BYTE> bytes) {
-                *texture = DecodeTexture(bytes.data(), bytes.size());
-            }, {}});
+            QueueDecode(texture, path, {}, preservedPaths.count(entry.first->first) != 0);
         return texture;
     }
 
@@ -1729,11 +1794,16 @@ private:
             const Texture* result = nullptr;
             if (const auto* view = image->buffer_view)
             {
-                auto* texture = &embedded[image];
-                jobs.push_back({{}, [texture, view](std::vector<BYTE>) {
-                    *texture = DecodeTexture(cgltf_buffer_view_data(view), view->size);
-                }, {}});
-                result = texture;
+                const auto* raw = cgltf_buffer_view_data(view);
+                if (raw && view->size && view->size <= maxFileSize)
+                {
+                    std::string_view data(reinterpret_cast<const char*>(raw), view->size);
+                    auto entry = embedded.try_emplace(data);
+                    auto* texture = &entry.first->second;
+                    if (entry.second) QueueDecode(texture, {}, data, false);
+                    else ++duplicates;
+                    result = texture;
+                }
             }
             else if (image->uri)
             {
@@ -1752,6 +1822,23 @@ private:
     }
 
 public:
+    void ConfigureTextures(const RenderSettings& cfg, const std::set<std::string>& paths)
+    {
+        cpuLimit = cfg.cpuTextureBytes;
+        maxEdge = cfg.textureLimit;
+        for (const auto& path : paths)
+        {
+            preservedPaths.insert(PathKey(path));
+            QueueTexture(path);
+        }
+    }
+
+    void ReportTextures(std::ostream& out) const
+    {
+        out << " texCpuKiB=" << cpuUsed/1024 << " texDecoded=" << decoded
+            << " texScaled=" << scaled << " texDuplicates=" << duplicates << " texFailed=" << failed;
+    }
+
     const cgltf_data* Load(const std::string& path)
     {
         auto inserted = assets.try_emplace(path);
@@ -1915,7 +2002,9 @@ struct Config : RenderSettings, ModelCache
                 watch.seen = SettingsWatch::Capture();
         }
         LoadAnimationMappings(clips, sets, overrides, yaw, directionStep, elevation);
-        LoadMeshMappings(bodies, equipment, families, materialTextures, filters);
+        std::set<std::string> preserved;
+        LoadMeshMappings(bodies, equipment, families, materialTextures, filters, preserved);
+        ConfigureTextures(*this, preserved);
         IndexEquipment();
     }
 
@@ -5243,6 +5332,7 @@ public:
     explicit FacingRenderer(Config& settings) : config(settings), cache(settings.spriteCacheBytes),
         preparation(std::make_shared<SharedPreparation>(settings))
     {
+        gpu.ResetMeshes(config.gpuMeshBytes, config);
         raster.UpdateOutline(config);
     }
 
@@ -5251,7 +5341,7 @@ public:
         if (!config.ReloadSettings())
             return false;
         ResetSector();
-        gpu.ResetMeshes(config.gpuMeshBytes);
+        gpu.ResetMeshes(config.gpuMeshBytes, config);
         cache.Reset(config.spriteCacheBytes);
         raster.UpdateOutline(config);
         return true;
@@ -5448,6 +5538,8 @@ public:
             << " active batches=" << std::count_if(workers.begin(), workers.end(),
                 [](const Worker& worker) { return worker.task.valid() && !worker.discard; });
         preparation->Report(log);
+        config.ReportTextures(log);
+        gpu.ReportTextures(log);
         log << '\n';
     }
 
@@ -5573,6 +5665,8 @@ public:
                 stats.sync.Print(out, "syncDemand");
                 out << " |";
                 preparation->Report(out);
+                config.ReportTextures(out);
+                gpu.ReportTextures(out);
                 out << '\n';
                 for (const auto& pair : characters)
                 {

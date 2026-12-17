@@ -33,7 +33,7 @@ class GltfGpu
             return function;
         }
     };
-    std::mutex guard;
+    mutable std::mutex guard;
     std::atomic<HRESULT> status{S_FALSE};
     std::unique_ptr<Library> runtime;
     Ptr<ID3D11Device> device;
@@ -86,8 +86,18 @@ class GltfGpu
     std::unordered_map<uint64_t, MeshBuffers> meshes;
     uint64_t batchId = 0;
     size_t meshBytes = 0, meshLimit = SIZE_MAX;
-    std::unordered_map<const Texture*, Ptr<ID3D11ShaderResourceView>> textures;
-    size_t textureBytes = 0;
+    struct CachedTexture
+    {
+        Ptr<ID3D11ShaderResourceView> view;
+        size_t bytes;
+        std::list<const Texture*>::iterator age;
+    };
+    std::unordered_map<const Texture*, CachedTexture> textures;
+    std::list<const Texture*> ages;
+    size_t textureBytes = 0, textureLimit = 128u << 20;
+    uint64_t textureHits = 0, uploads = 0, uploadedBytes = 0, evicted = 0, mipUploads = 0;
+    bool generateMips = true;
+    Ptr<ID3D11SamplerState> samplers[2][3][3];
 
     static void Check(HRESULT hr) { if (FAILED(hr)) throw hr; }
 
@@ -293,31 +303,94 @@ class GltfGpu
         context->OMSetDepthStencilState(depthState.Get(), 0);
     }
 
+    static size_t Footprint(const Texture& tex, bool mip)
+    {
+        size_t bytes = 0;
+        UINT w = tex.width, h = tex.height;
+        for (;;)
+        {
+            bytes += size_t(w)*h*sizeof(Texel);
+            if (!mip || (w == 1 && h == 1)) return bytes;
+            w = (std::max)(1u, w/2);
+            h = (std::max)(1u, h/2);
+        }
+    }
+
+    void TrimTextures(size_t incoming)
+    {
+        while (!ages.empty() && textureBytes + incoming > textureLimit)
+        {
+            const auto victim = textures.find(ages.back());
+            textureBytes -= victim->second.bytes;
+            textures.erase(victim);
+            ages.pop_back();
+            ++evicted;
+        }
+    }
+
+    ID3D11SamplerState* Sampler(bool linear, UINT x, UINT y)
+    {
+        auto& state = samplers[linear][x][y];
+        if (!state)
+        {
+            constexpr D3D11_TEXTURE_ADDRESS_MODE modes[] = {
+                D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR};
+            D3D11_SAMPLER_DESC d{};
+            d.Filter = linear ? D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT : D3D11_FILTER_MIN_MAG_MIP_POINT;
+            d.AddressU = modes[x];
+            d.AddressV = modes[y];
+            d.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            d.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            d.MaxAnisotropy = 1;
+            d.MaxLOD = D3D11_FLOAT32_MAX;
+            Check(device->CreateSamplerState(&d, &state));
+        }
+        return state.Get();
+    }
+
     ID3D11ShaderResourceView* Material(const Texture* tex)
     {
         if (!tex) return nullptr;
         const auto it = textures.find(tex);
-        if (it != textures.end()) return it->second.Get();
+        if (it != textures.end())
+        {
+            ++textureHits;
+            ages.splice(ages.begin(), ages, it->second.age);
+            return it->second.view.Get();
+        }
+        const bool mip = generateMips && !tex->preserve && (tex->width > 1 || tex->height > 1);
+        const size_t bytes = Footprint(*tex, mip);
+        TrimTextures(bytes);
         D3D11_TEXTURE2D_DESC desc{};
         desc.Width = tex->width;
         desc.Height = tex->height;
-        desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+        desc.MipLevels = mip ? 0 : 1;
+        desc.ArraySize = desc.SampleDesc.Count = 1;
         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        desc.Usage = mip ? D3D11_USAGE_DEFAULT : D3D11_USAGE_IMMUTABLE;
         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (mip)
+        {
+            desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+        }
         D3D11_SUBRESOURCE_DATA data{tex->pixels.data(), tex->width*4, 0};
         Ptr<ID3D11Texture2D> image;
         Ptr<ID3D11ShaderResourceView> srv;
-        Check(device->CreateTexture2D(&desc, &data, &image));
+        Check(device->CreateTexture2D(&desc, mip ? nullptr : &data, &image));
         Check(device->CreateShaderResourceView(image.Get(), nullptr, &srv));
-        const size_t bytes = tex->pixels.size()*4;
-        if (textureBytes + bytes > 128u*1024*1024)
+        if (mip)
         {
-            textures.clear();
-            textureBytes = 0;
+            context->UpdateSubresource(image.Get(), 0, nullptr, data.pSysMem, data.SysMemPitch, 0);
+            context->GenerateMips(srv.Get());
+            ++mipUploads;
         }
+        ages.push_front(tex);
+        textures.emplace(tex, CachedTexture{srv, bytes, ages.begin()});
         textureBytes += bytes;
-        return textures.emplace(tex, std::move(srv)).first->second.Get();
+        uploadedBytes += tex->pixels.size()*sizeof(Texel);
+        ++uploads;
+        return srv.Get();
     }
 
     // Fit each light projection to the whole equipped pose, just as BuildSunDepth does.
@@ -699,7 +772,8 @@ class GltfGpu
                 const auto& part = *posedPart;
                 const UINT flags = (part.texture ? 1u : 0u) | (!part.normals.empty() ? 2u : 0u) |
                     (part.equipment && cfg.separateEquipment ? 4u : 0u) |
-                    (!part.colors.empty() ? 8u : 0u);
+                    (!part.colors.empty() ? 8u : 0u) |
+                    (part.texture && part.texture->preserve ? 16u : 0u);
                 const UINT cell = frame.cells.empty() ? 0 : frame.cells[primitive];
                 // Keep projection identical to a standalone view. Move the
                 // viewport once per pose to place it in the shared sheet.
@@ -713,6 +787,11 @@ class GltfGpu
                     part.sampler ? Wrap(part.sampler->wrap_t) : 0u, cell};
                 Upload(partBuffer.Get(), &params, sizeof(params));
                 auto* texture = Material(part.texture);
+                if (texture && !part.texture->preserve)
+                {
+                    auto* sampler = Sampler(cfg.linearTextures, params.wrapX, params.wrapY);
+                    context->PSSetSamplers(0, 1, &sampler);
+                }
                 context->PSSetShaderResources(0, 1, &texture);
                 if (!resident.empty())
                     context->IASetIndexBuffer(resident[primitive++]->indices.Get(), DXGI_FORMAT_R32_UINT, 0);
@@ -722,6 +801,8 @@ class GltfGpu
             }
         }
         context->OMSetRenderTargets(0, nullptr, nullptr);
+        ID3D11ShaderResourceView* unbound = nullptr;
+        context->PSSetShaderResources(0, 1, &unbound);
         EnsureStaging(staging, post != nullptr, count*(post ? imageSize : side));
         if (post) PackSheet(*post, count);
         const UINT rows = post ? packetRows : (ground ? 2*side : side);
@@ -838,13 +919,33 @@ public:
         return state == S_FALSE || (state == S_OK && skinCS.Get() != nullptr);
     }
 
-    void ResetMeshes(size_t limit)
+    void ReportTextures(std::ostream& out) const
+    {
+        // Never hold the submission lock during file I/O.
+        std::unique_lock<std::mutex> lock(guard);
+        const auto snapshot = std::make_tuple(textureBytes, textureHits, uploads, uploadedBytes, mipUploads, evicted);
+        lock.unlock();
+        const auto& [bytes, hits, count, transferred, generated, removals] = snapshot;
+        out << " texGpuKiB=" << bytes/1024 << " texHits=" << hits
+            << " texUploads=" << count << " texUploadKiB=" << transferred/1024
+            << " texMipUploads=" << generated << " texEvictions=" << removals;
+    }
+
+    void ResetMeshes(size_t limit, const RenderSettings& cfg)
     {
         std::lock_guard<std::mutex> lock(guard);
         meshes.clear();
         meshBytes = 0;
         // Pending workers may still submit using the previous INI budget.
         meshLimit = limit;
+        if (generateMips != cfg.mipmaps)
+        {
+            textureLimit = 0;
+            TrimTextures(0);
+            generateMips = cfg.mipmaps;
+        }
+        textureLimit = cfg.gpuTextureBytes;
+        TrimTextures(0);
         if (context) context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
     }
 
@@ -994,6 +1095,12 @@ public:
             timing.locked = timing.Now();
             if (!EnsureReady()) return false;
             if (skinned && !skinCS) return false;
+            // A single oversized resource falls back to software without
+            // disabling D3D for subsequent jobs or exceeding the cache limit.
+            for (const auto* part : frame.parts)
+                if (part->texture && part->texture->pixels.size()*sizeof(Texel) > textureLimit/2 &&
+                    Footprint(*part->texture, generateMips && !part->texture->preserve) > textureLimit)
+                    return false;
             if (cache && (nv*sizeof(SkinVertex) + ni*sizeof(UINT) > meshLimit ||
                           !ResolveMeshes(frame, (std::min)(cfg.gpuMeshBytes, meshLimit), resident, timing)))
             {

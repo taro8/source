@@ -22,9 +22,11 @@
     For a shared image, match the exact Blender material name in Texture below.
     Export materials and UVs with Images=None. JA2 uses UV map 0 for an
     untextured slot and falls back to the GLB texture or color if needed.
+    preserve="true" keeps the entire shared file at original resolution with
+    point sampling and no mipmaps. Preserved files count toward both budgets.
     Restart JA2 after edits.
   -->
-  <Texture material="gradient palette" file="ANIMS\Gltf\Textures\gradient palette.png" />
+  <Texture material="gradient palette" file="ANIMS\Gltf\Textures\gradient palette.png" preserve="true" />
   <Mesh id="regular-male" file="ANIMS\Gltf\Meshes\Photobooth_RGM.glb" />
 
   <Mesh id="big-backpack" file="ANIMS\Gltf\Meshes\equipment backpack big.glb" />

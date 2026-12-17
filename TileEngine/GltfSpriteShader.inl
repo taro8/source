@@ -16,6 +16,7 @@ cbuffer Part : register(b1) {
     float cutoff;
     uint wrapX, wrapY, firstCell;
 };
+SamplerState materialSampler : register(s0);
 Texture2D<float4> diffuse : register(t0);
 Texture2D<float> depths : register(t1);
 
@@ -165,13 +166,19 @@ float wrapCoord(float x, uint mode) {
     return mode == 1 ? saturate(x) : mode == 2 ? 1-abs(frac(x*0.5)*2-1) : frac(x);
 }
 float4 sampleColor(Output v) {
-    uint w,h;
-    diffuse.GetDimensions(w,h);
-    float2 uv = float2(wrapCoord(v.uv.x,wrapX),wrapCoord(v.uv.y,wrapY));
-    uint2 size = uint2(w,h);
-    float4 texel = diffuse.Load(int3(min((uint2)(uv*size),size-1),0));
-    clip(texel.a*v.color.a-cutoff);
-    return texel;
+    // Hardware derivatives use the original UVs, before repeat/mirror seams.
+    // Keep exact palette lookups and original alpha-test coverage in all passes.
+    float4 color = 0;
+    if ((flags & 16) || cutoff > 0) {
+        uint w,h;
+        diffuse.GetDimensions(w,h);
+        float2 uv = float2(wrapCoord(v.uv.x,wrapX),wrapCoord(v.uv.y,wrapY));
+        uint2 size = uint2(w,h);
+        color = diffuse.Load(int3(min((uint2)(uv*size),size-1),0));
+        clip(color.a*v.color.a-cutoff);
+    }
+    if (!(flags & 16)) color = diffuse.Sample(materialSampler,v.uv);
+    return color;
 }
 void DepthPS(Output v) {
     if (cutoff > 0) sampleColor(v);
