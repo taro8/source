@@ -4881,7 +4881,9 @@ struct JobTimes
 {
     using Clock = std::chrono::steady_clock;
     using Stamp = Clock::time_point;
-    Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, mapped{}, finished{};
+    Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, signaled{}, mapped{}, finished{};
+    unsigned eventProbes = 0, mapBusy = 0;
+    bool mapEarly = false;
     bool compact = false, expanded = false;
     bool eventWait = false, eventFallback = false, packed = false, oversized = false;
     size_t transferBytes = 0, meshHits = 0, meshUploads = 0, meshBytes = 0;
@@ -5041,6 +5043,8 @@ class FacingRenderer
         size_t poseRows = 0, poseViews = 0;
         size_t skinBatches = 0, packedViews = 0, oversized = 0, transferBytes = 0;
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
+        size_t eventProbes = 0, mapEarly = 0, mapBusy = 0;
+        Timing signalWait, afterSignal;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
         Timing visibleWait, predictionWait, launch, pose, gpuLock, submit, readback, finish, software, job, collect, sync;
     } stats;
@@ -5107,6 +5111,11 @@ class FacingRenderer
     };
     // Four preparation lanes plus up to four independent readback slots.
     // No thread waits for a slot. The scheduler only starts work that fits.
+    // Auto-reset wakeup only. Occupied() determines capacity, so coalesced
+    // or stale signals from a discarded generation cannot overbook lanes.
+    // Destroy the handle after every worker future has joined.
+    std::unique_ptr<void, GltfGpu::ReadbackSlot::CloseEvent> laneReady;
+    unsigned laneWakes = 0;
     std::array<Worker, 8> workers;
 
     unsigned ReadbackSlots() const
@@ -5242,6 +5251,7 @@ class FacingRenderer
             scratch->times.submitted = Clock::now();
         worker.yieldTurns.store(false);
         worker.pipeline.reading.store(false);
+        worker.pipeline.laneReady = loading && ReadbackSlots() ? laneReady.get() : nullptr;
         worker.task = std::async(std::launch::async,
             [this, scratch, shared = preparation, sources = std::move(sources), key = std::move(key), mask, posed, queueTurns, &worker,
              frame = std::move(frame)]() mutable {
@@ -5371,6 +5381,14 @@ class FacingRenderer
                 stats.submit.Add(t.locked, t.sent);
                 stats.eventWaits += t.eventWait;
                 stats.eventFallbacks += t.eventFallback;
+                stats.eventProbes += t.eventProbes;
+                stats.mapEarly += t.mapEarly;
+                stats.mapBusy += t.mapBusy;
+                if (t.signaled != JobTimes::Stamp{})
+                {
+                    stats.signalWait.Add(t.sent, t.signaled);
+                    stats.afterSignal.Add(t.signaled, t.mapped);
+                }
                 stats.readback.Add(t.sent, t.mapped);
                 stats.finish.Add(t.mapped, t.finished);
             }
@@ -5693,7 +5711,7 @@ public:
     void PrepareGpu()
     {
         gpuInitMs = 0;
-        reservedReadbacks = preloadOverlaps = 0;
+        reservedReadbacks = preloadOverlaps = laneWakes = 0;
         if (!config.useGpu || config.bodies.empty() || FAILED(gpu.Status()))
             return;
 
@@ -5704,6 +5722,8 @@ public:
         {
             if (config.asyncRendering && config.spriteCacheBytes)
             {
+                if (ReadbackSlots() && !laneReady)
+                    laneReady.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
                 const auto count = config.preloadBudget.count() ?
                     (std::max)(config.preloadWorkers, config.renderWorkers) : config.renderWorkers;
                 for (unsigned i = 0; i < count + ReadbackSlots(); ++i)
@@ -5762,7 +5782,7 @@ public:
             << " gpuSetupMs=" << gpuInitMs << " readbacksReady=" << reservedReadbacks
             << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
-            << " readbackSlots=" << ReadbackSlots() << " overlapStarts=" << preloadOverlaps
+            << " readbackSlots=" << ReadbackSlots() << " overlapStarts=" << preloadOverlaps << " laneWakes=" << laneWakes
             << " | player movement/action views=" << movementReady << "/" << movementExpected
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
             << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
@@ -5872,6 +5892,7 @@ public:
                     << " replacedVisible=" << stats.replaced << " replacedPrediction=" << stats.predictions
                     << " readbackSlots=" << ReadbackSlots() << " peakReadbacks=" << stats.peakReadbacks
                     << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
+                    << " eventProbes=" << stats.eventProbes << " mapEarly=" << stats.mapEarly << " mapBusy=" << stats.mapBusy
                     << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
                     << " lateStarts=" << stats.lateStarts
                     << " canvas128=" << stats.compactViews << " expanded256=" << stats.expandedViews
@@ -5892,6 +5913,8 @@ public:
                 stats.gpuLock.Print(out, "gpuLock");
                 stats.submit.Print(out, "gpuSubmit");
                 stats.readback.Print(out, "mapWait");
+                stats.signalWait.Print(out, "signalWait");
+                stats.afterSignal.Print(out, "afterSignal");
                 stats.finish.Print(out, "unpackFinish");
                 stats.software.Print(out, "cpuRender");
                 stats.job.Print(out, "worker");
@@ -6061,7 +6084,19 @@ public:
                 break;
             if (active)
             {
-                // Wake immediately on completion instead of losing a Windows timer tick.
+                // A copy in flight frees a preparation lane before its
+                // future completes. Only wait for submission while another
+                // job could actually use a spare readback slot.
+                const auto slots = ReadbackSlots();
+                const auto limit = loadingPlayer ? config.preloadWorkers : config.renderWorkers;
+                if (slots && laneReady && active >= limit && active < limit + slots &&
+                    (HasPreloadJobs() || !pending.empty()))
+                {
+                    const auto wake = WaitForSingleObject(laneReady.get(), 1);
+                    if (wake == WAIT_OBJECT_0) ++laneWakes;
+                    if (wake != WAIT_FAILED) continue;
+                }
+                // At capacity or draining the queue, wait for a worker.
                 for (auto& worker : workers)
                     if (worker.task.valid())
                     {

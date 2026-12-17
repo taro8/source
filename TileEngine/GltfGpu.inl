@@ -920,8 +920,10 @@ public:
     struct ReadbackSlot
     {
         std::atomic<bool> reading{false};
+        HANDLE laneReady = nullptr; // Borrowed from the preload scheduler.
         struct CloseEvent { void operator()(HANDLE event) const { CloseHandle(event); } };
         std::unique_ptr<void, CloseEvent> ready;
+        bool pending = false; // Worker-owned, an earlier Map beat the notification.
     };
 
 private:
@@ -929,42 +931,79 @@ private:
     // Only the worker owning this staging texture can map it or reuse its event.
     D3D11_MAPPED_SUBRESOURCE MapCopy(std::unique_lock<std::mutex>& lock, ID3D11Texture2D* staging,
                                      JobTimes& timing, ReadbackSlot* pipeline,
-                                     std::vector<Vertex>& vertices, std::vector<UINT>& indices)
+                                     std::vector<Vertex>& vertices, std::vector<UINT>& indices,
+                                     std::vector<SkinVertex>& skin, Uploads& pins)
     {
+        timing.signaled = {};
+        bool queued = false;
         if (pipeline && completionDevice)
         {
             auto& ready = pipeline->ready;
-            if (!ready) ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
-            if (ready && FAILED(completionDevice->EnqueueSetEvent(ready.get())))
+            // A successful early Map may precede the event. Consume a late
+            // signal or retire its handle before it can wake the next copy.
+            if (pipeline->pending && WaitForSingleObject(ready.get(), 0) != WAIT_OBJECT_0)
                 ready.reset();
+            pipeline->pending = false;
+            if (!ready) ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            queued = ready && SUCCEEDED(completionDevice->EnqueueSetEvent(ready.get()));
+            if (!queued) ready.reset();
         }
-        context->Flush();
+        // EnqueueSetEvent already flushes the immediate context.
+        if (!queued) context->Flush();
         timing.sent = timing.Now();
         if (pipeline) pipeline->reading.store(true);
         lock.unlock();
+        if (pipeline && pipeline->laneReady) SetEvent(pipeline->laneReady);
+        // Release streamed mesh buffers and decoded texture leases while the
+        // copy runs. Destruction can free several MiB on the last reference.
+        pins.clear();
+        std::vector<SkinVertex>().swap(skin);
         std::vector<Vertex>().swap(vertices);
         std::vector<UINT>().swap(indices);
-        if (pipeline && pipeline->ready)
-        {
-            timing.eventWait = true;
-            // Do not reuse a delayed signal for the next copy. Map remains
-            // authoritative even if notification is missing or unsupported.
-            if (WaitForSingleObject(pipeline->ready.get(), 4) != WAIT_OBJECT_0)
-            {
-                timing.eventFallback = true;
-                pipeline->ready.reset();
-            }
-        }
+
         D3D11_MAPPED_SUBRESOURCE map{};
-        for (;;)
-        {
-            lock.lock();
+        const auto probe = [&](bool opportunistic) {
+            if (opportunistic)
+            {
+                if (!lock.try_lock()) return false;
+            }
+            else lock.lock();
             const auto hr = context->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
             lock.unlock();
-            if (hr != DXGI_ERROR_WAS_STILL_DRAWING) { Check(hr); break; }
-            SwitchToThread();
+            if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
+            {
+                ++timing.mapBusy;
+                return false;
+            }
+            Check(hr);
+            timing.mapped = timing.Now();
+            return true;
+        };
+        if (queued)
+        {
+            pipeline->pending = true;
+            timing.eventWait = true;
+            auto signal = WaitForSingleObject(pipeline->ready.get(), 1);
+            if (signal == WAIT_TIMEOUT)
+            {
+                ++timing.eventProbes;
+                if (probe(true))
+                {
+                    timing.mapEarly = true;
+                    return map;
+                }
+                signal = WaitForSingleObject(pipeline->ready.get(), 3);
+            }
+            pipeline->pending = signal != WAIT_OBJECT_0;
+            timing.eventFallback |= pipeline->pending;
+            if (!pipeline->pending) timing.signaled = timing.Now();
         }
-        timing.mapped = timing.Now();
+        // No notification support, timeout or a signal ahead of Map readiness.
+        for (unsigned retries = 0; !probe(false); ++retries)
+        {
+            if (retries < 32) SwitchToThread();
+            else Sleep(0);
+        }
         return map;
     }
 
@@ -1178,8 +1217,7 @@ public:
             const UINT rows = post ? packetRows : (ground ? 2*side : side);
             timing.transferBytes += (count*(post ? imageSize : side)*rows + UINT(checkOverflow))*sizeof(UINT);
             Submit(scene, cfg, frame, resident, vertices, skin, indices, shadows, ground, staging, post ? &*post : nullptr, pins);
-            pins.clear();
-            const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices);
+            const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices, skin, pins);
             const bool clipped = checkOverflow && *reinterpret_cast<const UINT*>(
                 static_cast<const BYTE*>(map.pData) + rows*map.RowPitch) != 0;
             try
