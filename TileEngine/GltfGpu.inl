@@ -908,6 +908,21 @@ public:
         HANDLE laneReady = nullptr; // Borrowed from the preload scheduler.
         struct CloseEvent { void operator()(HANDLE event) const { CloseHandle(event); } };
         std::unique_ptr<void, CloseEvent> ready;
+        // Worker-owned estimates survive slot reuse, including during preload.
+        struct Watchdog
+        {
+            double ms;
+            DWORD Timeout() const { return static_cast<DWORD>(ms + 0.5); }
+
+            void Observe(double elapsedMs)
+            {
+                // Leave headroom for jitter. Respond faster to growing queues
+                // than to a single unusually quick notification.
+                const double target = (std::clamp)(1.5 * elapsedMs + 1.0, 3.0, 16.0);
+                ms += (target - ms) * (target > ms ? 0.5 : 0.125);
+            }
+        };
+        Watchdog singlePose{4.0}, multiPose{8.0};
         bool pending = false; // Worker-owned, an earlier Map beat the notification.
     };
 
@@ -917,7 +932,7 @@ private:
     D3D11_MAPPED_SUBRESOURCE MapCopy(std::unique_lock<std::mutex>& lock, ID3D11Texture2D* staging,
                                      JobTimes& timing, ReadbackSlot* pipeline,
                                      std::vector<Vertex>& vertices, std::vector<UINT>& indices,
-                                     std::vector<SkinVertex>& skin, Uploads& pins)
+                                     std::vector<SkinVertex>& skin, Uploads& pins, bool multi)
     {
         timing.signaled = {};
         bool queued = false;
@@ -964,16 +979,21 @@ private:
         {
             pipeline->pending = true;
             timing.eventWait = true;
-            // A long sheet can take several frames. Keep the notification
-            // armed instead of switching to continuous Map calls at 4 ms.
-            // Check periodically for a lost signal or device removal.
+            auto& watchdog = multi ? pipeline->multiPose : pipeline->singlePose;
+            DWORD timeout = watchdog.Timeout();
+            timing.watchdogMs += timeout;
+            ++timing.watchdogStarts;
+            // Measure only the remaining wait, independently of optional logging.
+            using Clock = std::chrono::steady_clock;
+            const auto start = Clock::now();
             for (;;)
             {
-                const auto signal = WaitForSingleObject(pipeline->ready.get(), 8);
+                const auto signal = WaitForSingleObject(pipeline->ready.get(), timeout);
                 if (signal == WAIT_OBJECT_0)
                 {
                     pipeline->pending = false;
                     timing.signaled = timing.Now();
+                    watchdog.Observe(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
                     break;
                 }
                 if (signal != WAIT_TIMEOUT)
@@ -987,6 +1007,9 @@ private:
                     timing.mapEarly = true;
                     return map;
                 }
+                // Keep the event armed. Back off within this copy only, since
+                // a missing notification gives no reliable completion time.
+                timeout = (std::min)(timeout * 2, 16UL);
             }
         }
         // A notification can beat Map readiness by a few microseconds.
@@ -1237,7 +1260,7 @@ public:
             const UINT rows = post ? packetRows : (ground ? 2*side : side);
             timing.transferBytes += (count*(post ? imageSize : side)*rows + UINT(checkOverflow))*sizeof(UINT);
             Submit(scene, cfg, frame, resident, vertices, skin, indices, shadows, ground, staging, post ? &*post : nullptr, pins);
-            const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices, skin, pins);
+            const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices, skin, pins, multi);
             const bool clipped = checkOverflow && *reinterpret_cast<const UINT*>(
                 static_cast<const BYTE*>(map.pData) + rows*map.RowPitch) != 0;
             try

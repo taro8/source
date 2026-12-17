@@ -1502,7 +1502,7 @@ struct RenderSettings
     bool renderAllDirections = true;
     bool backgroundMovement = true;
     bool asyncRendering = true;
-    unsigned gpuPoseLimit = 4;
+    unsigned gpuPoseLimit = 4, heavyBatchLimit = 1;
     size_t gpuTextureBytes = 128u << 20, cpuTextureBytes = 16u << 20;
     size_t softwareTextureBytes = 128u << 20;
     UINT textureLimit = 512;
@@ -1635,6 +1635,7 @@ struct RenderSettings
             valid = false;
         }
         gpuPost = flag("Rendering Backend", "GPU_POST_PROCESSING", true);
+        heavyBatchLimit = read("Rendering Backend", "GPU_HEAVY_BACKGROUND_BATCHES", 1, 0, 8);
         gpuPoseLimit = read("Rendering Backend", "GPU_POSES_PER_BATCH", 4, 1, 8);
         textureLimit = read("Texture Management", "MAX_TEXTURE_RESOLUTION", 512, 32, 4096);
         cpuTextureBytes = size_t(read("Texture Management", "CPU_TEXTURE_CACHE_MB", 16, 1, 512)) << 20;
@@ -4936,6 +4937,7 @@ struct JobTimes
     using Clock = std::chrono::steady_clock;
     using Stamp = Clock::time_point;
     Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, signaled{}, mapped{}, finished{};
+    unsigned watchdogMs = 0, watchdogStarts = 0;
     unsigned eventProbes = 0, mapBusy = 0, mapParks = 0;
     bool mapEarly = false;
     bool compact = false, expanded = false;
@@ -5099,9 +5101,11 @@ class FacingRenderer
         size_t meshHits = 0, meshUploads = 0;
         uint64_t meshBytes = 0;
         size_t poseRows = 0, poseViews = 0;
+        size_t heavyPeak = 0, heavyDeferrals = 0;
         size_t cycleSheets = 0, cyclePoses = 0, cycleSplits = 0;
         size_t skinBatches = 0, packedViews = 0, oversized = 0, transferBytes = 0;
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
+        size_t watchdogMs = 0, watchdogStarts = 0;
         size_t eventProbes = 0, mapEarly = 0, mapBusy = 0, mapParks = 0;
         Timing signalWait, afterSignal;
         Timing beforeDraw, beforePresent, afterPresent, background, demandedCollect;
@@ -5164,7 +5168,8 @@ class FacingRenderer
         // Absolute facing bits per pose. A demand for one view must not
         // promote that direction across the entire background sheet.
         std::array<unsigned, 8> demandedViews{};
-        unsigned ViewsPerPose() const { return extraSamples && mask == 255 ? 8u : 1u; }
+        bool HeavyBatch() const { return extraSamples && mask == 255; }
+        unsigned ViewsPerPose() const { return HeavyBatch() ? 8u : 1u; }
         unsigned mask = 0, demanded = 0;
         bool discard = false, prediction = false;
         std::atomic<bool> yieldTurns{false};
@@ -5191,7 +5196,7 @@ class FacingRenderer
 
     struct Occupancy
     {
-        unsigned total = 0, reading = 0;
+        unsigned total = 0, reading = 0, heavy = 0;
         unsigned Lanes(unsigned extra) const
         {
             return total - (std::min)(reading, extra);
@@ -5205,6 +5210,7 @@ class FacingRenderer
             if (worker.task.valid() && (includeDiscarded || !worker.discard))
             {
                 ++result.total;
+                result.heavy += worker.HeavyBatch();
                 result.reading += worker.pipeline.reading.load();
             }
         return result;
@@ -5493,6 +5499,8 @@ class FacingRenderer
                 stats.submit.Add(t.locked, t.sent);
                 stats.eventWaits += t.eventWait;
                 stats.eventFallbacks += t.eventFallback;
+                stats.watchdogMs += t.watchdogMs;
+                stats.watchdogStarts += t.watchdogStarts;
                 stats.eventProbes += t.eventProbes;
                 stats.mapEarly += t.mapEarly;
                 stats.mapBusy += t.mapBusy;
@@ -6005,6 +6013,7 @@ public:
                     << " replacedVisible=" << stats.replaced << " replacedPrediction=" << stats.predictions
                     << " readbackSlots=" << ReadbackSlots() << " peakReadbacks=" << stats.peakReadbacks
                     << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
+                    << " avgWatchdogMs=" << (stats.watchdogStarts ? double(stats.watchdogMs) / stats.watchdogStarts : 0.0)
                     << " eventProbes=" << stats.eventProbes << " mapEarly=" << stats.mapEarly << " mapBusy=" << stats.mapBusy
                     << " mapParks=" << stats.mapParks
                     << " presentStarts=" << stats.presentStarts
@@ -6016,6 +6025,8 @@ public:
                     << " meshHits=" << stats.meshHits << " meshUploads=" << stats.meshUploads
                     << " meshUploadKiB=" << stats.meshBytes/1024
                     << " poseRows=" << stats.poseRows << " poseViews=" << stats.poseViews
+                    << " heavyLimit=" << config.heavyBatchLimit << " heavyPeak=" << stats.heavyPeak
+                    << " heavyDeferrals=" << stats.heavyDeferrals
                     << " cycleSheets=" << stats.cycleSheets << " cyclePoses=" << stats.cyclePoses
                     << " cycleSplits=" << stats.cycleSplits
                     << " gpuSkinBatches=" << stats.skinBatches << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
@@ -6323,6 +6334,10 @@ public:
             unsigned active = occupied.Lanes(ReadbackSlots());
             const unsigned limit = loadingPlayer ? config.preloadWorkers : config.renderWorkers;
             unsigned total = occupied.total;
+            // Keep counting promoted and discarded sheets until collection.
+            // Releasing a preparation lane does not retire GPU work.
+            unsigned heavy = occupied.heavy;
+            const unsigned cap = preloading || loading ? 0 : config.heavyBatchLimit;
             for (auto& worker : workers)
             {
                 if (active >= limit)
@@ -6334,9 +6349,16 @@ public:
                 if (!worker.task.valid())
                 {
                     if (requestsOnly && visible.empty() && upcoming.empty()) break;
-                    Dispatch(worker, urgentOnly, requestsOnly);
+                    const bool capped = cap && heavy >= cap;
+                    Dispatch(worker, urgentOnly, requestsOnly, capped);
+                    if (capped && !worker.task.valid()) break;
                     if (worker.task.valid())
                     {
+                        if (worker.HeavyBatch())
+                        {
+                            ++heavy;
+                            if (Logging()) stats.heavyPeak = (std::max)(stats.heavyPeak, size_t(heavy));
+                        }
                         if (requestsOnly && Logging()) ++stats.presentStarts;
                         const unsigned normalLimit = preloading || worker.demanded
                             ? limit : limit - config.reservedWorkers;
@@ -6499,7 +6521,16 @@ private:
         }
     }
 
-    void Dispatch(Worker& worker, bool urgentOnly, bool requestsOnly)
+    // Defer whole cycles without consuming samples or splitting them into
+    // individual submissions. Partial cache coverage is resolved in Submit.
+    static auto NextLight(std::list<PreloadJob>& queue)
+    {
+        return std::find_if(queue.begin(), queue.end(), [](const PreloadJob& job) {
+            return job.singleRetry || !job.fillDirections || !job.fullCycle || job.next + 1 >= job.count;
+        });
+    }
+
+    void Dispatch(Worker& worker, bool urgentOnly, bool requestsOnly, bool capped)
     {
         if (DispatchVisible(worker, false) || urgentOnly)
             return;
@@ -6529,19 +6560,34 @@ private:
         }
         // Leave bulk warmup and direction queues to the normal service.
         if (requestsOnly) return;
+        capped = capped && config.renderAllDirections && gpu.CanSkin();
         // Bound cache probes on an already-warm sector. A miss starts one
         // asynchronous pose, with the skin shared by every missing view.
         for (unsigned i = 0; i < 16; ++i)
         {
-            if (!sharedPoses.empty() || !movement.empty() || !preload.empty())
+            auto base = sharedPoses.begin();
+            auto move = movement.begin();
+            auto warm = preload.begin();
+            if (capped)
+            {
+                base = NextLight(sharedPoses);
+                move = NextLight(movement);
+                warm = NextLight(preload);
+                if (i == 0 && Logging() && (base != sharedPoses.begin() ||
+                    move != movement.begin() || warm != preload.begin()))
+                    ++stats.heavyDeferrals;
+            }
+            if (base != sharedPoses.end() || move != movement.end() || warm != preload.end())
             {
                 // Cover every shared facing before personalized warmup. Then
                 // alternate cycles so a large squad cannot starve the bases.
-                const bool shared = !sharedPoses.empty() && (!sharedPoses.front().next ||
-                    preferShared || (movement.empty() && preload.empty()));
-                const bool moving = !shared && !movement.empty();
+                const bool shared = base != sharedPoses.end() && (!base->next ||
+                    preferShared || (move == movement.end() && warm == preload.end()));
+                const bool moving = !shared && move != movement.end();
                 auto& queue = shared ? sharedPoses : (moving ? movement : preload);
-                if (!shared && config.priority.enabled && !loading)
+                if (capped)
+                    queue.splice(queue.begin(), queue, shared ? base : (moving ? move : warm));
+                else if (!shared && config.priority.enabled && !loading)
                 {
                     Promote(queue, [&](const PreloadJob& job) {
                         unsigned score = job.next ? 0u : config.priority.first;
