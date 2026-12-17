@@ -1341,7 +1341,7 @@ struct RenderSettings
     bool renderAllDirections = true;
     bool backgroundMovement = true;
     bool asyncRendering = true;
-    bool useGpu = true, gpuSkinning = true;
+    bool useGpu = true, gpuSkinning = true, gpuPost = true;
     struct Priorities
     {
         bool enabled = true;
@@ -1454,6 +1454,7 @@ struct RenderSettings
         renderWorkers = read("Performance", "RENDER_WORKERS", 4, 1, 4);
         reservedWorkers = (std::min)(renderWorkers - 1,
             static_cast<unsigned>(read("Performance", "RESERVED_WORKERS", 1, 0, 3)));
+        gpuPost = flag("Rendering Backend", "GPU_POST_PROCESSING", true);
         gpuSkinning = flag("Rendering Backend", "GPU_SKINNING", true);
         readbackSlots = read("Performance", "GPU_READBACK_SLOTS", 2, 0, 4);
         predictFrames = read("Performance", "PREDICT_FRAMES", 3, 0, 8);
@@ -2522,6 +2523,8 @@ struct CroppedLayer
     int left, top, right, bottom;
     std::vector<T> pixels;
 
+    CroppedLayer() : left(imageSize), top(imageSize), right(0), bottom(0) {}
+
     template<typename Source, typename Convert>
     CroppedLayer(const Source& source, Convert convert)
         : left(source.left), top(source.top), right(source.right), bottom(source.bottom)
@@ -2555,6 +2558,7 @@ struct RenderedSprite
     CroppedLayer<UINT32> body;
     CroppedLayer<UINT8> shadow;
 
+    RenderedSprite() = default;
     RenderedSprite(const Image& image, const ShadowMask& mask)
         : body(image, [](const Pixel& p) { return std::isfinite(p.depth) ? p.color : transparent; }),
           shadow(mask, [](UINT8 value) { return value; }) {}
@@ -4204,7 +4208,8 @@ struct JobTimes
     using Clock = std::chrono::steady_clock;
     using Stamp = Clock::time_point;
     Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, mapped{}, finished{};
-    bool eventWait = false, eventFallback = false;
+    bool eventWait = false, eventFallback = false, packed = false, oversized = false;
+    size_t transferBytes = 0;
     Stamp Now() const { return submitted == Stamp{} ? Stamp{} : Clock::now(); }
     struct Finish
     {
@@ -4353,7 +4358,7 @@ class FacingRenderer
         size_t hits = 0, compatible = 0, base = 0, vanilla = 0, assets = 0, unmapped = 0;
         size_t gpu = 0, cpu = 0, failed = 0, rejected = 0, replaced = 0, predictions = 0;
         size_t peak = 0, samples = 0, busy = 0, full = 0, backlog = 0, syncMiss = 0;
-        size_t skinBatches = 0;
+        size_t skinBatches = 0, packedViews = 0, oversized = 0, transferBytes = 0;
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
         Timing visibleWait, predictionWait, launch, pose, gpuLock, submit, readback, finish, software, job, collect, sync;
@@ -4560,6 +4565,9 @@ class FacingRenderer
             if (batch.hardware)
             {
                 stats.skinBatches += batch.skinned;
+                if (t.packed) stats.packedViews += batch.sprites.size();
+                stats.oversized += t.oversized;
+                stats.transferBytes += t.transferBytes;
                 stats.gpuLock.Add(t.locking, t.locked);
                 stats.submit.Add(t.locked, t.sent);
                 stats.eventWaits += t.eventWait;
@@ -4886,11 +4894,11 @@ public:
                 {
                     // A discarded job from the previous sector may still own this surface.
                     auto& worker = workers[i];
-                    if (!worker.task.valid() && gpu.ReserveReadback(worker.readback))
+                    if (!worker.task.valid() && gpu.ReserveReadback(worker.readback, config.gpuPost))
                         ++reservedReadbacks;
                 }
             }
-            else if (gpu.ReserveReadback(staging))
+            else if (gpu.ReserveReadback(staging, config.gpuPost))
                 ++reservedReadbacks;
         }
         gpuInitMs = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
@@ -4930,6 +4938,7 @@ public:
             << " skinning=" << (!config.useGpu || !config.gpuSkinning ? "CPU" :
                 gpu.Status() == S_FALSE ? "idle" : gpu.CanSkin() ? "GPU" : "fallback")
             << " gpuSkinViews=" << gpuSkinViews
+            << " post=" << (config.useGpu && config.gpuPost && gpu.PostReady() ? "GPU" : "CPU")
             << " gpuSetupMs=" << gpuInitMs << " readbacksReady=" << reservedReadbacks
             << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
@@ -5043,6 +5052,8 @@ public:
                     << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
                     << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
                     << " lateStarts=" << stats.lateStarts
+                    << " packedViews=" << stats.packedViews << " oversizedBatches=" << stats.oversized
+                    << " readbackKiB=" << stats.transferBytes/1024
                     << " gpuSkinBatches=" << stats.skinBatches << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
                     << " cacheKiB=" << cache.UsedBytes()/1024 << " peakKiB=" << stats.peak/1024
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions

@@ -193,4 +193,124 @@ uint PS(Output v) : SV_Target {
     uint3 c = (uint3)(saturate(rgb)*255);
     return tag | c.x | (c.y<<8) | (c.z<<16);
 }
+
+#ifdef POST_COMPUTE
+// One cell per facing. Each 256x16 output block starts with two inclusive
+// rectangles (body, ground), then body words and four mask bytes per word.
+cbuffer Post : register(b2) {
+    uint4 masks;
+    int4 shifts;
+    uint4 style; // whole edge, fringe, body grade, gear grade
+    float4 levels; // body and gear saturation, ground present, unused
+    uint4 lookup[256]; // pixel grid, packed edge ramps, two channel curves
+};
+Texture2D<uint> sheet : register(t5);
+RWBuffer<uint> bounds : register(u2);
+RWTexture2D<uint> packet : register(u3);
+groupshared uint tileBox[12];
+
+uint sampleBody(uint cell, int2 p, bool grid) {
+    if (any(p<0) || any(p>=256)) return 0;
+    if (grid) p = int2(lookup[p.x].x,lookup[p.y].x);
+    return sheet[int2(cell*256,0)+p];
+}
+void includePoint(uint k, uint2 p) {
+    InterlockedMin(tileBox[k],p.x);
+    InterlockedMin(tileBox[k+1],p.y);
+    InterlockedMin(tileBox[k+2],255-p.x);
+    InterlockedMin(tileBox[k+3],255-p.y);
+}
+[numthreads(16,16,1)]
+void BoundsCS(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    if (lane<12) tileBox[lane]=256;
+    GroupMemoryBarrierWithGroupSync();
+    uint cell=id.x/256;
+    uint2 p=uint2(id.x%256,id.y);
+    if (sheet[id.xy]) includePoint(0,p);
+    if (sampleBody(cell,p,true)) includePoint(4,p);
+    if (levels.z && sheet[id.xy+uint2(0,256)]) includePoint(8,p);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane<12 && tileBox[lane]<256) InterlockedMin(bounds[cell*12+lane],tileBox[lane]);
+}
+uint4 rectangle(uint k) {
+    if (bounds[k]>=256) return 0;
+    return uint4(bounds[k],bounds[k+1],256-bounds[k+2],256-bounds[k+3]);
+}
+uint packRGB(uint3 rgb) {
+    uint3 bits=((rgb<<max(shifts.xyz,0))>>max(-shifts.xyz,0)) & masks.xyz;
+    uint c=bits.x|bits.y|bits.z;
+    return c ? (c|masks.w) : (any(rgb) ? asuint(shifts.w) : 0);
+}
+uint3 unpackRGB(uint c) {
+    uint3 bits=c & masks.xyz;
+    return ((bits>>max(shifts.xyz,0))<<max(-shifts.xyz,0)) & 255;
+}
+// Manhattan distance to transparency, including the cell boundary.
+uint edgeType(uint cell, int2 p, bool grid) {
+    uint radius=style.x+style.y;
+    if (!radius) return 0;
+    uint border=min(min(p.x+1,p.y+1),min(256-p.x,256-p.y));
+    if (border<=style.x) return 1;
+    [loop] for (int d=1;d<=int(radius);++d) {
+        [loop] for (int x=-d;x<d;++x) {
+            int y=d-abs(x);
+            if (!sampleBody(cell,p+int2(x,y),grid) || !sampleBody(cell,p-int2(x,y),grid))
+                return d<=int(style.x) ? 1 : 2;
+        }
+    }
+    return 0;
+}
+uint finishPixel(uint cell, uint2 p, bool grid) {
+    uint raw=sampleBody(cell,p,grid);
+    if (!raw) return 0x10000u;
+    uint edge=edgeType(cell,p,grid);
+    if (raw & 0x20000000u)
+        return (raw & 0xfffffu) | (((raw>>20)&511u)<<22) | (edge<<20);
+    uint c=(raw&0x08000000u) ? raw&65535 : packRGB(uint3(raw,raw>>8,raw>>16)&255);
+    uint gear=(raw>>30)&1;
+    if (style[2+gear]) {
+        uint3 rgb=unpackRGB(c);
+        precise float3 v=asfloat(uint3(lookup[rgb.x][2+gear],lookup[rgb.y][2+gear],lookup[rgb.z][2+gear]));
+        precise float gray=v.x*0.2126+v.y*0.7152+v.z*0.0722;
+        precise float3 graded=gray+levels[gear]*(v-gray);
+        c=packRGB((uint3)(255*saturate(graded)));
+    }
+    if (edge) {
+        uint3 rgb=unpackRGB(c);
+        uint3 ramps=uint3(lookup[rgb.x].y,lookup[rgb.y].y,lookup[rgb.z].y);
+        c=packRGB((ramps>>((edge-1)*8))&255);
+    }
+    return c;
+}
+uint2 addressOf(uint cell,uint word) { return uint2(cell*256+(word&255),word>>8); }
+[numthreads(256,1,1)]
+void PackCS(uint3 id : SV_DispatchThreadID) {
+    uint cell=id.y, word=id.x, k=cell*12;
+    bool grid=bounds[k+4]<256; // Preserve tiny bodies missed by every grid sample.
+    uint4 body=rectangle(k+(grid?4:0)), mask=rectangle(k+8);
+    uint2 size=body.zw-body.xy, ms=mask.zw-mask.xy;
+    uint pixels=size.x*size.y, shadow=ms.x*ms.y;
+    if (word<8) {
+        packet[addressOf(cell,word)]=word<4 ? body[word&3] : mask[word&3];
+        return;
+    }
+    // Header alone requests a full-sheet retry for an oversized cell.
+    if (8+pixels+(shadow+3)/4>4096) return;
+    uint i=word-8;
+    if (i<pixels) {
+        uint2 p=body.xy+uint2(i%size.x,i/size.x);
+        packet[addressOf(cell,word)]=finishPixel(cell,p,grid);
+    } else if ((i-pixels)*4<shadow) {
+        uint bytes=0;
+        [unroll] for (uint j=0;j<4;++j) {
+            uint at=(i-pixels)*4+j;
+            if (at<shadow) {
+                uint2 p=mask.xy+uint2(at%ms.x,at/ms.x);
+                bytes|=sheet[uint2(cell*256,256)+p]<<(8*j);
+            }
+        }
+        packet[addressOf(cell,word)]=bytes;
+    }
+}
+#endif
 )hlsl"
