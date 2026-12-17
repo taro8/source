@@ -9,7 +9,10 @@ void NotifyGltfShot(UINT16 slot, UINT32 owner);
 
 void PreloadGltfMovement(const char* source);
 
-// Poll once per tactical frame, outside the draw and bounds passes.
+// Publish ready jobs before the first world pass. Never wait for a worker.
+void CollectGltfBeforeDraw();
+
+// After tactical drawing, refresh settings and dispatch requests before presentation.
 void PollGltfRenderSettings();
 
 // Collect completed sprites and schedule background work after presenting a tactical frame.

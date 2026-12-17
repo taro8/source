@@ -802,6 +802,11 @@ enum class ItemNameField { None, Long, Short, Weapon };
 
 enum class Placement { Equipped, Attachment, Both };
 
+// Shared by every main-hand rule using the same mesh path. An empty
+// result also caches the absence of a usable marker or triangle ring.
+using MuzzleTip = std::optional<XMFLOAT3>;
+MuzzleTip FindMuzzleTip(const cgltf_data& asset);
+
 struct Gear
 {
     Placement placement = Placement::Equipped;
@@ -824,6 +829,7 @@ struct Gear
     std::string path;
     std::string socket;
     float flashScale = 1.f;
+    const MuzzleTip* muzzle = nullptr;
 };
 
 using Families = std::unordered_map<std::string, Gear>;
@@ -1513,7 +1519,8 @@ struct RenderSettings
     unsigned renderWorkers = 4, preloadWorkers = 4;
     unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150, readbackSlots = 2;
     size_t jointCacheBytes = 16u << 20;
-    size_t poseCacheBytes = 8 * 1024 * 1024, geometryCacheBytes = 32 * 1024 * 1024;
+    static constexpr int defaultPoseMiB = 64;
+    size_t poseCacheBytes = size_t(defaultPoseMiB) << 20, geometryCacheBytes = 32u << 20;
     bool profilePoses = false;
     bool compressSprites = true;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
@@ -1592,7 +1599,7 @@ struct RenderSettings
         shadowDarkness = read("Ground Shadow", "DARKNESS", 0.f, 0, 2);
         shadowOpacity = read("Ground Shadow", "OPACITY", 0.f, 0, 1);
         jointCacheBytes = size_t(read("Performance", "JOINT_CACHE_MB", 16, 0, 64)) << 20;
-        poseCacheBytes = size_t(read("Performance", "POSE_CACHE_MB", 8, 0, 64)) * 1024 * 1024;
+        poseCacheBytes = size_t(read("Performance", "POSE_CACHE_MB", defaultPoseMiB, 0, 64)) << 20;
         geometryCacheBytes = size_t(read("Performance", "GEOMETRY_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
         compressSprites = flag("Performance", "COMPRESS_SPRITES", true);
         spriteCacheBytes = size_t(read("Performance", "SPRITE_CACHE_MB", 256, 0, 256)) * 1024 * 1024;
@@ -1850,6 +1857,7 @@ private:
         std::function<void()> finish;
     };
     std::unordered_map<std::string, Entry> assets;
+    std::map<std::string, MuzzleTip> muzzles;
     std::unordered_map<std::string, Texture> shared;
     std::unordered_map<const cgltf_image*, const Texture*> textures;
     // Keys point into immutable GLB buffers owned by assets. string_view
@@ -1940,6 +1948,12 @@ private:
     }
 
 public:
+    void RegisterMuzzle(Gear& gear)
+    {
+        if (!gear.path.empty() && gear.slot == HANDPOS && gear.flashScale > 0)
+            gear.muzzle = &muzzles[gear.path];
+    }
+
     void ConfigureTextures(const RenderSettings& cfg, const std::set<std::string>& paths)
     {
         SetTextureBudget(cfg);
@@ -1968,19 +1982,31 @@ public:
         auto inserted = assets.try_emplace(path);
         auto& entry = inserted.first->second;
         if (inserted.second)
-            jobs.push_back({path, [&entry](std::vector<BYTE> bytes) {
+        {
+            // Run on the serial asset worker after validation and before
+            // Dependencies publishes the model to any rendering worker.
+            const auto found = muzzles.find(path);
+            auto* tip = found == muzzles.end() ? nullptr : &found->second;
+            const auto prepare = [&entry, tip] {
+                if (tip && entry.asset->data)
+                    *tip = FindMuzzleTip(*entry.asset->data);
+            };
+            jobs.push_back({path, [&entry, prepare](std::vector<BYTE> bytes) {
                 entry.asset = std::make_unique<Asset>(std::move(bytes));
-            }, [this, &entry, path] {
+                prepare();
+            }, [this, &entry, path, prepare] {
                 if (entry.asset && entry.asset->external)
                 {
                     const auto file = AssetPath(path, entry.asset->external->buffers[0].uri);
-                    jobs.push_back({file, [&entry](std::vector<BYTE> bytes) {
+                    jobs.push_back({file, [&entry, prepare](std::vector<BYTE> bytes) {
                         entry.asset->Attach(std::move(bytes));
+                        prepare();
                     }, [this, &entry, path] { Dependencies(entry, path); }});
                 }
                 else
                     Dependencies(entry, path);
             }});
+        }
         return entry.ready;
     }
 
@@ -2130,6 +2156,14 @@ struct Config : RenderSettings, ModelCache
         LoadMeshMappings(bodies, equipment, families, materialTextures, filters, preserved);
         ConfigureTextures(*this, preserved);
         IndexEquipment();
+        for (auto& gear : equipment) RegisterMuzzle(gear);
+        for (auto& family : families) RegisterMuzzle(family.second);
+        for (auto& variant : filters.variants)
+            if (variant.visual.base)
+            {
+                RegisterMuzzle(variant.visual);
+                RegisterMuzzle(variant.extra);
+            }
     }
 
     bool ReloadSettings()
@@ -2677,8 +2711,17 @@ struct AnimationBinding
     }
 };
 
+XMMATRIX WorldMatrix(const cgltf_node& node)
+{
+    XMFLOAT4X4 matrix;
+    cgltf_node_transform_world(&node, &matrix.m[0][0]);
+    return XMLoadFloat4x4(&matrix);
+}
+
 struct BodyBindings
 {
+    size_t weaponNode = SIZE_MAX;
+    XMFLOAT4X4 inverseWeaponRest{};
     std::once_flag once;
     NodeIndex names;
     std::map<const cgltf_animation*, AnimationBinding> clips;
@@ -2695,6 +2738,12 @@ struct BodyBindings
                 auto entry = names.emplace(node.name, i);
                 if (!entry.second) entry.first->second = SIZE_MAX;
             }
+        }
+        const auto weapon = names.find("weapon.r");
+        if (weapon != names.end() && weapon->second != SIZE_MAX)
+        {
+            weaponNode = weapon->second;
+            XMStoreFloat4x4(&inverseWeaponRest, XMMatrixInverse(nullptr, WorldMatrix(model.nodes[weaponNode])));
         }
     }
 };
@@ -2718,13 +2767,6 @@ bool MakePose(PoseProfile::Sample& profile, const cgltf_data& model, const Anima
         if (!Sample(*channel.sampler, time, rotation, property)) return false;
     }
     return true;
-}
-
-XMMATRIX WorldMatrix(const cgltf_node& node)
-{
-    XMFLOAT4X4 matrix;
-    cgltf_node_transform_world(&node, &matrix.m[0][0]);
-    return XMLoadFloat4x4(&matrix);
 }
 
 const cgltf_node* FindNode(const PoseNodes& named, const char* name)
@@ -3805,7 +3847,7 @@ struct PosedFrame
 struct SkeletonPose
 {
     std::vector<cgltf_node> nodes;
-    const NodeIndex* names = nullptr; // Owned by this SharedPreparation generation.
+    const BodyBindings* bindings = nullptr; // Owned by this SharedPreparation generation.
 
     size_t Bytes() const { return sizeof(*this) + nodes.capacity()*sizeof(cgltf_node); }
 };
@@ -3926,6 +3968,9 @@ public:
         std::lock_guard<std::mutex> lock(guard);
         out << ' ' << name << "Hits=" << hits << ' ' << name << "Misses=" << misses
             << ' ' << name << "Evictions=" << evictions << ' ' << name << "KiB=" << used / 1024;
+        // Only completed entries are charged to the LRU. Exclude builds in flight.
+        if constexpr (std::is_same_v<Value, SkeletonPose>)
+            out << " poseEntries=" << recent.size() << " poseBudgetKiB=" << budget / 1024;
         hits = misses = evictions = 0;
     }
 };
@@ -3967,7 +4012,7 @@ struct SharedPreparation
                 binding->valid = binding->Bind(*key.model, body->names, *key.animation);
             });
         }
-        result.names = &body->names;
+        result.bindings = body;
         return MakePose(sample, *key.model, *binding, key.time, result.nodes);
     }
 
@@ -4564,7 +4609,7 @@ void PlaceSling(PosedMesh& frame, size_t first, const XMMATRIX& shoulder, XMVECT
 
 // Main-hand meshes share the body rest coordinates. Prefer an exported
 // Empty. Older exports can use the center of the furthest +Z ring instead.
-FlashAnchor WeaponAnchor(const cgltf_data& asset, const XMMATRIX& delta, float scale)
+MuzzleTip FindMuzzleTip(const cgltf_data& asset)
 {
     XMVECTOR tip = XMVectorZero();
     const cgltf_node* marker = nullptr;
@@ -4643,8 +4688,25 @@ FlashAnchor WeaponAnchor(const cgltf_data& asset, const XMMATRIX& delta, float s
             return {};
         tip = XMVectorSet((lo.x + hi.x)*0.5f, (lo.y + hi.y)*0.5f, end, 1.f);
     }
+    XMFLOAT3 result;
+    XMStoreFloat3(&result, tip);
+    return result;
+}
+
+FlashAnchor WeaponAnchor(const MuzzleTip* tip, const BodyBindings& bindings, const PoseNodes& named,
+                         const std::string& socket, float scale, const FlashAnchor& previous)
+{
+    const bool local = socket != "-";
+    const auto* joint = local && socket != "weapon.r" ? FindNode(named, socket.c_str()) :
+        (bindings.weaponNode == SIZE_MAX ? nullptr : named.nodes + bindings.weaponNode);
+    // An unresolved joint must not overwrite an earlier attachment.
+    if (!joint) return previous;
+    if (!tip || !*tip) return {};
+    auto delta = WorldMatrix(*joint);
+    if (!local)
+        delta = XMLoadFloat4x4(&bindings.inverseWeaponRest) * delta;
     FlashAnchor anchor;
-    XMStoreFloat3(&anchor.tip, XMVector3TransformCoord(tip, delta));
+    XMStoreFloat3(&anchor.tip, XMVector3TransformCoord(XMLoadFloat3(&tip->value()), delta));
     XMStoreFloat3(&anchor.axis, XMVector3TransformNormal(XMVectorSet(0,0,1,0), delta));
     anchor.scale = scale;
     return anchor;
@@ -4661,7 +4723,8 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     });
     if (!skeleton) return false;
     const auto& pose = skeleton->nodes;
-    const PoseNodes named{*skeleton->names, pose.data()};
+    const auto& bindings = *skeleton->bindings;
+    const PoseNodes named{bindings.names, pose.data()};
     // The attachment identity distinguishes skinned, socket and sling transforms.
     // The base and a replacement can use the same file with different bindings.
     const auto* bindPose = allowSkinning && config.useGpu && config.gpuSkinning ? pose.data() : nullptr;
@@ -4728,15 +4791,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
         if (key.needsAnchor && gear->slot == HANDPOS && gear->flashScale > 0)
         {
             PoseProfile::Scope anchor(profile, PoseProfile::Anchor);
-            const bool local = gear->socket != "-";
-            const auto* joint = FindNode(named, local ? gear->socket.c_str() : "weapon.r");
-            if (joint)
-            {
-                auto delta = WorldMatrix(*joint);
-                if (!local)
-                    delta = XMMatrixInverse(nullptr, WorldMatrix(key.model->nodes[joint - pose.data()])) * delta;
-                frame.flash = WeaponAnchor(*asset, delta, gear->flashScale);
-            }
+            frame.flash = WeaponAnchor(gear->muzzle, bindings, named, gear->socket, gear->flashScale, frame.flash);
         }
         // Replacement GLBs are skinned body geometry. Keep the original
         // visible unless the complete replacement produced triangles.
@@ -4950,6 +5005,10 @@ struct SpriteRaster
 
 #include "GltfGpu.inl"
 
+// Cache publication is game-thread only. No service point is allowed
+// between a world's dirty-bounds pass and its final soldier blit.
+enum class SpriteService { BeforeDraw, BeforePresent, AfterPresent, Background, Preload };
+
 class FacingRenderer
 {
     // Declared before workers so all futures and readback resources die first.
@@ -5045,6 +5104,8 @@ class FacingRenderer
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
         size_t eventProbes = 0, mapEarly = 0, mapBusy = 0;
         Timing signalWait, afterSignal;
+        Timing beforeDraw, beforePresent, afterPresent, background, demandedCollect;
+        size_t presentStarts = 0;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
         Timing visibleWait, predictionWait, launch, pose, gpuLock, submit, readback, finish, software, job, collect, sync;
     } stats;
@@ -5325,7 +5386,7 @@ class FacingRenderer
         return true;
     }
 
-    void Collect(Worker& worker)
+    void Collect(Worker& worker, SpriteService point)
     {
         if (!worker.task.valid() ||
             worker.task.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready)
@@ -5364,7 +5425,18 @@ class FacingRenderer
             stats.launch.Add(t.submitted, t.started);
             stats.pose.Add(t.started, t.prepared);
             stats.job.Add(t.started, t.finished);
-            stats.collect.Add(t.finished, Clock::now());
+            const auto pickedUp = Clock::now();
+            stats.collect.Add(t.finished, pickedUp);
+            if (worker.demanded || worker.demandedCells)
+                stats.demandedCollect.Add(t.finished, pickedUp);
+            switch (point)
+            {
+            case SpriteService::BeforeDraw: stats.beforeDraw.Add(t.finished, pickedUp); break;
+            case SpriteService::BeforePresent: stats.beforePresent.Add(t.finished, pickedUp); break;
+            case SpriteService::AfterPresent: stats.afterPresent.Add(t.finished, pickedUp); break;
+            case SpriteService::Background: stats.background.Add(t.finished, pickedUp); break;
+            case SpriteService::Preload: break;
+            }
             if (batch.hardware)
             {
                 stats.skinBatches += batch.skinned;
@@ -5893,6 +5965,7 @@ public:
                     << " readbackSlots=" << ReadbackSlots() << " peakReadbacks=" << stats.peakReadbacks
                     << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
                     << " eventProbes=" << stats.eventProbes << " mapEarly=" << stats.mapEarly << " mapBusy=" << stats.mapBusy
+                    << " presentStarts=" << stats.presentStarts
                     << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
                     << " lateStarts=" << stats.lateStarts
                     << " canvas128=" << stats.compactViews << " expanded256=" << stats.expandedViews
@@ -5919,6 +5992,11 @@ public:
                 stats.software.Print(out, "cpuRender");
                 stats.job.Print(out, "worker");
                 stats.collect.Print(out, "awaitCollect");
+                stats.demandedCollect.Print(out, "awaitDemanded");
+                stats.beforeDraw.Print(out, "collectBeforeDraw");
+                stats.beforePresent.Print(out, "collectBeforePresent");
+                stats.afterPresent.Print(out, "collectAfterPresent");
+                stats.background.Print(out, "collectBackground");
                 stats.sync.Print(out, "syncDemand");
                 out << " |";
                 preparation->Report(out);
@@ -6077,7 +6155,7 @@ public:
     {
         while (Clock::now() < deadline)
         {
-            BackgroundStep(false, true);
+            BackgroundStep(SpriteService::Preload);
             const auto active = std::count_if(workers.begin(), workers.end(),
                 [](const Worker& worker) { return worker.task.valid(); });
             if (!active && (!config.asyncRendering || (sharedPoses.empty() && preload.empty() && pending.empty())))
@@ -6185,13 +6263,17 @@ public:
         movement.remove_if([&](const PreloadJob& job) { return !present.count(job.owner); });
     }
 
-    void BackgroundStep(bool collectOnly = false, bool preloading = false)
+    void BackgroundStep(SpriteService point)
     {
         try
         {
             for (auto& worker : workers)
-                Collect(worker);
-            if (collectOnly)
+                Collect(worker, point);
+            if (point == SpriteService::BeforeDraw || point == SpriteService::AfterPresent)
+                return;
+            const bool preloading = point == SpriteService::Preload;
+            const bool requestsOnly = point == SpriteService::BeforePresent;
+            if (requestsOnly && (!config.asyncRendering || loading || (visible.empty() && upcoming.empty())))
                 return;
             const auto occupied = Occupied();
             unsigned active = occupied.Lanes(ReadbackSlots());
@@ -6207,9 +6289,11 @@ public:
                     break;
                 if (!worker.task.valid())
                 {
-                    Dispatch(worker, urgentOnly);
+                    if (requestsOnly && visible.empty() && upcoming.empty()) break;
+                    Dispatch(worker, urgentOnly, requestsOnly);
                     if (worker.task.valid())
                     {
+                        if (requestsOnly && Logging()) ++stats.presentStarts;
                         const unsigned normalLimit = preloading || worker.demanded
                             ? limit : limit - config.reservedWorkers;
                         if (total >= normalLimit)
@@ -6371,11 +6455,11 @@ private:
         }
     }
 
-    void Dispatch(Worker& worker, bool urgentOnly)
+    void Dispatch(Worker& worker, bool urgentOnly, bool requestsOnly)
     {
         if (DispatchVisible(worker, false) || urgentOnly)
             return;
-        if (baseFull || !config.asyncRendering)
+        if (!requestsOnly && (baseFull || !config.asyncRendering))
             sharedPoses.clear();
         while (!upcoming.empty())
         {
@@ -6399,6 +6483,8 @@ private:
                 return;
             }
         }
+        // Leave bulk warmup and direction queues to the normal service.
+        if (requestsOnly) return;
         // Bound cache probes on an already-warm sector. A miss starts one
         // asynchronous pose, with the skin shared by every missing view.
         for (unsigned i = 0; i < 16; ++i)
@@ -6693,6 +6779,12 @@ void PreloadGltfMovement(const char* source)
     renderer.LogPreload(source, start, before);
 }
 
+void CollectGltfBeforeDraw()
+{
+    if (activeRenderer)
+        activeRenderer->BackgroundStep(SpriteService::BeforeDraw);
+}
+
 void PollGltfRenderSettings()
 {
     if (activeRenderer && activeRenderer->ReloadSettings())
@@ -6701,10 +6793,10 @@ void PollGltfRenderSettings()
         SoldierConfig().sectorPending = true;
         SetRenderFlags(RENDER_FLAG_FULL);
     }
-    // Workers may have completed since presentation. Publish ready views
-    // before bounds measurement, never between measurement and blitting.
+    // The tactical handler has finished drawing. Let this frame's requests
+    // run during presentation, with the usual reserved visible lanes.
     if (activeRenderer)
-        activeRenderer->BackgroundStep(true);
+        activeRenderer->BackgroundStep(SpriteService::BeforePresent);
 }
 
 void ServiceGltfWarmup()
@@ -6712,6 +6804,9 @@ void ServiceGltfWarmup()
     if (!activeRenderer)
         return;
     auto& config = SoldierConfig();
+    // Publish before logging, asset I/O or scanning the squad. The final
+    // service below also picks up jobs that complete during those operations.
+    activeRenderer->BackgroundStep(SpriteService::AfterPresent);
     activeRenderer->RuntimeTick();
     // Poll only between frames so bounds and draw always see the same assets.
     config.PumpAssets();
@@ -6749,7 +6844,7 @@ void ServiceGltfWarmup()
         }
         activeRenderer->ForgetAbsent(present);
     }
-    activeRenderer->BackgroundStep();
+    activeRenderer->BackgroundStep(SpriteService::Background);
 }
 
 static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};

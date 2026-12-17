@@ -3256,6 +3256,9 @@ void ScrollBackground(UINT32 uiDirection, INT16 sScrollXIncrement, INT16 sScroll
 
 void RenderWorld( )
 {
+	if (guiCurrentScreen == GAME_SCREEN)
+		CollectGltfBeforeDraw();
+
 TILE_ELEMENT					*TileElem;
 TILE_ANIMATION_DATA		*pAnimData;
 UINT32 cnt = 0;
