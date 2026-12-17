@@ -1520,7 +1520,7 @@ struct RenderSettings
     size_t jointCacheBytes = 16u << 20;
     static constexpr int defaultPoseMiB = 64;
     size_t poseCacheBytes = size_t(defaultPoseMiB) << 20, geometryCacheBytes = 32u << 20;
-    bool profilePoses = false;
+    bool profilePoses = false, profileSpriteCache = false;
     bool compressSprites = true;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
@@ -1565,6 +1565,7 @@ struct RenderSettings
             return fallback;
         };
         liveReload = flag("Debug", "LIVE_RELOAD", false);
+        profileSpriteCache = flag("Debug", "PROFILE_SPRITE_CACHE", false);
         profilePoses = flag("Debug", "PROFILE_POSES", false);
         runtimeLog = flag("Debug", "RUNTIME_LOG", false);
         runtimeInterval = read("Debug", "RUNTIME_LOG_INTERVAL_MS", 2000, 250, 60000);
@@ -3190,17 +3191,51 @@ public:
         entries.erase(victim);
         return true;
     }
-    explicit SpriteCache(size_t bytes) : budget(bytes) {}
+    struct Profile
+    {
+        size_t duplicates = 0, rehashes = 0;
+        double hashMs = 0, rehashMs = 0, poseMs = 0, lruMs = 0, evictionMs = 0;
+    };
+
+    // MSVC stores two list iterators per bucket. Charge the initial tables
+    // up front and retain a per-node allowance for later growth.
+    size_t reservedBytes = 0;
+    void Reserve()
+    {
+        if (budget)
+        {
+            entries.reserve(budget / 2048);
+            bases.reserve(budget / 8192);
+        }
+        reservedBytes = budget ? 2 * sizeof(void*) * (entries.bucket_count() + bases.bucket_count()) : 0;
+        used = reservedBytes;
+    }
+
+    void Report(std::ostream& out, const Profile& profile) const
+    {
+        out << " spriteEntries=" << entries.size() << " baseEntries=" << bases.size()
+            << " spriteBuckets=" << entries.bucket_count() << " baseBuckets=" << bases.bucket_count()
+            << " reservedBucketKiB=" << reservedBytes / 1024
+            << " spriteRehashes=" << profile.rehashes << " duplicateSprites=" << profile.duplicates
+            << " hashInsertMs=" << profile.hashMs << " rehashMs=" << profile.rehashMs
+            << " poseIndexMs=" << profile.poseMs << " lruInsertMs=" << profile.lruMs
+            << " evictionMs=" << profile.evictionMs;
+    }
+
+    explicit SpriteCache(size_t bytes) : budget(bytes) { Reserve(); }
 
     void Reset(size_t bytes)
     {
         ClearBases();
         poses.clear();
-        entries.clear();
         recency.clear();
+        // clear() alone retains buckets when a settings reload shrinks the budget.
+        entries = decltype(entries){};
+        bases = decltype(bases){};
         uncached.reset();
         saved = used = 0;
         budget = bytes;
+        Reserve();
     }
 
     void ClearBases()
@@ -3260,45 +3295,81 @@ public:
         return key.base ? bases.count(key) != 0 : entries.find(key) != entries.end();
     }
 
-    const RenderedSprite* Store(SpriteKey key, RenderedSprite sprite, bool speculative = false, bool prediction = false)
+    const RenderedSprite* Store(const SpriteKey& key, RenderedSprite sprite, bool speculative = false,
+                                bool prediction = false, Profile* profile = nullptr)
     {
-        // Charge for both containers' nodes and an allowance for hash buckets.
+        using Clock = std::chrono::steady_clock;
+        auto mark = profile ? Clock::now() : Clock::time_point{};
+        const auto elapsed = [&]() {
+            const auto now = Clock::now();
+            const auto ms = std::chrono::duration<double, std::milli>(now - mark).count();
+            mark = now;
+            return ms;
+        };
+        // The map copies the equipment vector only on a successful insertion.
         const size_t bytes = sizeof(SpriteKey) + sizeof(Entry) + 18 * sizeof(void*) +
-                             key.equipment.capacity() * sizeof(const Gear*) + sprite.Bytes();
+                             key.equipment.size() * sizeof(const Gear*) + sprite.Bytes();
         sprite.sampleTime = key.time;
-        if (key.base && baseBytes + bytes > budget / 4)
-            return nullptr;
-        if (bytes > budget - baseBytes)
-            return speculative ? nullptr : &uncached.emplace(std::move(sprite));
-
-        // Broad warmup may fill free space but must not churn the working
-        // set. A concrete next-frame prediction can reclaim cold sprites.
-        if (used + bytes > budget)
+        const bool baseFull = key.base && baseBytes + bytes > budget / 4;
+        if (baseFull || used + bytes > budget)
         {
+            // A duplicate must never evict another sprite or change its own recency.
+            if (Contains(key))
+            {
+                if (profile) ++profile->duplicates;
+                return key.base ? &bases.at(key) : &entries.at(key).sprite;
+            }
+            if (baseFull) return nullptr;
+            if (bytes + baseBytes + reservedBytes > budget)
+                return speculative ? nullptr : &uncached.emplace(std::move(sprite));
             if (speculative && !prediction) return nullptr;
             const size_t target = budget - (std::min)(budget / 100, size_t{16384});
+            if (profile) mark = Clock::now();
             while (used + bytes > target && !entries.empty())
                 if (!Evict(speculative)) break;
+            if (profile) profile->evictionMs += elapsed();
             if (used + bytes > budget) return nullptr;
         }
+
+        const auto recordHash = [&](size_t before, size_t after, bool inserted) {
+            const double ms = elapsed();
+            profile->hashMs += ms;
+            if (!inserted) ++profile->duplicates;
+            if (before != after)
+            {
+                ++profile->rehashes;
+                profile->rehashMs += ms;
+            }
+        };
+        if (profile) mark = Clock::now();
         if (key.base)
         {
-            auto result = bases.emplace(std::move(key), std::move(sprite));
+            const auto buckets = bases.bucket_count();
+            auto result = bases.try_emplace(key, std::move(sprite));
+            if (profile) recordHash(buckets, bases.bucket_count(), result.second);
             if (result.second)
             {
-                used += bytes;
                 basePoses.insert(&result.first->first);
+                if (profile) profile->poseMs += elapsed();
+                used += bytes;
                 baseBytes += bytes;
-                saved += result.first->second.SavedBytes();
-                baseSaved += result.first->second.SavedBytes();
+                const auto compressed = result.first->second.SavedBytes();
+                saved += compressed;
+                baseSaved += compressed;
             }
             return &result.first->second;
         }
-        auto inserted = entries.emplace(std::move(key), Entry{std::move(sprite), recency.end(), bytes}).first;
-        saved += inserted->second.sprite.SavedBytes();
+        const auto buckets = entries.bucket_count();
+        auto result = entries.try_emplace(key, Entry{std::move(sprite), recency.end(), bytes});
+        if (profile) recordHash(buckets, entries.bucket_count(), result.second);
+        auto inserted = result.first;
+        if (!result.second) return &inserted->second.sprite;
         poses.insert(&inserted->first);
+        if (profile) profile->poseMs += elapsed();
         const auto position = speculative && !prediction ? recency.end() : recency.begin();
         inserted->second.position = recency.insert(position, &inserted->first);
+        if (profile) profile->lruMs += elapsed();
+        saved += inserted->second.sprite.SavedBytes();
         used += bytes;
         return &inserted->second.sprite;
     }
@@ -5108,6 +5179,7 @@ class FacingRenderer
         size_t watchdogMs = 0, watchdogStarts = 0;
         size_t eventProbes = 0, mapEarly = 0, mapBusy = 0, mapParks = 0;
         Timing signalWait, afterSignal;
+        SpriteCache::Profile spriteProfile;
         Timing loopToDraw, serviceGap, early, heavyReadyWait, publishTime;
         size_t earlyStarts = 0, readyWorkers = 0, heavyBlockedReady = 0;
         Timing beforeDraw, beforePresent, afterPresent, background, demandedCollect;
@@ -5530,19 +5602,26 @@ class FacingRenderer
         if (batch.skinned) gpuSkinViews += batch.sprites.size();
         if (batch.remaining)
             QueueDirections(batch.key, std::move(*batch.remaining));
+        auto* profile = measured && config.profileSpriteCache ? &stats.spriteProfile : nullptr;
+        const unsigned views = worker.ViewsPerPose();
+        unsigned lastPose = ~0u;
         const auto publishing = measured ? Clock::now() : Clock::time_point{};
         for (auto& view : batch.sprites)
         {
-            const unsigned views = worker.ViewsPerPose();
             const unsigned pose = batch.multi ? view.first / views : 0;
             if (batch.multi)
             {
-                batch.key = worker.predictions[pose];
-                batch.key.direction = (batch.key.direction + view.first % views) % 8;
+                const auto& sample = worker.predictions[pose];
+                if (lastPose != pose)
+                {
+                    batch.key = sample;
+                    lastPose = pose;
+                }
+                batch.key.direction = (sample.direction + view.first % views) % 8;
             }
             else batch.key.direction = view.first;
             const bool demand = (worker.demandedViews[pose] & (1u << batch.key.direction)) != 0;
-            if (!cache.Contains(batch.key) && !cache.Store(batch.key, std::move(view.second), !demand, worker.prediction))
+            if (!cache.Store(batch.key, std::move(view.second), !demand, worker.prediction, profile))
             {
                 if (measured) ++stats.rejected;
                 if (batch.key.base)
@@ -6047,7 +6126,9 @@ public:
                     << " spriteSavedKiB=" << cache.SavedBytes()/1024
                     << " cacheKiB=" << cache.UsedBytes()/1024 << " peakKiB=" << stats.peak/1024
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions
-                    << " staleEvictions=" << cache.staleEvictions << " rejected=" << stats.rejected << " | ms(avg/max/count)";
+                    << " staleEvictions=" << cache.staleEvictions << " rejected=" << stats.rejected;
+                if (config.profileSpriteCache) cache.Report(out, stats.spriteProfile);
+                out << " | ms(avg/max/count)";
                 stats.visibleWait.Print(out, "visibleQueue");
                 stats.predictionWait.Print(out, "predictionQueue");
                 stats.launch.Print(out, "launch");
