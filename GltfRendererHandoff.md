@@ -1,6 +1,19 @@
 # JA2 1.13 tactical 3D characters • engineering handoff
 
-Snapshot taken 17 December 2026 in the author's Windows checkout. This file is for the next coding assistant. Keep it with the source and game data. Start with sections 1–3, then follow the symbols for the problem at hand.
+Snapshot updated 17 December 2026 after the 21:03 A9 run. Branch **`taro-3d-characters`**, implementation through **`0b2b65cf6`**. This document consolidates the earlier asset and animation guide with the later performance work. The snapshot is specific to the author's Windows checkout.
+
+**Current position.** The instrumented x86 Debug build averaged **0.139 ms per game loop** for character drawing and bounds at 3.83 characters reaching drawing on average. The latest A9 preload produced 5,472 sprites in 641 ms. No tracked missing sprites, late predictions or missed equipment notifications were recorded in that run. Fourteen animation states from the latest run still need diagnosis, ten owner-supplied GLBs are absent, and large-battle, eviction-pressure and full-game Release results remain open.
+
+| Need | Read |
+|---|---|
+| Start work, build, recover missing gear | Sections 1–3 |
+| Source map, rig, animation timing, visual assets | Sections 4–6 |
+| Rendering foundations, older measurements and regression checklist | Sections 7–8 |
+| Current performance architecture, memory, scheduling and invalidation | Sections 9–10 |
+| Logging recipe, measured history, unmapped states and tests | Sections 11–13 |
+| Next decisions and diminishing returns | Section 14 |
+
+**Key files** — [renderer](TileEngine/GltfSoldier.cpp), [GPU](TileEngine/GltfGpu.inl), [shader](TileEngine/GltfSpriteShader.hlsl), [settings](gamedir/Data-1.13/ANIMS/Gltf/CharacterRenderSettings.ini), [model bindings](gamedir/Data-1.13/TableData/CharacterModels.xml), [animation bindings](gamedir/Data-1.13/TableData/CharacterAnimations.xml).
 
 ## 1. What to preserve
 
@@ -15,9 +28,9 @@ JA2 still chooses the soldier's state, animation surface, gameplay events, movem
 
 ### Working tree at handoff
 
-Branch `taro-3d-characters`, reviewed through **`7e6bac8fa`**. The previous handoff landed in `379b1d9f9`. Review `git diff 379b1d9f9..7e6bac8fa` for the intervening engine, shader, asset and data changes. Existing local edits to `gamedir/Ja2.ini` and `gamedir/Data-1.13/Ja2_Options.INI` are unrelated. Leave them alone.
+Branch `taro-3d-characters`, verified through **`0b2b65cf6`**. Earlier reference points are `379b1d9f9` and `7e6bac8fa`. Before this documentation update the only working-tree changes were existing local edits in `gamedir/Ja2.ini` and `gamedir/Data-1.13/Ja2_Options.INI`. Leave them intact.
 
-Check `git merge-base --is-ancestor 7e6bac8fa HEAD` before assuming the features below are available. Section 5 covers new content and missing exports. Section 7 covers the renderer, diagnostics and measured results. Section 8 lists next steps.
+Use `git merge-base --is-ancestor 0b2b65cf6 HEAD` to check lineage and `git log --oneline 7e6bac8fa..0b2b65cf6` to review the performance series. A different checkout may contain newer fixes or different assets.
 
 ## 2. First ten minutes
 
@@ -66,7 +79,7 @@ The active `gamedir/Ja2.ini` selected `vfs_config.JA2113.ini`. Data paths below 
 The owner reported that Shadow carrying item **608** lost his vest and helmet when the AK export lacked its rig. The file parsed, so the file-level fallback considered it usable. Later, mesh preparation found no compatible skinned geometry and aborted the entire pose. The current implementation separates these failures.
 
 1. `Config::IndexEquipment` builds slot-specific candidates. `Equipped` prefers the first available or pending file. A completed load failure allows another binding. A failed hand binding can still supply an action set when no model loads.
-2. `HandDefaults` reads the real hand slots, `IC_GUN`, weapon class and `ItemIsTwoHanded`. It interns ready fallback lists. Pending assets are reconsidered. `MakeSpriteKey` leaves unavailable attachments out of worker snapshots. A later load produces a distinct key.
+2. `HandDefaults` reads the real hand slots, `IC_GUN`, weapon class and `ItemIsTwoHanded`. It interns ready fallback lists. Pending assets are reconsidered. `AppearanceFor` leaves unavailable attachments out of worker snapshots. A later load produces a distinct key.
 3. `PrepareFrame` tries each attachment independently. On failure it removes just the parts appended by that attempt. A failed variant cannot hide a body mesh. The renderer fills each unoccupied hand from its compatible defaults, prepares the body, then restores body-first depth tie order. An invalid body or animation still fails the whole 3D pose.
 4. `SpriteKey::Base()` drops individual gear and keeps the hand defaults. Those defaults participate in equality, hashing, preload deduplication and worker asset capture. A cached shared pose can therefore display a generic item without baking each merc's outfit. The base is a temporary substitute, separate from a successfully recovered dressed frame.
 
@@ -93,7 +106,7 @@ Most implementation lives in [TileEngine/GltfSoldier.cpp](TileEngine/GltfSoldier
 | Entry point | What happens |
 |---|---|
 | [Strategic/strategicmap.cpp](Strategic/strategicmap.cpp) and [Ja2/SaveLoadGame.cpp](Ja2/SaveLoadGame.cpp) | Call `PreloadGltfMovement` on sector entry and save load. |
-| [Ja2/gameloop.cpp](Ja2/gameloop.cpp) | Poll settings before tactical drawing and call `ServiceGltfWarmup` after presentation. Publish asset changes between frames. |
+| [Ja2/gameloop.cpp](Ja2/gameloop.cpp) | Service early at tactical loop entry, poll settings after drawing before presentation and call ServiceGltfWarmup after presentation. Publish assets between frames. See section 9. |
 | [Tactical/Animation Control.cpp](Tactical/Animation%20Control.cpp) | `DetermineSoldierAnimationSurface` resolves the actual surface. Inspect item substitutions, water, stance, body and direction here. |
 | [TileEngine/renderworld.cpp](TileEngine/renderworld.cpp) | Calls `DrawGltfSoldier` for eligible visible dynamic mercs, including supported multi-tile draws. A false result leaves the existing Logical Body Types or STI path available. |
 | [Soldier Control](Tactical/Soldier%20Control.cpp) and [Soldier Ani](Tactical/Soldier%20Ani.cpp) | Restart firing visuals on ANIM_FIRE and notify the renderer of individual shot events. See section 5. |
@@ -102,7 +115,7 @@ Most implementation lives in [TileEngine/GltfSoldier.cpp](TileEngine/GltfSoldier
 ### From a request to a pixel
 
 1. `SoldierConfig()` and `SoldierRenderer()` own the long-lived configuration, loaders and rendering services. `DrawGltfSoldier` resolves equipment, clip, clock, surface frame range, sample time and direction. Bounds and draw passes must observe the same clock, assets and settings.
-2. `SelectAnimation` selects a clip. `MakeSpriteKey` ties it to a body, ready gear and hand defaults. No ready body or clip means the tactical caller can still render the original sprite.
+2. `AppearanceFor` resolves or reuses worn gear, canonical meshes, body and hand defaults. `ClipFor` selects a binding and `KeyFor` caches `SelectAnimation` results. A missing body or clip permits original sprite fallback.
 3. `FacingRenderer::RequestDraw` checks the exact cache entry and schedules visible and upcoming work. On misses it looks for compatible prior/recent views, the first pose of the same appearance, then shared base poses. Synchronous demand is available when asynchronous rendering or caching is disabled.
 4. `SharedPreparation::Evaluate` obtains body and clip bindings. `MakePose` copies rest nodes, remaps parents and samples indexed channels. `PrepareFrame` assembles body and valid gear, applies replacement and hide rules, and builds the GPU joint palette when enabled. All pieces participate together in depth, lighting and occlusion.
 5. The logical image remains 256 × 256 with origin 128. Physical rendering defaults to 128 × 128 with expansion on overflow. GPU compute normally grades, outlines, pixelates, crops and packs the sheet. CPU finishing uses `SpriteRaster::Finish`. Extreme offsets can exceed even the full canvas.
@@ -187,7 +200,7 @@ Light 1 is the Photobooth sun at Blender Euler (10, 5, −90) degrees. The rim l
 - `GltfGpu::Draw` uses a shared D3D11 immediate context under a mutex, instanced directional views and a separate row for ground coverage. Staging readback can yield the lock. The CPU path uses `DrawFacing`, `BuildSunDepth`, `RasterTriangle` and `RasterShadow`. AUTO prefers GPU. GPU can still fall back on failure. CPU forces software. Check the log for actual backend usage.
 - `SpriteKey` includes body and animation identity, sample time, direction, canonical gear, default list base flag and muzzle-anchor requirement. If adding a visual input, update canonicalization, equality, hashing, preload deduplication, worker capture and invalidation together. Otherwise two outfits may alias or a previous pose may leak into another state.
 - `SPRITE_CACHE_MB = 256` (compiled default also 256). Shared bases have a quarter-budget cap. Eviction weighs age, use, recent demand and stale outfits, accounting for empty hands. Visible and concrete predicted work can reclaim cold entries. Broad warmup avoids churning a full cache. All memory pools share a 32-bit process.
-- `COMPRESS_SPRITES = TRUE` enables lossless scanline runs after cropping. `CroppedLayer::Visit` clips and draws runs directly. Body words keep palette and coverage metadata, including black. Shadow runs represent binary coverage. Each layer retains raw storage if smaller. Worker completion compresses before publication, synchronous draws before insertion. `spriteSavedKiB` measures current savings, not cumulative throughput.
+- `COMPRESS_SPRITES = TRUE` enables lossless scanline runs after cropping. `CompressedBody` draws compressed body runs directly. `CroppedLayer::Visit` handles raw bodies and shadow masks. Body words keep palette and coverage metadata, including black. Shadow runs represent binary coverage. Each layer retains raw storage if smaller. Worker completion compresses before publication, synchronous draws before insertion. `spriteSavedKiB` measures current savings, not cumulative throughput.
 
 ### Renderer changes by commit
 
@@ -199,11 +212,11 @@ Light 1 is the Photobooth sun at Blender Euler (10, 5, −90) degrees. The rim l
 | `3cc71f3af`, `9d0f37da0` | Shared skeleton poses, geometry, detailed profiling and precomputed bindings. See below. |
 | `36f66bd8d`, `4e5d3cd43`, `d65983026` | Compute skinning, sheet-wide GPU post-processing and packing, adaptive canvas sizing. |
 | `ed28565a0`, `9719534ac`, `23e023e21` | Persistent mesh buffers, multi-pose prediction and full-cycle preload sheets, compressed cache. |
-| `7e6bac8fa` | Current INI tuning. Polling disabled, player waiting enabled, 500 ms preload, 32 MiB poses, Multiply outline strength 0.6, skin brightness 4 and body TONE_BLACK 0.5. |
+| `7e6bac8fa` | Historical INI tuning. Live reload disabled, player waiting enabled, 500 ms preload, 32 MiB poses, Multiply outline strength 0.6, skin brightness 4 and body TONE_BLACK 0.5. |
 
 ### Shared preparation and GPU pipeline
 
-1. `SharedPreparation` lasts one sector/settings generation. Workers retain their generation while finishing. `PreparationCache::Get` shares in-flight builds via call_once, using separate LRU budgets for skeleton poses and geometry (32 MiB each in this INI). Skeleton keys include body, clip and sample time. Geometry keys include the asset and binding. Bind geometry can omit pose time, CPU transformed geometry cannot.
+1. `SharedPreparation` lasts one sector/settings generation. Workers retain their generation while finishing. `PreparationCache::Get` shares in-flight builds via call_once, using separate LRU budgets for skeleton poses and geometry (64 and 32 MiB respectively in this INI). Skeleton keys include body, clip and sample time. Geometry keys include the asset and binding. Bind geometry can omit pose time, CPU transformed geometry cannot.
 2. `BodyBindings::Index` builds one bone-name index per body. `AnimationBinding::Bind` validates each body/clip combination once and retains sampler pointers, target indices and paths. Keep loaded GLBs alive and immutable. `MakePose` uses private node copies and remapped parents. Failed bindings remain invalid in the generation. The binding maps are outside poseKiB.
 3. `GPU_SKINNING = TRUE` uses `BuildPalette` and SkinCS. Rigid sockets and slings use single-joint influences. `ResolveMeshes` retains immutable primitive vertex and index buffers under stable upload IDs, with a 32 MiB GPU LRU. `GPU_MESH_CACHE_MB = 0` streams instead. The palette and posed output ranges vary per draw. Preserve assembly order, joint offsets and per-cell sun bounds. GPU texture storage has its own accounting.
 4. `GPU_POST_PROCESSING = TRUE` uses BoundsCS and PackCS. Each packed cell is 256 × 16 words with body and shadow bounds followed by pixels and mask. Packet overflow retries raw readback. Compact overflow checks actual posed vertices and displaced shadows. A clipped single pose retries at 256. Preserve independent retry flags. Compare CPU and HLSL output after material or outline changes.
@@ -255,9 +268,262 @@ Temporary x86 Debug harnesses compared 37,056 node transforms across 192 poses a
 
 **Roadmap, subject to the owner’s priorities**
 
-1. Profile repeated world and normal matrix evaluation in `PosedFrame::BuildPalette`. Reuse per-node world transforms within a pose. Respect distinct inverse binds across primitives and validate normals, sling placement and joint order.
-2. Investigate GPU event fallback and game-thread collection latency. Repeat group movement and equipment swaps in larger battles. Compare the new pose budget with the old run. Preserve CPU fallback and full-pose occlusion.
+1. Joint transform reuse has shipped. Preserve inverse-bind variants and validate normals, sling placement and joint order after changes.
+2. Readback pacing and collection changes have shipped. Prioritize large-battle and eviction stress tests and whole-engine profiling. See section 14.
 3. Validate pistol sockets, dual wielding, body replacements, LBE, attachment families and owner-supplied burst and hip exports. Check repeated shots and muzzle timing. Keep gameplay projectile coordinates independent.
 4. Expand state/body coverage and audit the nested-set export helper. Wading, swimming, wakes, animation-bound blood and pools remain open. World blood is separate. The proposed corpse path caches unequipped poses in eight directions, supports head variants and leaves rotten bodies vanilla. No disk cache is assumed.
 
 For each change, report the files touched, the exact build and tests run, what still needs the owner's art or a real game session, and any assumptions. Keep the existing guide and XML examples consistent when the user-facing contract changes.
+
+## 9. Performance implementation through 0b2b65cf6
+
+Use the symbols below to locate code. Line numbers move frequently. The performance work below is implemented. The experiments in section 13 and the priorities in section 14 are separate.
+
+| Commit | Change and entry points |
+|---|---|
+| `c751ef484`, `b398a6e6d` | GPU material residency, sampling and decoded texture leases. Inspect `GltfGpu::Material`, `PinOversized`, `Texture::Pin` and the model loader. |
+| `0f9b2b33d` | Joint reuse via `JointTable::Resolve` and `PosedFrame::BuildPalette`. |
+| `a54c0463b`, `af012ac56` | Overlap preparation and readback, improve collection and precompute muzzle information. |
+| `7b1fb68a8` | Multi-pose cycle scheduling and build-time shaders. |
+| `409badcee`, `a79452d1b` | Pace readbacks, adaptive notification watchdogs and limit concurrent heavy sheets. |
+| `ee4fcf0d7`, `6f519c2cb` | Early tactical service, collection measurements, reserve sprite maps, duplicate-safe publication. |
+| `af82edfd1` | Draw-stage profiling, early depth rejection, palette references, exact-hit reuse and stock shadows. |
+| `79a5679d1` | Event-driven appearances, equipment audit, reusable sprite keys, forecast invalidation. |
+| `0b2b65cf6` | Direct compressed body runs, specialized Z and obscured modes, unclipped path and run counters. |
+
+### Active settings and memory
+
+Values below are from the checked-in [CharacterRenderSettings.ini](gamedir/Data-1.13/ANIMS/Gltf/CharacterRenderSettings.ini). Check the active VFS and overrides on another installation. The tested game is a 32-bit process. Account for address space, transient allocations, map metadata, pinned leases and other game systems before increasing budgets. GPU resource limits and process RAM are different measurements.
+
+| Pool or setting | Snapshot | Meaning |
+|---|---:|---|
+| MAX_TEXTURE_RESOLUTION | 512 | WIC accepts nonzero source dimensions through 4096 per side. Normal downscaling uses the configured limit. |
+| CPU_TEXTURE_CACHE_MB / SOFTWARE_TEXTURE_CACHE_MB | 16 / 128 | Decoded pixels retained for GPU use or software rendering respectively. Compressed sources support reload. Active users pin pixels, and oversize images can bypass retention. |
+| GPU_TEXTURE_CACHE_MB | 128 | Texture LRU replaces the old all-at-once clear. Mip chains use additional storage. Upload traffic excludes GPU-generated levels. |
+| GPU_MESH_CACHE_MB | 32 | Resident geometry. Zero selects streaming and affects batching eligibility. |
+| POSE_CACHE_MB / JOINT_CACHE_MB / GEOMETRY_CACHE_MB | 64 / 16 / 32 | Separate shared preparation pools. Joint transforms include normal handling and inverse-bind variants. |
+| SPRITE_CACHE_MB | 256 | Final CPU sprites including protected shared bases. Reserve estimates and node allowances are included. |
+| GPU_POSES_PER_BATCH / GPU_HEAVY_BACKGROUND_BATCHES | 4 / 1 | Pose ceiling and concurrent runtime heavy-sheet ceiling. These control different things. |
+| RENDER_WORKERS / RESERVED_WORKERS / GPU_READBACK_SLOTS | 4 / 1 / 2 | Preparation lanes, lane reserved for visible demand and permitted readback overlap. |
+| PRELOAD_WORKERS / PRELOAD_BUDGET_MS / PREDICT_FRAMES | 4 / 500 / 3 | Blocking player warmup, soft budget and lookahead. |
+| EQUIPMENT_AUDIT_MS | 500 | Periodic validation on appearance access. Zero disables audits. Keep enabled during coverage testing. |
+
+**Gradient palette.** The owner handles this image. [CharacterModels.xml](gamedir/Data-1.13/TableData/CharacterModels.xml) maps material `gradient palette` to `ANIMS\Gltf\Textures\gradient palette.png` with `preserve="true"`. This bypasses automatic scaling and mipmapping and uses exact level-zero point sampling. Leave the image and mapping intact unless requested. Ordinary textures use GENERATE_MIPMAPS and LINEAR_FILTERING, both enabled. This texture is separate from the four JA2 profile color tables. CPU pixels are still required for software fallback, uploads and flash sampling. A pure GPU-only texture lifetime would break these paths.
+
+**Joints and muzzle.** Cache world transforms once per node of the evaluated pose. Each different inverse bind on that node needs its own final skin and normal matrices. Keep the contiguous offsets expected by streamed and resident geometry. Do not retain references across growth of the variant vector. `FindMuzzleTip` computes a local tip at asset preparation. `WeaponAnchor` still transforms it for the current skeleton pose and facing. A static screen position would be wrong. Keep gameplay projectile logic independent of the billboard.
+
+**Shader build.** [TileEngine/CMakeLists.txt](TileEngine/CMakeLists.txt) finds Windows SDK FXC and builds VS, PS, DepthPS, SkinCS, BoundsCS and PackCS at shader model 5.0. The source and compiler are dependencies of the six generated headers. The root target depends on GltfShaders. Use the normal section 2 build after HLSL edits. Check `JA2_FXC` in the CMake cache if configuration fails. Never maintain the generated bytecode by hand. Early setup measurements around 0.8–0.9 seconds fell to roughly 0.09–0.11 seconds in recent runs. Driver and machine state also affect initialization.
+
+### GPU scheduling and failure handling
+
+- `GltfGpu::MapCopy` queues a DXGI completion event when supported. Submission and Map use the shared immediate-context guard. Workers release the guard for the wait. No separate immediate contexts or unbounded worker increases were introduced.
+- `ReadbackSlot::Watchdog` maintains independent per-worker estimates for single and multi-pose jobs, initially 4 and 8 ms. The target is 1.5 times the observed remaining wait plus 1 ms, clamped to 3–16 ms. It follows rises faster than falls. The event wakes the worker immediately. After a timed-out busy probe, the interval doubles to at most 16 ms for that copy. Adaptation uses a steady clock even without logging. Late signals are consumed or the handle is retired before reuse. Preserve nonblocking checks, paced retries, device errors and fallback when events are unavailable.
+- `Occupied` accounts for valid futures. Only eligible reading slots free preparation lanes. Promoted or discarded heavy jobs can still occupy capacity until collection. `Worker::HeavyBatch` identifies grouped eight-direction jobs, normally 16–32 views with current settings, up to 64 at the maximum. `NextLight` permits smaller jobs to pass deferred full cycles. Visible work, forecasts, single-facing rows and blocking preload retain separate behavior. Heavy limit zero disables the restriction. Keep the limit at one for the present baseline.
+- Automatic pressure-based batch sizing was investigated and deferred. Normal batches already use roughly 97% of the four-pose ceiling. If revisited, measure sustained readback pressure by job kind, use hysteresis and preserve deferred samples. Reducing a heavy cycle to one pose currently changes its classification and could defeat the concurrency cap.
+- The packed ceiling **remains 16 KiB per cell**. PackCS checks `8 + pixels + (shadow + 3) / 4 > 4096`. The suggested 32 KiB change was never adopted. Check oversizedBatches and full retries before considering it. A change must coordinate shader bounds, packetRows, dispatch, staging sizes and CPU decoding. Distinguish packet overflow from a clipped 128-pixel canvas.
+
+### Game-loop service and publication
+
+| Point | Game-thread work |
+|---|---|
+| `ServiceGltfEarly` in [gameloop.cpp](Ja2/gameloop.cpp) | Collect at tactical loop entry, then attempt at most one dispatch before simulation. Skip dispatch during pending planning, disabled async or zero cache. |
+| `CollectGltfBeforeDraw` in [renderworld.cpp](TileEngine/renderworld.cpp) | Collect before the world pass. Keep sprite identity stable between dirty bounds and blitting. |
+| `PollGltfRenderSettings` | After tactical rendering, check live settings and dispatch visible or upcoming requests before presentation. |
+| `ServiceGltfWarmup` after presentation | Collect, record RuntimeTick, publish assets and process applicable planning. |
+| Background pass at end of warmup | Collect again and schedule eligible work under normal limits. |
+
+`Collect` tests future readiness without blocking. A finished task holds its slot until collection. Waiting for pickup is different from time on the game thread inserting results. The early hook captured 86.8% of steady-state jobs in the 18:09 run, but early-to-draw averaged only 0.161 ms. Steady collection averaged 3.72 ms before and 4.01 ms afterward. Do not claim a latency win. Consider the early launch opportunity separately. Avoid publishing between measurement and blit or letting workers mutate live caches.
+
+`SpriteCache::Reserve` targets one personalized entry per 2048 budget bytes and one shared base per 8192. At 256 MiB this produced 131,072 and 32,768 buckets, 1,280 KiB of estimated initial MSVC x86 bucket storage. No pixel buffers are preallocated. `Store` uses try_emplace and updates LRU, timeline and memory only for new entries. The capacity-pressure path checks duplicates before evicting. `Collect` assigns a multi-pose key once per change of pose and derives each facing from its original direction. Keep compatible fallback deterministic. Eviction considers up to 48 candidates per victim. Recent A9 runs recorded no evictions, so stressed eviction behavior remains unverified.
+
+## 10. Event-driven appearance cache and drawing contract
+
+### Invalidation and identity
+
+1. `NotifyGltfEquipmentChanged` in [GltfSoldier.h](TileEngine/GltfSoldier.h) advances per-slot revisions. Null or untracked owners advance a global revision. Notifications only record changes or attempted operations. They do not reconstruct an appearance, serialize extra soldier fields or initialize rendering. Use the game thread.
+2. [Weapons.cpp](Tactical/Weapons.cpp) covers HandleTacticalEffectsOfEquipmentChange, including inventory UI and strategic transfers. [Items.cpp](Tactical/Items.cpp) covers soldier swaps, reloads, OAS/NAS attachment changes, item transformations, placement, removals and hand changes. [Interface Panels.cpp](Tactical/Interface%20Panels.cpp) covers backpack status. [Handle Items.cpp](Tactical/Handle%20Items.cpp) covers pickups, drops, throws, giving items, construction and equipment templates. Some calls are conservative and can notify before an operation fails.
+3. `AppearanceFor` validates the slot's unique soldier identity, body, profile, main and off-hand IDs, equipment and asset revisions. It reuses resolved gear on hits. The hand checks guard direct writes. A 500 ms audit checks actual worn gear and defaults on access, at most once per cycle. A missed non-hand mutation may stay stale until the next eligible audit. Zero recorded mismatches only covers observed checks.
+4. Keep original worn pointers for animation family selection and canonical ready visuals for sprite keys. `ModelCache::Dependencies` advances assetRevision at the publication barrier including failures. This lets a pending mesh appear later or a failed family fall back. The global asset generation can rebuild unrelated appearances. Sector and settings resets clear appearance and animation caches.
+5. `ClipFor` remembers state and surface per appearance. `KeyFor` caches clip-to-animation bindings, including pending results until asset publication. It updates the reusable key for direction and time. Planning and queued work must copy that mutable key before reuse. `RequestDraw` borrows it and passes the exact-hit result to RequestVisible. Bounds and draw share preparation and clock, not the result of a permanently frozen animation sample.
+6. `CancelRequests`, background revision checks and plan replacement remove stale owner-specific requests, forecasts and warmup work. Predict keeps overlapping forecasts and updates deadlines. Its scratch key reuses vector capacity. Do not purge old outfit sprites on equipment changes. Switching back can reuse a previous key. Existing workers own snapshots and may finish useful work.
+
+### Blitting and palettes
+
+- `ColorsFor` caches four table references by soldier identity and palette IDs. [Soldier Control.cpp](Tactical/Soldier%20Control.cpp) advances generation on palette load/deletion. Each table caches three outline states × 512 light levels. Keep black distinct from unresolved. Missing palettes use the material's own tint without poisoning a shared table.
+- Body depth rejection precedes palette evaluation. Hidden pixels only survive the even screen-coordinate checkerboard when obscured rendering is enabled. Never update Z for those pixels. Equal body depth passes. Ground shadow depth uses a strict comparison. DARKNESS and OPACITY both equal one in this setup, selecting the stock ShadeTable. Custom blends remain available.
+- `CompressedBody` walks 32-bit run headers followed by literal body pixels. Low byte is length minus one, next byte is source X and upper 16 bits are Y. A full body rectangle skips per-run clipping. The clipped branch advances over every original run and adjusts the source for left clipping. Dispatch selects no-Z, test/write, obscured and depth-strip modes. Keep the strip coordinate relative to the original sprite origin.
+- `CroppedLayer::Visit` remains for raw bodies and shadow masks. Raw storage is used when compression cannot improve size. The binary mask uses three-byte runs and no literal color data. The latest optimization did not add SIMD, change the encoding, inline the palette fast path or alter the flash pass.
+
+## 11. Profiling and reproducible comparisons
+
+The two append-only files are `gamedir/GltfPreload.log` and `gamedir/GltfRuntime.log`. They may be absent from another checkout. The latest measured save was A9, level 0, on 17 December 2026. Runtime rows use time of day. Preserve file order and group by the actual launch, accounting for midnight, repeated clock times and appended prior days. A preload row includes a date. A matching clock time alone does not establish a session.
+
+The current INI enables RUNTIME_LOG at 2000 ms intervals, PROFILE_POSES, PROFILE_SPRITE_CACHE and PROFILE_SPRITE_DRAW. LIVE_RELOAD is off. Detailed timing and pixel counts add overhead. For owner-approved distribution builds disable profiling and runtime logging after collecting a baseline. Never compare a profiled Debug session with an unprofiled Release session as if one code change explained the difference.
+
+| Question | Fields and interpretation |
+|---|---|
+| Did loading complete? | elapsed, gpuSetupMs, sprites added, shared base, player movement/action views, assets pending, active batches and pending queues. The player barrier can finish while optional work continues. |
+| Are mapped requests covered? | hits / (hits + misses). Break misses into compatible, base, vanilla and syncBuilt. Inspect unmapped and assetUnavailable separately. Per-merc missing and differentPose are separate measures. |
+| Are workers blocked? | launch, preparePose, gpuLock, gpuSubmit, mapWait, signalWait, afterSignal, unpackFinish, worker, awaitCollect and awaitDemanded. Several timings overlap. Avoid summing nested timings. |
+| Are notifications healthy? | eventWaits, avgWatchdogMs, eventProbes, mapEarly, mapBusy, mapParks and eventFallbacks. A busy nonblocking Map is a retry, not a lost sprite. |
+| Are jobs being scheduled? | earlyStarts, presentStarts, overlapStarts, peakReadbacks, heavyPeak, heavyDeferrals, heavyBlockedReady, predictionsStarted and lateStarts. Deferrals count passes, not unique jobs. heavyBlockedReady only sees jobs ready at the deferral. |
+| Where did collection happen? | collectEarly, collectBeforeDraw, collectBeforePresent, collectAfterPresent and collectBackground. Compare loopToDraw, serviceGap, readyWorkers, heavyReadyWait and publishTime. Isolate post-load/exit gaps and report both full-session and steady results. |
+| Is the sprite cache growing efficiently? | spriteEntries, baseEntries, spriteBuckets, baseBuckets, reservedBucketKiB, cacheKiB, spriteSavedKiB, evictions, staleEvictions and rejected. hashInsertMs includes rehashMs. poseIndexMs, lruInsertMs and evictionMs are interval totals. |
+| Did invalidation work? | equipmentNotifications, appearanceHits, appearanceRebuilds, equipmentAudits, missedNotifications, assetInvalidations, identityInvalidations and cancelledPredictions. preparationHits/Misses describe last state/surface binding reuse. assetLookupMs, animationLookupMs and canonicalizationMs include planning and can overlap drawing. |
+| Where does draw time go? | drawCalls, boundsCalls, drawFrames, visibleCharacters, drawAvgUs, boundsAvgUs, rendererFrameMs and rendererFrameMaxMs. Stage totals include equipmentMs, clipLookupMs, spriteKeyMs, cacheLookupMs, predictionMs, requestMs, depthSetupMs, paletteSetupMs, bodyDrawMs, shadowDrawMs and flashDrawMs. Draw CPU time excludes worker generation, publication, most scheduling and the rest of JA2. |
+| Which pixels count? | bodyPixels before depth, depthRejectedPixels skipped, palettePixels and fixedColorPixels written. Their identity is bodyPixels = rejected + palette + fixed. paletteMisses includes missing-palette fallback. Run categories describe clipped segments before Z. fullyVisibleDraws means the body rectangle fits, independent of actual visibility. |
+| Is there texture pressure? | texCpuKiB and texGpuKiB are gauges. Inspect changes in cumulative reload, bypass, mip upload, eviction and failure counters. Do not sum successive cumulative snapshots. |
+
+For a metric printed as average/maximum/count, use sum(average × count) / sum(count) and the largest individual maximum. Never average interval peaks for a worst case. Logs round values. For active sessions with idle gaps, summed interval_ms represents reported intervals. Estimate total character CPU milliseconds from the two microsecond averages weighted by their respective calls. Divide by summed drawFrames. Compute throughput as total views divided by elapsed seconds, and peak interval throughput using that interval's actual duration. Worker wall times are concurrent. None of these is a whole-engine FPS measurement.
+
+### Read-only example for the most recent recorded run
+
+Run from the checkout root in PowerShell. This selects the known 75-row segment by its first and last clock labels and the new counter. For another session change the boundaries, check the selected rows and adjust the assertion. This example does not need third-party packages.
+
+```powershell
+@'
+import re
+from pathlib import Path
+lines = Path("gamedir/GltfRuntime.log").read_text(errors="replace").splitlines()
+rows = [line for line in lines if " compressedDraws=" in line]
+start = max(i for i, line in enumerate(rows) if line.startswith("21:03:53 "))
+stop = next(i for i in range(start, len(rows)) if rows[i].startswith("21:06:22 "))
+r = [dict(re.findall(r"(\w+)=([^\s|]+)", line)) for line in rows[start:stop+1]]
+assert len(r) == 75
+def total(key):
+    return sum(float(row[key]) for row in r)
+def weighted(key, weight):
+    return sum(float(row[key])*float(row[weight]) for row in r)
+us = weighted("drawAvgUs", "drawCalls") + weighted("boundsAvgUs", "boundsCalls")
+print("ms/frame", us/1000/total("drawFrames"))
+print("ns/body pixel", total("bodyDrawMs")*1e6/total("bodyPixels"))
+print("exact hit %", 100*total("hits")/(total("hits")+total("misses")))
+print("runtime views/s", total("gpuViews")*1000/total("interval_ms"))
+print("peak interval views/s", max(float(i["gpuViews"])*1000/float(i["interval_ms"]) for i in r))
+for k in ("mapWait","worker","publishTime","awaitDemanded"):
+    samples = [list(map(float, i[k].split("/"))) for i in r if k in i]
+    if samples:
+        print(k, sum(a*n for a,m,n in samples)/sum(n for a,m,n in samples),
+              max(m for a,m,n in samples))
+'@ | python -
+```
+
+## 12. Historical record and current baseline
+
+### A9 preload progression
+
+All times below are local log labels. Each line is a separate observed run. Elapsed includes setup and the load barrier. Changes to required coverage, optional sprites, equipment and driver state affect the comparisons.
+
+| Date and time | Sprites added | Elapsed ms | GPU setup ms | Context |
+|---|---:|---:|---:|---|
+| Dec 15 13:51:28 | 1,216 | 13,634.1 | — | Original CPU, 1,152 required views, cache 6.93/64 MiB |
+| Dec 15 14:43:53 | 1,216 | 1,291.1 | — | Early GPU. Other comparable runs took 1,228.5 and 1,303.6 ms. Historical shorthand was ~1.25 s. |
+| Dec 17 09:31:38 | 4,480 | 1,745.7 | 898.1 | Pre-embedded-shader baseline |
+| Dec 17 16:54:33 | 4,480 | 811.5 | 97.4 | Joint sharing, shader build and batching |
+| Dec 17 17:50:01 | 4,480 | 809.8 | 102.1 | Readback and heavy cap |
+| Dec 17 18:09:39 | 4,480 | 795.8 | 88.8 | Early collection and dispatch |
+| Dec 17 18:29:17 | 4,480 | 884.8 | 105.8 | Sprite map reservation and profiling |
+| Dec 17 18:53:28 | 4,480 | 807.7 | 94.9 | Draw profiling and palette cache |
+| Dec 17 20:06:44 | 5,632 | 645.6 | 97.5 | Event-driven appearances, 1,152 shared bases |
+| Dec 17 21:03:51 | 5,472 | 641.0 | 91.9 | Current compressed drawing, 992 shared bases |
+
+Latest effective preload rate was 8,537 views/s vs 89.2 for the original CPU run, approximately 95.7 times the observed throughput while generating 4.5 times as many sprites. The 20:06 run reached 8,724/s. Do not describe this as a 96× FPS improvement or a controlled same-workload speedup. Single-request latency cannot be inferred by dividing preload wall time by sprite count. The original CPU build lacks comparable per-frame draw instrumentation.
+
+Estimated cache usage went from 5.84 KiB per sprite to 2.48 KiB for the latest mix after subtracting the 1,280 KiB reservation. Estimated capacity rose from roughly 11,200 to 105,000 sprites with the larger budget and lower bytes per view. This is a projection. Sprite size, base quotas and real allocation overhead vary.
+
+### Runtime checkpoints on December 17
+
+| Start | Main observations |
+|---|---|
+| 09:17 | 27,307 runtime GPU views, historical peak about 2,062/s. See section 7 for scope. |
+| 16:54 | 32,297 runtime views, 1,617 event waits, 464 fallbacks, 6,949,274 busy Maps. Mean/max mapWait 6.01/42.73 ms. |
+| 17:50 | 29,081 views, 1,690 event waits, zero fallbacks, 1,666 busy Maps. Mean/max mapWait 3.00/14.66 ms. Heavy peak 1, 1,057 deferrals. Initial 5,472 views in 2.002 s reached 2,733/s. |
+| 18:09 | 22,524 views. Early service started 573 jobs. Publication peaked at 4.36 and 8.72 ms in separate intervals without evictions. Isolated hash growth reproduced comparable spikes. |
+| 18:29 | 39,671 views. 44,151 cached sprites, 109.2 MiB. No runtime rehashes. Maximum publication 0.79 ms. Ordered pose indexing used 269.42 ms out of ~577.91 ms total publication. |
+| 18:53 | 17,963 views. Equipment, clip and key preparation consumed ~64.3% of measured draw CPU. Bounds consumed 41.1% of the same total and overlap those stages. |
+| 20:06 | 24,934 views. Preparation fell from ~4,021 to ~205 ms over similar sessions. 32 notifications, 20 rebuilds, 1,197 audits, zero detected misses. |
+| 21:03 | 25,260 views. Current baseline below. |
+
+| Draw measurement | 18:53 | 20:06 | 21:03 |
+|---|---:|---:|---:|
+| Game-loop samples | 15,188 | 15,165 | 14,966 |
+| Draw calls / bounds calls | 59,882 / 59,750 | 59,260 / 59,196 | 59,729 / 59,728 |
+| Mean characters reaching drawing | 3.57 | 3.72 | 3.83 |
+| Mean / maximum character CPU ms per frame | 0.412 / 1.03 | 0.1465 / 0.73 | 0.1390 / 0.67 |
+| Mean draw / bounds µs | 61.59 / 42.98 | 29.43 / 8.05 | 26.60 / 8.23 |
+| Body drawing total ms | 777.74 | 789.51 | 596.77 |
+| Visited body pixels | 26,871,470 | 27,815,070 | 28,461,538 |
+| Unmapped requests | 5,686 | 2,803 | 2,338 |
+
+### Latest session in detail, 21:03:51–21:06:22
+
+- 75 intervals totaling 150.634 s. Runtime generation averaged ~168 views/s including quiet periods. The busiest interval reported 4,320 in 2.006 s, ~2,154/s. Preload plus logged runtime views total 30,732. The final cache snapshot reports **30,892 entries**, 27,532 personalized plus 3,360 base, using 78,012 KiB. These counters cover different boundaries. Five batches were still active at the preload snapshot. Do not force the counts to agree or assume a proven explanation for the 160-view difference.
+- 57,391 mapped requests, 57,325 exact hits (99.885%), 53 compatible and 13 base substitutions. Zero vanilla substitutions on mapped misses, synchronous builds, tracked missing sprites, empty jobs, CPU-rendered jobs, event failures, split sheets, evictions, rehashes and rejected insertions. There were 57 different-pose draws. 873 prediction starts and none late. A declined unmapped request is outside the mapped hit ratio.
+- 710 background sheets, 2,764 poses, 97.3% average occupancy of the four-pose ceiling. 979 heavy deferrals, five heavyBlockedReady, 681 early launches, 91 watchdog probes, 1,979 busy Maps, zero timer parks and zero oversized batches. Mean/max ms for mapWait 3.06/12.98, worker 4.02/14.71, publishTime 0.184/0.72, awaitDemanded 3.76/6.13. Final texture gauges were 1,274 KiB CPU and 506 KiB GPU with one upload and no mip uploads. This offers little evidence about multi-texture memory pressure.
+- 52 equipment notifications, 121,849 hits, 32 rebuilds, 1,180 audits, 119,119 clip reuse hits, 338 misses. Zero observed missed notifications, asset or identity invalidations or cancelled predictions. Across the two latest sessions there were 2,377 audits, 84 notifications and 52 rebuilds. An unexercised counter is not proof of correct behavior.
+- 57,390 nonempty body draws, all compressed, fully inside the clip rectangle and enabled for obscured rendering. 6,661 used depth strips. Fully inside the clip does not imply unobstructed. Of 28,461,538 visited pixels, 1,652,151 were rejected, 15,393,691 were palette-controlled writes and 11,415,696 fixed writes. Four palette refreshes, 1,899 uncached color computations and 10,227,398 visited shadow pixels.
+- 3,281,489 runs, 57.18 per body and 8.67 pixels per run. Short 651,455 (19.85%), medium 1,075,691 (32.78%), long 1,554,343 (47.37%). Fixed only 1,147,208 (34.96%), palette only 1,032,541 (31.47%), mixed 1,101,740 (33.57%). The counters do not cross-tabulate length and color type.
+- Body cost fell from 28.38 to 20.97 ns per visited pixel, a 26.1% reduction. Whole measured character CPU fell 5.1% vs the preceding run and 66.3% vs 18:53. The final implementation's measured body savings were below the synthetic target. Different visibility, pixel composition and profiling affect direct comparisons.
+
+| Latest measured draw stage | Interval totals summed, ms | Share of character CPU |
+|---|---:|---:|
+| Body pixels | 596.77 | 28.69% |
+| Remaining work and measurement overhead | 348.46 | 16.75% |
+| Prediction management | 297.52 | 14.30% |
+| Cache lookup | 245.90 | 11.82% |
+| Ground shadows | 187.12 | 9.00% |
+| Visible requests | 139.50 | 6.71% |
+| Sprite key | 104.49 | 5.02% |
+| Equipment | 86.12 | 4.14% |
+| Clip lookup | 25.96 | 1.25% |
+| Palette setup | 21.65 | 1.04% |
+| Depth setup | 13.88 | 0.67% |
+| Muzzle flash | 12.89 | 0.62% |
+
+### Animation coverage diagnostics
+
+Cross-check `unmappedByState` against [Animation Control.h](Tactical/Animation%20Control.h), resolved surface, body type, profile, item overrides, set inheritance and frame count. These are draw requests, not unique animation events. No clip or a zero frames-per-direction surface is recorded here. Failed loaded-asset resolution uses assetUnavailable. Do not infer a missing GLB from the state ID alone.
+
+| State | 20:06 requests | 21:03 requests |
+|---|---:|---:|
+| 133 FEM_LOOK | 866 | 511 |
+| 14 END_RIFLE_STAND | 233 | 437 |
+| 137 REG_SPIT | 0 | 286 |
+| 136 REG_PULL | 198 | 198 |
+| 279 DROP_ADJACENT_OBJECT | 93 | 143 |
+| 102 RAISE_RIFLE | 105 | 140 |
+| 103 LOWER_RIFLE | 140 | 140 |
+| 88 PICKUP_ITEM | 0 | 90 |
+| 89 DROP_ITEM | 0 | 90 |
+| 27 AIM_RIFLE_CROUCH | 50 | 84 |
+| 26 READY_RIFLE_CROUCH | 150 | 75 |
+| 331 WALKING_WEAPON_RDY | 383 | 70 |
+| 28 SHOOT_RIFLE_CROUCH | 120 | 40 |
+| 29 END_RIFLE_CROUCH | 97 | 34 |
+| 135 REG_SQUISH | 346 | 0 |
+| 174 FIRE_LOW_STAND | 22 | 0 |
+| Total | 2,803 | 2,338 |
+
+## 13. Validation history and limits
+
+Earlier temporary MSVC x86 harnesses extracted code from the working tree. These were isolated checks, not a committed regression suite. The Release numbers below are optimized microbenchmarks. No full-game Release baseline has been established.
+
+- **Readback** — hardware and WARP copy checks, missing/disabled notification paths and watchdog bounds. Simulated lost notifications recovered on both drivers. Under a heavy synthetic comparison, adaptive waits cut probes 2,350 → 1,624 and busy calls 2,640 → 1,913 across 300 jobs per version. Total wall time rose 6.66 → 7.34 s. The lighter hardware case added 16 probes in 800 copies. Do not equate fewer probes with faster rendering.
+- **Scheduling** — simulated worker caps 0, 1, 2 and 8, overlap, discarded jobs, visible priority, preload exemption, early one-attempt behavior, reserved capacity, pending sector and disabled async. Full game tests still matter for timing and reentrancy.
+- **Publication** — 65,536 synthetic entries in batches of 32. Debug worst batch fell from 14.11 to 0.98 ms after reservation and insertion changes. Ordinary averages stayed around 0.44 ms, ~0.47 with profiling. Duplicate base/personalized entries, full budget, LRU, compatible lookup, reset and zero budget tested. Release reservation prototype peak 3.44 → 0.21 ms.
+- **Drawing** — earlier 128 comparisons covered clipping, depth and checkerboard. All 65,536 input colors were compared for the stock shadow path using a test shade table. Palette IDs, owner changes, generation and request cleanup tested. The appearance harness reused one resolution/selection for 1,000 repeats and exercised switch-back, missed events, pending assets, identity reuse and forecast removal.
+- **Compressed drawing** — 6,144 Debug and 3,072 optimized synthetic comparisons against the previous loop, including raw bodies, negative origins, fully clipped rectangles, equal depth, checkerboard, different Z modes, strips, counters, maximal runs and mixed colors. Median instrumented Debug time for contiguous runs fell from 9.37 to 4.68 µs and fragmented runs from 12.17 to 6.92 µs. Optimized unprofiled results were 2.85 → 1.18 and 3.50 → 1.55 µs. Synthetic fallback colors do not validate actual material art. The A9 run did not exercise clipped or raw bodies.
+- **Asset check at handoff** — the current CheckGltfRig.py run again returned 16 PASS and 10 FAIL. The failures are the ten missing files in section 5. This is separate from the gameplay unmapped table. Do not create substitute exports or change the owner's GLBs to turn the checker green.
+
+## 14. Next work and stopping criteria
+
+The owner explicitly raised diminishing returns. Ordinary character drawing is already inexpensive on the tested machine. Mean 0.139 ms per ~10 ms game loop represents about 1.39% of that interval for the measured drawing and bounds path. Halving body drawing again would save about **0.020 ms/frame**. Halving prediction work would save about 0.010 ms/frame. These are potential savings, not FPS predictions. One bounds plus one draw averaged 34.83 µs. A linear 64-character projection is ~2.23 ms, unverified under real load.
+
+1. **Establish whole-engine context.** Instrument tactical simulation, AI, pathfinding, line of sight, animation updates, world and structure blits, lights, dirty rectangles, UI, presentation, scheduling and idle intervals. Use non-overlapping boundaries and report separate wall time and CPU time where possible. Measure actual frame distributions including p95/p99 and peaks. The existing aggregate averages and maxima cannot reconstruct percentiles. Keep an uninstrumented comparison.
+2. **Stress the actual failure modes.** Repeat the same A9 save and route, then try 32–64 visible actors, unique outfits, simultaneous movement/firing, multi-tile soldiers, camera edges and occlusion. Exercise player and AI swaps, nested attachments, clothing, sling, dropped packs, give/pickup, scripted edits, slot reuse, sector reload and pending/failed assets. Check muzzle flashes and fallback visually. Correlate screenshots or user observations with timestamps and missedNotifications.
+3. **Exercise memory pressure.** Try a reproducible large workload or a temporary lower budget on a test configuration. Record process memory, pool gauges, eviction counts/times, staleEvictions, rejected, rehashes, publishTime, oversize packets and demand misses. Separately test multi-texture GLBs, mip levels and software fallback. Verify protected bases and previously used outfits remain sensible. Restore prior settings. Do not assume the 256 MiB budget was stressed by a 76 MiB run.
+4. **Compare full-game Release and Debug.** Inspect available presets and build outputs first. Keep the known Debug deployment recoverable. Use identical assets, saves, camera, loadouts, cold/warm conditions and logging. Repeat runs and record adapter, driver, build revision and active INIs. Separate time to first playable frame from background population. A newer maximum throughput result alone is insufficient.
+5. **Only then optimize narrower paths.** Consider forecast reuse if timings show repeated work with unchanged samples. Preserve urgency, due dates, direction, asset completion and retries after eviction or failure. Consider immutable outfit identities if hashes and ordered pose indexing remain expensive. Consider cross-tabulating length with color class before SIMD or header changes. Direct cached-palette lookup was inconsistent on fragmented optimized workloads. Leave automatic batch sizing, independent publication queues, persistent workers, a larger packet and further shader changes deferred absent evidence.
+6. **Parallel content backlog.** Section 5 lists missing exports. Resolve the real frame count, clip set and surface behind unmapped counts before requesting art. Validate held-weapon walking, crouched rifle transitions, raising/lowering, pickup/drop and idles. Preserve the remaining animation, equipment, water, blood and corpse work in section 8.
+
+**Suggested starting point for the next session.** Ask which goal the owner wants next if no task is specified. For performance work, the strongest next evidence would come from whole-engine profiling and a stress run. Treat this document as historical context. The live checkout, active mod data and the owner's current request govern the next change.
