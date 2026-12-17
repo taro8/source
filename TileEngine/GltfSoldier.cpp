@@ -12,6 +12,7 @@
 #include <future>
 #include <functional>
 #include <atomic>
+#include <type_traits>
 #include <iomanip>
 #include <limits>
 #include <list>
@@ -1354,6 +1355,7 @@ struct RenderSettings
     unsigned renderWorkers = 4, preloadWorkers = 4;
     unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150, readbackSlots = 2;
     size_t poseCacheBytes = 8 * 1024 * 1024, geometryCacheBytes = 32 * 1024 * 1024;
+    bool profilePoses = false;
     bool compressSprites = true;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
@@ -1398,6 +1400,7 @@ struct RenderSettings
             return fallback;
         };
         liveReload = flag("Debug", "LIVE_RELOAD", false);
+        profilePoses = flag("Debug", "PROFILE_POSES", false);
         runtimeLog = flag("Debug", "RUNTIME_LOG", false);
         runtimeInterval = read("Debug", "RUNTIME_LOG_INTERVAL_MS", 2000, 250, 60000);
         reloadInterval = std::chrono::milliseconds(read("Debug", "RELOAD_INTERVAL_MS", 500, 100, 60000));
@@ -2315,51 +2318,189 @@ bool Sample(const cgltf_animation_sampler& sampler, float time, bool rotation, f
     return true;
 }
 
-using PoseNodes = std::unordered_map<std::string, cgltf_node*>;
-
-bool MakePose(const cgltf_data& model, const cgltf_animation& clip, float time,
-              std::vector<cgltf_node>& pose, PoseNodes& named)
+using NodeIndex = std::unordered_map<std::string, size_t>;
+struct PoseNodes
 {
-    pose.assign(model.nodes, model.nodes + model.nodes_count);
-    named.reserve(pose.size());
-    for (auto& node : pose)
-    {
-        if (node.parent)
-            node.parent = &pose[node.parent - model.nodes];
-        // Skinned objects can share a name with a bone (e.g. head).
-        if (!node.skin && node.name && *node.name && !named.emplace(node.name, &node).second)
-            named[node.name] = nullptr;
-    }
-    bool animated = false;
-    for (size_t i = 0; i < clip.channels_count; ++i)
-    {
-        const auto& channel = clip.channels[i];
-        const auto* source = channel.target_node;
-        if (!source || !source->name || channel.target_path == cgltf_animation_path_type_weights)
-            return false;
-        const auto match = named.find(source->name);
-        if (match == named.end() || !match->second || match->second->has_matrix)
-            return false;
-        auto& target = *match->second;
-        if ((source->parent == nullptr) != (target.parent == nullptr) ||
-            (source->parent && (!source->parent->name || !target.parent->name ||
-             std::string(source->parent->name) != target.parent->name)))
-            return false;
+    const NodeIndex& names;
+    const cgltf_node* nodes;
+};
 
-        float* property = nullptr;
-        switch (channel.target_path)
+// A sample follows one PrepareFrame invocation, including unsuccessful
+// attempts. Only completed samples cross threads, once per pose.
+struct PoseProfile
+{
+    enum Stage { Total, Assembly, SkeletonCache, NodeMap, Channels, Equipment, MeshCache,
+                 BodyBuild, GearBuild, ReplacementBuild, Anchor, Palette, PoseWait, MeshWait,
+                 LockWait, Binding, BindWait, PoseCopy, Count };
+    struct Metric
+    {
+        uint64_t ns = 0, peak = 0, calls = 0;
+        void Add(uint64_t elapsed)
         {
-            case cgltf_animation_path_type_translation: property = target.translation; break;
-            case cgltf_animation_path_type_rotation: property = target.rotation; break;
-            case cgltf_animation_path_type_scale: property = target.scale; break;
-            default: return false;
+            ns += elapsed;
+            peak = (std::max)(peak, elapsed);
+            ++calls;
         }
-        if (!Sample(*channel.sampler, time, channel.target_path == cgltf_animation_path_type_rotation,
-                    property))
-            return false;
-        animated = true;
+    };
+    struct Counts
+    {
+        Metric stages[Count]{};
+        uint64_t failed = 0, joints = 0, parts = 0;
+    } totals;
+    std::mutex guard;
+
+    struct Sample
+    {
+        using Clock = std::chrono::steady_clock;
+        PoseProfile* owner;
+        Counts local;
+        Stage current = Assembly;
+        Clock::time_point start{}, last{};
+        explicit Sample(PoseProfile* profile) : owner(profile)
+        {
+            if (owner) start = last = Clock::now();
+            local.failed = 1;
+        }
+        void Switch(Stage next)
+        {
+            if (!owner) return;
+            const auto now = Clock::now();
+            local.stages[current].ns += std::chrono::duration_cast<std::chrono::nanoseconds>(now-last).count();
+            last = now;
+            current = next;
+        }
+        ~Sample()
+        {
+            if (!owner) return;
+            Switch(Total);
+            local.stages[Total].ns = std::chrono::duration_cast<std::chrono::nanoseconds>(last-start).count();
+            std::lock_guard<std::mutex> lock(owner->guard);
+            auto& out = owner->totals;
+            for (int i = 0; i < Count; ++i)
+                if (i == Total || local.stages[i].ns) out.stages[i].Add(local.stages[i].ns);
+            out.failed += local.failed;
+            out.joints += local.joints;
+            out.parts += local.parts;
+        }
+    };
+    // Nested scopes suspend their parent, keeping stage times exclusive.
+    struct Scope
+    {
+        Sample& sample;
+        Stage previous;
+        Scope(Sample& s, Stage stage) : sample(s), previous(s.current) { sample.Switch(stage); }
+        ~Scope() { sample.Switch(previous); }
+    };
+
+    void Report(std::ostream& out)
+    {
+        Counts snapshot;
+        {
+            std::lock_guard<std::mutex> lock(guard);
+            snapshot = totals;
+            totals = {};
+        }
+        if (!snapshot.stages[Total].calls) return;
+        static constexpr const char* names[] = {"total","assembly","poseCache","nodeMap","channels",
+            "equipment","meshCache","bodyBuild","gearBuild","replacementBuild","anchor","palette",
+            "poseWait","meshWait","cacheLock","bindChannels","bindWait","poseCopy"};
+        static_assert(sizeof(names)/sizeof(*names) == Count);
+        out << " | poseProfileUs failed=" << snapshot.failed << " joints=" << snapshot.joints
+            << " parts=" << snapshot.parts;
+        for (int i = 0; i < Count; ++i)
+        {
+            const auto& m = snapshot.stages[i];
+            if (m.calls) out << ' ' << names[i] << '=' << m.ns/1000.0 << '/' << m.ns/1000.0/m.calls
+                             << '/' << m.peak/1000.0 << '/' << m.calls;
+        }
     }
-    return animated;
+};
+
+// A body and an animation can come from independent GLBs. Resolve the
+// correspondence once, retaining only asset data and pose-relative indices.
+struct AnimationBinding
+{
+    struct Channel
+    {
+        const cgltf_animation_sampler* sampler;
+        size_t node;
+        cgltf_animation_path_type path;
+    };
+    std::once_flag once;
+    bool valid = false;
+    std::vector<Channel> channels;
+
+    bool Bind(const cgltf_data& model, const NodeIndex& names, const cgltf_animation& clip)
+    {
+        channels.reserve(clip.channels_count);
+        for (size_t i = 0; i < clip.channels_count; ++i)
+        {
+            const auto& channel = clip.channels[i];
+            const auto* source = channel.target_node;
+            if (!source || !source->name || !channel.sampler ||
+                !channel.sampler->input || !channel.sampler->output)
+                return false;
+            switch (channel.target_path)
+            {
+                case cgltf_animation_path_type_translation:
+                case cgltf_animation_path_type_rotation:
+                case cgltf_animation_path_type_scale: break;
+                default: return false;
+            }
+            const auto match = names.find(source->name);
+            if (match == names.end() || match->second == SIZE_MAX) return false;
+            const auto& target = model.nodes[match->second];
+            if (target.has_matrix || (source->parent == nullptr) != (target.parent == nullptr) ||
+                (source->parent && (!source->parent->name || !target.parent->name ||
+                 std::strcmp(source->parent->name, target.parent->name) != 0)))
+                return false;
+            channels.push_back({channel.sampler, match->second, channel.target_path});
+        }
+        return !channels.empty();
+    }
+};
+
+struct BodyBindings
+{
+    std::once_flag once;
+    NodeIndex names;
+    std::map<const cgltf_animation*, AnimationBinding> clips;
+
+    void Index(const cgltf_data& model)
+    {
+        names.reserve(model.nodes_count);
+        for (size_t i = 0; i < model.nodes_count; ++i)
+        {
+            const auto& node = model.nodes[i];
+            // Skinned objects may share a bone name. Ambiguous bones are invalid.
+            if (!node.skin && node.name && *node.name)
+            {
+                auto entry = names.emplace(node.name, i);
+                if (!entry.second) entry.first->second = SIZE_MAX;
+            }
+        }
+    }
+};
+
+bool MakePose(PoseProfile::Sample& profile, const cgltf_data& model, const AnimationBinding& binding,
+              float time, std::vector<cgltf_node>& pose)
+{
+    if (!binding.valid) return false;
+    PoseProfile::Scope build(profile, PoseProfile::PoseCopy);
+    pose.assign(model.nodes, model.nodes + model.nodes_count);
+    for (auto& node : pose)
+        if (node.parent) node.parent = &pose[node.parent - model.nodes];
+
+    profile.Switch(PoseProfile::Channels);
+    for (const auto& channel : binding.channels)
+    {
+        auto& target = pose[channel.node];
+        const bool rotation = channel.path == cgltf_animation_path_type_rotation;
+        float* property = rotation ? target.rotation :
+            channel.path == cgltf_animation_path_type_translation ? target.translation : target.scale;
+        if (!Sample(*channel.sampler, time, rotation, property)) return false;
+    }
+    return true;
 }
 
 XMMATRIX WorldMatrix(const cgltf_node& node)
@@ -2371,8 +2512,8 @@ XMMATRIX WorldMatrix(const cgltf_node& node)
 
 const cgltf_node* FindNode(const PoseNodes& named, const char* name)
 {
-    const auto it = name ? named.find(name) : named.end();
-    return it == named.end() ? nullptr : it->second;
+    const auto it = name ? named.names.find(name) : named.names.end();
+    return it == named.names.end() || it->second == SIZE_MAX ? nullptr : named.nodes + it->second;
 }
 
 struct Pixel
@@ -3391,18 +3532,10 @@ struct PosedFrame
 
 struct SkeletonPose
 {
-    // MakePose links parents and the name index into this fixed allocation.
     std::vector<cgltf_node> nodes;
-    PoseNodes named;
+    const NodeIndex* names = nullptr; // Owned by this SharedPreparation generation.
 
-    size_t Bytes() const
-    {
-        size_t bytes = sizeof(*this) + nodes.capacity() * sizeof(cgltf_node) +
-                       named.bucket_count() * sizeof(void*);
-        for (const auto& pair : named)
-            bytes += sizeof(pair) + pair.first.capacity() + 4 * sizeof(void*);
-        return bytes;
-    }
+    size_t Bytes() const { return sizeof(*this) + nodes.capacity()*sizeof(cgltf_node); }
 };
 
 // One producer per key. Waiters share the result, while unrelated poses and
@@ -3428,8 +3561,14 @@ public:
     explicit PreparationCache(size_t bytes) : budget(bytes) {}
 
     template<class Build>
-    std::shared_ptr<const Value> Get(const Key& key, Build build)
+    std::shared_ptr<const Value> Get(const Key& key, PoseProfile::Sample& profile, Build build)
     {
+        constexpr bool skeleton = std::is_same_v<Value, SkeletonPose>;
+        PoseProfile::Scope lookup(profile, skeleton ? PoseProfile::SkeletonCache : PoseProfile::MeshCache);
+        const auto acquire = [&]() {
+            PoseProfile::Scope waiting(profile, PoseProfile::LockWait);
+            return std::unique_lock<std::mutex>(guard);
+        };
         const auto create = [&]() -> std::shared_ptr<const Value> {
             auto result = std::make_shared<Value>();
             return build(*result) ? result : nullptr;
@@ -3438,7 +3577,7 @@ public:
 
         std::shared_ptr<Entry> entry;
         {
-            std::lock_guard<std::mutex> lock(guard);
+            auto lock = acquire();
             const auto found = entries.find(key);
             if (found != entries.end())
             {
@@ -3457,10 +3596,15 @@ public:
                 entries.emplace(key, entry);
             }
         }
+        // The first thread reaching call_once can differ from the thread
+        // that inserted the entry. Charge only non-producers for sharing it.
+        bool producer = false;
+        profile.Switch(profile.current); // Start a fresh interval for call_once.
         std::call_once(entry->once, [&] {
+            producer = true;
             auto value = create();
             const size_t bytes = value ? value->Bytes() + sizeof(Entry) + 2 * sizeof(Key) + 96 : 0;
-            std::lock_guard<std::mutex> lock(guard);
+            auto lock = acquire();
             entry->value = std::move(value);
             if (!bytes || bytes > budget)
             {
@@ -3480,6 +3624,8 @@ public:
                 ++evictions;
             }
         });
+        if (!producer && profile.owner)
+            profile.current = skeleton ? PoseProfile::PoseWait : PoseProfile::MeshWait;
         return entry->value;
     }
 
@@ -3496,16 +3642,47 @@ struct SharedPreparation
 {
     using PoseKey = std::tuple<uintptr_t, uintptr_t, float>;
     using MeshKey = std::tuple<PoseKey, uintptr_t, uintptr_t, bool>;
+    // Stable map entries live until sector reset or settings reload. Workers
+    // hold the generation, and GLB assets outlive it. Never store posed nodes.
+    std::mutex bindingGuard;
+    std::map<const cgltf_data*, BodyBindings> bodies;
+    PoseProfile profile;
     PreparationCache<PoseKey, SkeletonPose> poses;
     PreparationCache<MeshKey, PosedMesh> geometry;
 
     explicit SharedPreparation(const RenderSettings& cfg)
         : poses(cfg.poseCacheBytes), geometry(cfg.geometryCacheBytes) {}
 
+    bool Evaluate(PoseProfile::Sample& sample, const SpriteKey& key, SkeletonPose& result)
+    {
+        BodyBindings* body;
+        AnimationBinding* binding;
+        {
+            PoseProfile::Scope wait(sample, PoseProfile::LockWait);
+            std::lock_guard<std::mutex> lock(bindingGuard);
+            body = &bodies[key.model];
+            binding = &body->clips[key.animation];
+        }
+        {
+            PoseProfile::Scope wait(sample, PoseProfile::BindWait);
+            std::call_once(body->once, [&] {
+                PoseProfile::Scope index(sample, PoseProfile::NodeMap);
+                body->Index(*key.model);
+            });
+            std::call_once(binding->once, [&] {
+                PoseProfile::Scope bind(sample, PoseProfile::Binding);
+                binding->valid = binding->Bind(*key.model, body->names, *key.animation);
+            });
+        }
+        result.names = &body->names;
+        return MakePose(sample, *key.model, *binding, key.time, result.nodes);
+    }
+
     void Report(std::ostream& out)
     {
         poses.Report(out, "pose");
         geometry.Report(out, "geometry");
+        profile.Report(out);
     }
 };
 
@@ -4164,14 +4341,15 @@ FlashAnchor WeaponAnchor(const cgltf_data& asset, const XMMATRIX& delta, float s
 template<class Sources>
 bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, SharedPreparation& shared, bool allowSkinning = true)
 {
+    PoseProfile::Sample profile(config.profilePoses ? &shared.profile : nullptr);
     const SharedPreparation::PoseKey poseKey{reinterpret_cast<uintptr_t>(key.model),
         reinterpret_cast<uintptr_t>(key.animation), key.time};
-    const auto skeleton = shared.poses.Get(poseKey, [&](SkeletonPose& result) {
-        return MakePose(*key.model, *key.animation, key.time, result.nodes, result.named);
+    const auto skeleton = shared.poses.Get(poseKey, profile, [&](SkeletonPose& result) {
+        return shared.Evaluate(profile, key, result);
     });
     if (!skeleton) return false;
     const auto& pose = skeleton->nodes;
-    const auto& named = skeleton->named;
+    const PoseNodes named{*skeleton->names, pose.data()};
     // The attachment identity distinguishes skinned, socket and sling transforms.
     // The base and a replacement can use the same file with different bindings.
     const auto* bindPose = allowSkinning && config.useGpu && config.gpuSkinning ? pose.data() : nullptr;
@@ -4225,14 +4403,19 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
         return PrepareMesh(mesh, *asset, asset->nodes, &named, socket, config, false, false, socket ? nullptr : bindPose);
     };
     const auto attach = [&](const Gear* gear) {
+        PoseProfile::Scope equipment(profile, PoseProfile::Equipment);
         const auto* asset = config.Load(gear->path);
         if (!asset) return false;
-        const auto mesh = shared.geometry.Get(meshKey(asset, gear, false),
-            [&](PosedMesh& result) { return prepare(gear, asset, result); });
+        const auto mesh = shared.geometry.Get(meshKey(asset, gear, false), profile,
+            [&](PosedMesh& result) {
+                PoseProfile::Scope build(profile, PoseProfile::GearBuild);
+                return prepare(gear, asset, result);
+            });
         if (!mesh) return false;
         frame.Append(mesh);
         if (key.needsAnchor && gear->slot == HANDPOS && gear->flashScale > 0)
         {
+            PoseProfile::Scope anchor(profile, PoseProfile::Anchor);
             const bool local = gear->socket != "-";
             const auto* joint = FindNode(named, local ? gear->socket.c_str() : "weapon.r");
             if (joint)
@@ -4255,8 +4438,9 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
                 const auto* bodyPart = config.Load(gear->bodyPath);
                 if (bodyPart)
                 {
-                    const auto replacement = shared.geometry.Get(meshKey(bodyPart, nullptr, false),
+                    const auto replacement = shared.geometry.Get(meshKey(bodyPart, nullptr, false), profile,
                         [&](PosedMesh& result) {
+                            PoseProfile::Scope build(profile, PoseProfile::ReplacementBuild);
                             return PrepareMesh(result, *bodyPart, bodyPart->nodes, &named, nullptr, config, true, false, bindPose);
                         });
                     if (replacement && std::any_of(replacement->parts.begin(), replacement->parts.end(),
@@ -4291,7 +4475,8 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
                 filled = attach(gear);
         }
     const auto bodyStart = frame.parts.size();
-    const auto body = shared.geometry.Get(meshKey(key.model, nullptr, true), [&](PosedMesh& result) {
+    const auto body = shared.geometry.Get(meshKey(key.model, nullptr, true), profile, [&](PosedMesh& result) {
+        PoseProfile::Scope build(profile, PoseProfile::BodyBuild);
         return PrepareMesh(result, *key.model, pose.data(), nullptr, nullptr, config, true, false, bindPose);
     });
     if (!body) return false;
@@ -4301,7 +4486,14 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     if (frame.parts.empty()) return false;
     // Preserve the original body-first depth tie order on CPU and GPU.
     std::rotate(frame.parts.begin(), frame.parts.begin() + bodyStart, frame.parts.end());
-    if (bindPose) frame.BuildPalette(pose);
+    if (bindPose)
+    {
+        PoseProfile::Scope matrices(profile, PoseProfile::Palette);
+        frame.BuildPalette(pose);
+    }
+    profile.local.failed = 0;
+    profile.local.joints = frame.palette.size();
+    profile.local.parts = frame.parts.size();
     return true;
 }
 
