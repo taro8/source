@@ -36,6 +36,7 @@ class GltfGpu
     std::atomic<HRESULT> status{S_FALSE};
     std::unique_ptr<Library> runtime;
     Ptr<ID3D11Device> device;
+    Ptr<IDXGIDevice2> completionDevice;
     Ptr<ID3D11DeviceContext> context;
     Ptr<ID3D11VertexShader> vs;
     Ptr<ID3D11PixelShader> ps, depthPS;
@@ -104,6 +105,8 @@ class GltfGpu
         const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
         Check(create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION,
                      &device, nullptr, &context));
+        // Optional DXGI 1.2 notification. Older runtimes use nonblocking Map.
+        device.As(&completionDevice);
         Library compiler(L"d3dcompiler_47.dll");
         const auto compile = compiler.Get<decltype(&D3DCompile)>("D3DCompile");
         static constexpr char shader[] =
@@ -316,7 +319,6 @@ class GltfGpu
         EnsureStaging(staging);
         const D3D11_BOX box{0,0,0,count*imageSize,ground ? 2u*imageSize : UINT(imageSize),1};
         context->CopySubresourceRegion(staging.Get(),0,0,0,0,output.Get(),0,&box);
-        context->Flush();
     }
 
     static void ReadCell(SpriteRaster& raster, const D3D11_MAPPED_SUBRESOURCE& map,
@@ -360,6 +362,58 @@ class GltfGpu
     }
 
 public:
+    struct ReadbackSlot
+    {
+        std::atomic<bool> reading{false};
+        struct CloseEvent { void operator()(HANDLE event) const { CloseHandle(event); } };
+        std::unique_ptr<void, CloseEvent> ready;
+    };
+
+private:
+    // Called with the immediate context locked immediately after CopySubresourceRegion.
+    // Only the worker owning this staging texture can map it or reuse its event.
+    D3D11_MAPPED_SUBRESOURCE MapCopy(std::unique_lock<std::mutex>& lock, ID3D11Texture2D* staging,
+                                     JobTimes& timing, ReadbackSlot* pipeline,
+                                     std::vector<Vertex>& vertices, std::vector<UINT>& indices)
+    {
+        if (pipeline && completionDevice)
+        {
+            auto& ready = pipeline->ready;
+            if (!ready) ready.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+            if (ready && FAILED(completionDevice->EnqueueSetEvent(ready.get())))
+                ready.reset();
+        }
+        context->Flush();
+        timing.sent = timing.Now();
+        if (pipeline) pipeline->reading.store(true);
+        lock.unlock();
+        std::vector<Vertex>().swap(vertices);
+        std::vector<UINT>().swap(indices);
+        if (pipeline && pipeline->ready)
+        {
+            timing.eventWait = true;
+            // Do not reuse a delayed signal for the next copy. Map remains
+            // authoritative even if notification is missing or unsupported.
+            if (WaitForSingleObject(pipeline->ready.get(), 4) != WAIT_OBJECT_0)
+            {
+                timing.eventFallback = true;
+                pipeline->ready.reset();
+            }
+        }
+        D3D11_MAPPED_SUBRESOURCE map{};
+        for (;;)
+        {
+            lock.lock();
+            const auto hr = context->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
+            lock.unlock();
+            if (hr != DXGI_ERROR_WAS_STILL_DRAWING) { Check(hr); break; }
+            SwitchToThread();
+        }
+        timing.mapped = timing.Now();
+        return map;
+    }
+
+public:
     using Views = std::vector<std::pair<unsigned, RenderedSprite>>;
     HRESULT Status() const { return status.load(); }
 
@@ -383,7 +437,8 @@ public:
     }
 
     bool Draw(SpriteRaster& rasterizer, const RenderSettings& cfg, const PosedFrame& frame,
-              unsigned start, unsigned mask, Ptr<ID3D11Texture2D>& staging, Views& result)
+              unsigned start, unsigned mask, Ptr<ID3D11Texture2D>& staging, Views& result,
+              ReadbackSlot* pipeline = nullptr)
     {
         if (FAILED(Status()) || !mask || cfg.lights.size() > 32) return false;
         try
@@ -466,18 +521,7 @@ public:
             timing.locked = timing.Now();
             if (!EnsureReady()) return false;
             Submit(scene, cfg, frame, vertices, indices, shadows, ground, staging);
-            timing.sent = timing.Now();
-            D3D11_MAPPED_SUBRESOURCE map{};
-            for (;;)
-            {
-                const auto hr = context->Map(staging.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
-                if (hr != DXGI_ERROR_WAS_STILL_DRAWING) { Check(hr); break; }
-                lock.unlock();
-                SwitchToThread();
-                lock.lock();
-            }
-            lock.unlock();
-            timing.mapped = timing.Now();
+            const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices);
             try
             {
                 for (unsigned i = 0; i < count; ++i)
@@ -500,6 +544,7 @@ public:
         }
         catch (HRESULT error) { status.store(error); }
         catch (const std::exception&) { status.store(E_FAIL); }
+        if (pipeline) pipeline->reading.store(false); // CPU fallback needs a preparation lane again.
         result.clear();
         return false;
     }

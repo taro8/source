@@ -30,6 +30,7 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <d3d11.h>
+#include <dxgi1_2.h>
 #include <d3dcompiler.h>
 #pragma pop_macro("CINTERFACE")
 
@@ -1348,7 +1349,7 @@ struct RenderSettings
         unsigned turn = 70, queued = 35, current = 25, first = 15, aging = 10;
     } priority;
     unsigned renderWorkers = 4, preloadWorkers = 4;
-    unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150;
+    unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150, readbackSlots = 2;
     size_t poseCacheBytes = 8 * 1024 * 1024, geometryCacheBytes = 32 * 1024 * 1024;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
@@ -1453,6 +1454,7 @@ struct RenderSettings
         renderWorkers = read("Performance", "RENDER_WORKERS", 4, 1, 4);
         reservedWorkers = (std::min)(renderWorkers - 1,
             static_cast<unsigned>(read("Performance", "RESERVED_WORKERS", 1, 0, 3)));
+        readbackSlots = read("Performance", "GPU_READBACK_SLOTS", 2, 0, 4);
         predictFrames = read("Performance", "PREDICT_FRAMES", 3, 0, 8);
         deadlineWeight = read("Priorities", "DEADLINE", 150, 0, 1000);
         preloadWorkers = read("Performance", "PRELOAD_WORKERS", renderWorkers, 1, 4);
@@ -4120,6 +4122,7 @@ struct JobTimes
     using Clock = std::chrono::steady_clock;
     using Stamp = Clock::time_point;
     Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, mapped{}, finished{};
+    bool eventWait = false, eventFallback = false;
     Stamp Now() const { return submitted == Stamp{} ? Stamp{} : Clock::now(); }
     struct Finish
     {
@@ -4190,7 +4193,7 @@ class FacingRenderer
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
     size_t gpuViews = 0, cpuViews = 0;
     double gpuInitMs = 0;
-    unsigned reservedReadbacks = 0;
+    unsigned reservedReadbacks = 0, preloadOverlaps = 0;
     Config& config;
     SpriteCache cache;
     // A settings reload starts a fresh generation. Old workers only retain
@@ -4268,6 +4271,7 @@ class FacingRenderer
         size_t hits = 0, compatible = 0, base = 0, vanilla = 0, assets = 0, unmapped = 0;
         size_t gpu = 0, cpu = 0, failed = 0, rejected = 0, replaced = 0, predictions = 0;
         size_t peak = 0, samples = 0, busy = 0, full = 0, backlog = 0, syncMiss = 0;
+        size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
         Timing visibleWait, predictionWait, launch, pose, gpuLock, submit, readback, finish, software, job, collect, sync;
     } stats;
@@ -4322,10 +4326,42 @@ class FacingRenderer
         unsigned mask = 0, demanded = 0;
         bool discard = false, prediction = false;
         std::atomic<bool> yieldTurns{false};
+        // Submission releases a preparation lane, not the staging texture.
+        // The future still owns this slot until the game thread collects it.
+        GltfGpu::ReadbackSlot pipeline;
         // Destroy the future before any scratch data used by its task.
         std::future<Batch> task;
     };
-    std::array<Worker, 4> workers;
+    // Four preparation lanes plus up to four independent readback slots.
+    // No thread waits for a slot. The scheduler only starts work that fits.
+    std::array<Worker, 8> workers;
+
+    unsigned ReadbackSlots() const
+    {
+        return config.useGpu && config.asyncRendering && !FAILED(gpu.Status())
+            ? config.readbackSlots : 0;
+    }
+
+    struct Occupancy
+    {
+        unsigned total = 0, reading = 0;
+        unsigned Lanes(unsigned extra) const
+        {
+            return total - (std::min)(reading, extra);
+        }
+    };
+
+    Occupancy Occupied(bool includeDiscarded = true) const
+    {
+        Occupancy result;
+        for (const auto& worker : workers)
+            if (worker.task.valid() && (includeDiscarded || !worker.discard))
+            {
+                ++result.total;
+                result.reading += worker.pipeline.reading.load();
+            }
+        return result;
+    }
 
     bool InFlight(const SpriteKey& key, bool demand)
     {
@@ -4372,6 +4408,7 @@ class FacingRenderer
         if (Logging())
             scratch->times.submitted = Clock::now();
         worker.yieldTurns.store(false);
+        worker.pipeline.reading.store(false);
         worker.task = std::async(std::launch::async,
             [this, scratch, shared = preparation, sources = std::move(sources), key = std::move(key), mask, posed, queueTurns, &worker,
              frame = std::move(frame)]() mutable {
@@ -4385,7 +4422,8 @@ class FacingRenderer
                     times.prepared = times.Now();
                 scratch->UpdateOutline(*sources);
                 if (sources->useGpu && gpu.Draw(*scratch, *sources, frame, key.direction, mask,
-                                                worker.readback, result.sprites))
+                                                worker.readback, result.sprites,
+                                                sources->readbackSlots ? &worker.pipeline : nullptr))
                 {
                     result.hardware = true;
                     if (queueTurns)
@@ -4434,6 +4472,8 @@ class FacingRenderer
             {
                 stats.gpuLock.Add(t.locking, t.locked);
                 stats.submit.Add(t.locked, t.sent);
+                stats.eventWaits += t.eventWait;
+                stats.eventFallbacks += t.eventFallback;
                 stats.readback.Add(t.sent, t.mapped);
                 stats.finish.Add(t.mapped, t.finished);
             }
@@ -4735,7 +4775,7 @@ public:
     void PrepareGpu()
     {
         gpuInitMs = 0;
-        reservedReadbacks = 0;
+        reservedReadbacks = preloadOverlaps = 0;
         if (!config.useGpu || config.bodies.empty() || FAILED(gpu.Status()))
             return;
 
@@ -4748,7 +4788,7 @@ public:
             {
                 const auto count = config.preloadBudget.count() ?
                     (std::max)(config.preloadWorkers, config.renderWorkers) : config.renderWorkers;
-                for (unsigned i = 0; i < count; ++i)
+                for (unsigned i = 0; i < count + ReadbackSlots(); ++i)
                 {
                     // A discarded job from the previous sector may still own this surface.
                     auto& worker = workers[i];
@@ -4796,6 +4836,7 @@ public:
             << " gpuSetupMs=" << gpuInitMs << " readbacksReady=" << reservedReadbacks
             << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
+            << " readbackSlots=" << ReadbackSlots() << " overlapStarts=" << preloadOverlaps
             << " | player movement/action views=" << movementReady << "/" << movementExpected
             << std::setprecision(2) << " | cache=" << cache.UsedBytes() / mib << "/"
             << cache.BudgetBytes() / mib << " MiB (" << percent << "%)"
@@ -4869,9 +4910,9 @@ public:
         if (!Logging()) return;
         const auto now = Clock::now();
         if (stats.start == Clock::time_point{}) stats.start = now;
-        size_t active = 0;
-        for (auto& worker : workers)
-            active += worker.task.valid() && !worker.discard;
+        const auto occupancy = Occupied(false);
+        const auto active = occupancy.Lanes(ReadbackSlots());
+        stats.peakReadbacks = (std::max)(stats.peakReadbacks, size_t(occupancy.reading));
         ++stats.samples;
         stats.busy += active;
         stats.full += active >= config.renderWorkers;
@@ -4901,6 +4942,8 @@ public:
                     << std::fixed << std::setprecision(2) << " avgActive=" << double(stats.busy) / stats.samples
                     << " fullPct=" << 100.0 * stats.full / stats.samples << " peakVisible=" << stats.backlog
                     << " replacedVisible=" << stats.replaced << " replacedPrediction=" << stats.predictions
+                    << " readbackSlots=" << ReadbackSlots() << " peakReadbacks=" << stats.peakReadbacks
+                    << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
                     << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
                     << " lateStarts=" << stats.lateStarts
                     << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
@@ -5177,12 +5220,13 @@ public:
                 Collect(worker);
             if (collectOnly)
                 return;
-            unsigned active = 0;
-            for (auto& worker : workers)
-                active += worker.task.valid();
+            const auto occupied = Occupied();
+            unsigned active = occupied.Lanes(ReadbackSlots());
+            const unsigned limit = loadingPlayer ? config.preloadWorkers : config.renderWorkers;
+            unsigned total = occupied.total;
             for (auto& worker : workers)
             {
-                if (active >= (loadingPlayer ? config.preloadWorkers : config.renderWorkers))
+                if (active >= limit)
                     break;
                 // Only visible requests can consume reserved runtime slots.
                 const bool urgentOnly = !preloading && active >= config.renderWorkers - config.reservedWorkers;
@@ -5191,7 +5235,18 @@ public:
                 if (!worker.task.valid())
                 {
                     Dispatch(worker, urgentOnly);
-                    active += worker.task.valid();
+                    if (worker.task.valid())
+                    {
+                        const unsigned normalLimit = preloading || worker.demanded
+                            ? limit : limit - config.reservedWorkers;
+                        if (total >= normalLimit)
+                        {
+                            if (preloading) ++preloadOverlaps;
+                            else if (Logging()) ++stats.overlapStarts;
+                        }
+                        ++active;
+                        ++total;
+                    }
                 }
             }
             if (!visible.empty())
@@ -5319,23 +5374,22 @@ private:
     void StartUncovered()
     {
         Worker* idle = nullptr;
-        unsigned active = 0;
         for (auto& worker : workers)
         {
             if (!worker.task.valid())
-                idle = &worker;
-            else
             {
-                ++active;
-                if (!worker.demanded)
-                    worker.yieldTurns.store(true);
+                if (!idle) idle = &worker;
             }
+            else if (!worker.demanded)
+                worker.yieldTurns.store(true);
         }
-        if (idle && active < config.renderWorkers)
+        const auto occupied = Occupied();
+        if (idle && occupied.Lanes(ReadbackSlots()) < config.renderWorkers)
         {
             try
             {
-                DispatchVisible(*idle, true);
+                if (DispatchVisible(*idle, true) && occupied.total >= config.renderWorkers && Logging())
+                    ++stats.overlapStarts;
             }
             catch (const std::exception&)
             {
