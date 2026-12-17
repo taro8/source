@@ -5091,6 +5091,10 @@ struct DrawProfile
 {
     unsigned draws = 0, bounds = 0, frames = 0, visible = 0, paletteRefreshes = 0;
     uint64_t bodyPixels = 0, palettePixels = 0, paletteMisses = 0, rejected = 0, shadowPixels = 0;
+    unsigned compressedDraws = 0, rawDraws = 0, fullyVisibleDraws = 0, clippedDraws = 0;
+    unsigned depthStripDraws = 0, obscuredDraws = 0;
+    uint64_t runPixels = 0, shortRuns = 0, mediumRuns = 0, longRuns = 0;
+    uint64_t fixedColorRuns = 0, paletteRuns = 0, mixedRuns = 0;
     double draw = 0, measure = 0, frame = 0, worst = 0;
     double equipment = 0, clip = 0, key = 0, lookup = 0, request = 0, predict = 0;
     double depth = 0, palettes = 0, body = 0, shadow = 0, flash = 0;
@@ -5106,6 +5110,7 @@ struct DrawProfile
 
     void Report(std::ostream& out) const
     {
+        const auto runs = shortRuns + mediumRuns + longRuns;
         out << " | drawCalls=" << draws << " boundsCalls=" << bounds << " drawFrames=" << frames
             << " visibleCharacters=" << (frames ? double(visible)/frames : 0)
             << " rendererFrameMs=" << (frames ? (draw + measure)/frames : 0)
@@ -5118,7 +5123,14 @@ struct DrawProfile
             << " shadowDrawMs=" << shadow << " flashDrawMs=" << flash
             << " paletteRefreshes=" << paletteRefreshes << " bodyPixels=" << bodyPixels
             << " palettePixels=" << palettePixels << " paletteMisses=" << paletteMisses
-            << " depthRejectedPixels=" << rejected << " shadowPixels=" << shadowPixels;
+            << " depthRejectedPixels=" << rejected << " shadowPixels=" << shadowPixels
+            << " compressedDraws=" << compressedDraws << " rawDraws=" << rawDraws
+            << " fullyVisibleDraws=" << fullyVisibleDraws << " clippedDraws=" << clippedDraws
+            << " depthStripDraws=" << depthStripDraws << " obscuredDraws=" << obscuredDraws
+            << " bodyRuns=" << runs << " avgRunLength=" << (runs ? double(runPixels)/runs : 0.)
+            << " shortRuns=" << shortRuns << " mediumRuns=" << mediumRuns << " longRuns=" << longRuns
+            << " fixedColorPixels=" << bodyPixels - rejected - palettePixels
+            << " fixedColorRuns=" << fixedColorRuns << " paletteRuns=" << paletteRuns << " mixedRuns=" << mixedRuns;
     }
 };
 
@@ -7435,6 +7447,109 @@ void RestartGltfFireAnimation(UINT16 slot)
 
 // Shared, unlit billboard composited after the cached sprite on either
 // backend. Local plane X is forward and Z is down. Keep the authored origin.
+namespace
+{
+// Only the body uses 32-bit run headers followed by literal pixels. The shadow
+// mask has a different encoding and continues to use CroppedLayer::Visit.
+struct CompressedBody
+{
+    FacingRenderer& renderer;
+    const FacingRenderer::BodyTables& colors;
+    const CroppedLayer<UINT32>& layer;
+    const SGPRect& bounds;
+    int x, y;
+    UINT16* color;
+    UINT16* depth;
+    size_t stride;
+    UINT16 z;
+    DrawProfile* profile;
+    bool full;
+
+    template<bool Test, bool Write, bool Obscured, bool Strips>
+    void Draw(const UINT16* columns) const
+    {
+        const auto* src = layer.pixels.data();
+        const auto* end = src + layer.pixels.size();
+        while (src < end)
+        {
+            const UINT32 header = *src++;
+            const int py = y + int(header >> 16);
+            const int start = x + int((header >> 8) & 255);
+            const int length = 1 + int(header & 255);
+            const auto* run = src;
+            src += length;
+            int first = start, stop = start + length;
+            if (!full)
+            {
+                if (py >= bounds.iBottom) break;
+                if (py < bounds.iTop) continue;
+                first = (std::max)(first, int(bounds.iLeft));
+                stop = (std::min)(stop, int(bounds.iRight));
+                if (first >= stop) continue;
+                run += first - start;
+            }
+
+            auto offset = py * stride + first;
+            unsigned tinted = 0;
+            for (int px = first; px < stop; ++px, ++offset, ++run)
+            {
+                UINT32 pixel = *run;
+                if (profile) tinted += (pixel >> 17) != 0;
+                if constexpr (Test)
+                {
+                    const UINT16 pixelZ = Strips ? columns[px - x] : z;
+                    if (depth[offset] > pixelZ)
+                    {
+                        // Only the even screen-space checkerboard survives.
+                        // Obscured pixels never change the depth buffer.
+                        if (!Obscured || ((px + py) & 1))
+                        {
+                            if (profile) ++profile->rejected;
+                            continue;
+                        }
+                    }
+                    else if constexpr (Write)
+                        depth[offset] = pixelZ;
+                }
+                if (pixel >> 17)
+                {
+                    if (profile) ++profile->palettePixels;
+                    pixel = renderer.ResolveColor(pixel, colors, profile);
+                }
+                color[offset] = static_cast<UINT16>(pixel);
+            }
+            if (profile)
+            {
+                const unsigned count = stop - first;
+                profile->bodyPixels += count;
+                profile->runPixels += count;
+                if (count < 4) ++profile->shortRuns;
+                else if (count < 8) ++profile->mediumRuns;
+                else ++profile->longRuns;
+                if (!tinted) ++profile->fixedColorRuns;
+                else if (tinted == count) ++profile->paletteRuns;
+                else ++profile->mixedRuns;
+            }
+        }
+    }
+
+    template<bool Strips>
+    void DrawDepth(const UINT16* columns, bool write, bool obscured) const
+    {
+        if (obscured)
+        {
+            if (write) Draw<true, true, true, Strips>(columns);
+            else Draw<true, false, true, Strips>(columns);
+        }
+        else
+        {
+            if (write) Draw<true, true, false, Strips>(columns);
+            else Draw<true, false, false, Strips>(columns);
+        }
+    }
+};
+}
+
 struct FlashBillboard
 {
     PixelLease texture;
@@ -7671,27 +7786,51 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     }
     const auto colors = renderer.ColorsFor(soldier, profile);
     sample.Finish(&DrawProfile::palettes);
-    bodyLayer.Visit(x, y, bodyBounds.iLeft, bodyBounds.iTop, bodyBounds.iRight, bodyBounds.iBottom,
-        [&](int px, int py, UINT32 pixel) {
-            if (profile) ++profile->bodyPixels;
-            const auto offset = py * stride + px;
-            const auto pixelZ = testZ ? depthAt(px) : z;
-            const bool hidden = testZ && depth[offset] > pixelZ;
-            // Keep the obscured checkerboard, but never write depth for it.
-            if (hidden && (!obscured || ((px + py) & 1)))
-            {
-                if (profile) ++profile->rejected;
-                return;
-            }
-            if (pixel >> 17)
-            {
-                if (profile) ++profile->palettePixels;
-                pixel = renderer.ResolveColor(pixel, colors, profile);
-            }
-            color[offset] = static_cast<UINT16>(pixel);
-            if (testZ && writeZ && !hidden)
-                depth[offset] = pixelZ;
-        });
+    if (bodyBounds.iLeft < bodyBounds.iRight && bodyBounds.iTop < bodyBounds.iBottom &&
+        !bodyLayer.pixels.empty())
+    {
+        const bool full = bodyBounds.iLeft == x + bodyLayer.left && bodyBounds.iRight == x + bodyLayer.right &&
+                          bodyBounds.iTop == y + bodyLayer.top && bodyBounds.iBottom == y + bodyLayer.bottom;
+        if (profile)
+        {
+            ++(bodyLayer.compressed ? profile->compressedDraws : profile->rawDraws);
+            ++(full ? profile->fullyVisibleDraws : profile->clippedDraws);
+            profile->depthStripDraws += testZ && strips;
+            profile->obscuredDraws += testZ && obscured;
+        }
+        if (bodyLayer.compressed)
+        {
+            const CompressedBody body{renderer, colors, bodyLayer, bodyBounds, x, y, color, depth,
+                                      stride, z, profile, full};
+            if (!testZ) body.Draw<false, false, false, false>(nullptr);
+            else if (strips) body.DrawDepth<true>(columnZ.data(), writeZ, obscured);
+            else body.DrawDepth<false>(nullptr, writeZ, obscured);
+        }
+        else
+        {
+            bodyLayer.Visit(x, y, bodyBounds.iLeft, bodyBounds.iTop, bodyBounds.iRight, bodyBounds.iBottom,
+                [&](int px, int py, UINT32 pixel) {
+                    if (profile) ++profile->bodyPixels;
+                    const auto offset = py * stride + px;
+                    const auto pixelZ = testZ ? depthAt(px) : z;
+                    const bool hidden = testZ && depth[offset] > pixelZ;
+                    // Keep the obscured checkerboard, but never write depth for it.
+                    if (hidden && (!obscured || ((px + py) & 1)))
+                    {
+                        if (profile) ++profile->rejected;
+                        return;
+                    }
+                    if (pixel >> 17)
+                    {
+                        if (profile) ++profile->palettePixels;
+                        pixel = renderer.ResolveColor(pixel, colors, profile);
+                    }
+                    color[offset] = static_cast<UINT16>(pixel);
+                    if (testZ && writeZ && !hidden)
+                        depth[offset] = pixelZ;
+                });
+        }
+    }
     sample.Finish(&DrawProfile::body);
     if (flash.texture)
         for (int py = (std::max)(bounds.iTop, flash.rect.iTop); py < (std::min)(bounds.iBottom, flash.rect.iBottom); ++py)
