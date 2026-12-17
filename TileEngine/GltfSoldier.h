@@ -12,6 +12,9 @@ void PreloadGltfMovement(const char* source);
 // Collect completed jobs and attempt one dispatch before tactical simulation.
 void ServiceGltfEarly();
 
+// Drop cached color references on the next draw after palette changes.
+void InvalidateGltfPalettes();
+
 // Publish ready jobs before the first world pass. Never wait for a worker.
 void CollectGltfBeforeDraw();
 

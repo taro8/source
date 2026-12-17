@@ -9124,6 +9124,7 @@ void SetSoldierAniSpeed( SOLDIERTYPE *pSoldier )
 ///////////////////////////////////////////////////////
 BOOLEAN LoadPaletteData( )
 {
+	InvalidateGltfPalettes();
 	HWFILE		hFile;
 	UINT32			cnt, cnt2;
 
@@ -9244,6 +9245,7 @@ BOOLEAN	SetPaletteReplacement( SGPPaletteEntry *p8BPPPalette, PaletteRepID aPalR
 
 BOOLEAN DeletePaletteData( )
 {
+	InvalidateGltfPalettes();
 	UINT32 cnt;
 
 	// Free!

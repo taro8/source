@@ -1520,7 +1520,7 @@ struct RenderSettings
     size_t jointCacheBytes = 16u << 20;
     static constexpr int defaultPoseMiB = 64;
     size_t poseCacheBytes = size_t(defaultPoseMiB) << 20, geometryCacheBytes = 32u << 20;
-    bool profilePoses = false, profileSpriteCache = false;
+    bool profilePoses = false, profileSpriteCache = false, profileSpriteDraw = false;
     bool compressSprites = true;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
@@ -1565,6 +1565,7 @@ struct RenderSettings
             return fallback;
         };
         liveReload = flag("Debug", "LIVE_RELOAD", false);
+        profileSpriteDraw = flag("Debug", "PROFILE_SPRITE_DRAW", false);
         profileSpriteCache = flag("Debug", "PROFILE_SPRITE_CACHE", false);
         profilePoses = flag("Debug", "PROFILE_POSES", false);
         runtimeLog = flag("Debug", "RUNTIME_LOG", false);
@@ -5081,6 +5082,69 @@ struct SpriteRaster
 // between a world's dirty-bounds pass and its final soldier blit.
 enum class SpriteService { Early, BeforeDraw, BeforePresent, AfterPresent, Background, Preload };
 
+// Game thread only. Timings are accumulated per reporting interval.
+struct DrawProfile
+{
+    unsigned draws = 0, bounds = 0, frames = 0, visible = 0, paletteRefreshes = 0;
+    uint64_t bodyPixels = 0, palettePixels = 0, paletteMisses = 0, rejected = 0, shadowPixels = 0;
+    double draw = 0, measure = 0, frame = 0, worst = 0;
+    double equipment = 0, clip = 0, key = 0, lookup = 0, request = 0, predict = 0;
+    double depth = 0, palettes = 0, body = 0, shadow = 0, flash = 0;
+    bool seen[TOTAL_SOLDIERS]{};
+
+    void EndFrame()
+    {
+        ++frames;
+        worst = (std::max)(worst, frame);
+        frame = 0;
+        std::fill_n(seen, TOTAL_SOLDIERS, false);
+    }
+
+    void Report(std::ostream& out) const
+    {
+        out << " | drawCalls=" << draws << " boundsCalls=" << bounds << " drawFrames=" << frames
+            << " visibleCharacters=" << (frames ? double(visible)/frames : 0)
+            << " rendererFrameMs=" << (frames ? (draw + measure)/frames : 0)
+            << " rendererFrameMaxMs=" << worst
+            << " drawAvgUs=" << (draws ? draw*1000/draws : 0)
+            << " boundsAvgUs=" << (bounds ? measure*1000/bounds : 0)
+            << " equipmentMs=" << equipment << " clipLookupMs=" << clip << " spriteKeyMs=" << key
+            << " cacheLookupMs=" << lookup << " requestMs=" << request << " predictionMs=" << predict
+            << " depthSetupMs=" << depth << " paletteSetupMs=" << palettes << " bodyDrawMs=" << body
+            << " shadowDrawMs=" << shadow << " flashDrawMs=" << flash
+            << " paletteRefreshes=" << paletteRefreshes << " bodyPixels=" << bodyPixels
+            << " palettePixels=" << palettePixels << " paletteMisses=" << paletteMisses
+            << " depthRejectedPixels=" << rejected << " shadowPixels=" << shadowPixels;
+    }
+};
+
+struct DrawSample
+{
+    using Clock = std::chrono::steady_clock;
+    DrawProfile* profile;
+    bool bounds;
+    Clock::time_point start = profile ? Clock::now() : Clock::time_point{}, mark = start;
+
+    void Begin() { if (profile) mark = Clock::now(); }
+    void Finish(double DrawProfile::*stage)
+    {
+        if (!profile) return;
+        const auto now = Clock::now();
+        profile->*stage += std::chrono::duration<double, std::milli>(now - mark).count();
+        mark = now;
+    }
+    ~DrawSample()
+    {
+        if (!profile) return;
+        const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+        ++(bounds ? profile->bounds : profile->draws);
+        (bounds ? profile->measure : profile->draw) += ms;
+        profile->frame += ms;
+    }
+};
+
+unsigned paletteGeneration = 0;
+
 class FacingRenderer
 {
     // Declared before workers so all futures and readback resources die first.
@@ -5179,6 +5243,7 @@ class FacingRenderer
         size_t watchdogMs = 0, watchdogStarts = 0;
         size_t eventProbes = 0, mapEarly = 0, mapBusy = 0, mapParks = 0;
         Timing signalWait, afterSignal;
+        DrawProfile drawProfile;
         SpriteCache::Profile spriteProfile;
         Timing loopToDraw, serviceGap, early, heavyReadyWait, publishTime;
         size_t earlyStarts = 0, readyWorkers = 0, heavyBlockedReady = 0;
@@ -5631,14 +5696,14 @@ class FacingRenderer
         if (measured) stats.publishTime.Add(publishing, Clock::now());
     }
 
-    void RequestVisible(unsigned owner, const SpriteKey& key, bool turns, bool uncovered)
+    void RequestVisible(unsigned owner, const SpriteKey& key, bool turns, bool uncovered, bool cached)
     {
         const auto it = std::find_if(visible.begin(), visible.end(),
             [owner](const Request& request) { return request.owner == owner; });
         const bool same = it != visible.end() && it->key == key;
         if (Logging() && it != visible.end() && !same)
             ++stats.replaced;
-        if (cache.Contains(key) || InFlight(key, true))
+        if (cached || InFlight(key, true))
         {
             if (it != visible.end()) visible.erase(it);
         }
@@ -5830,8 +5895,40 @@ public:
 
     using BodyTables = std::array<ColorTable*, 4>;
 
-    BodyTables ColorsFor(const SOLDIERTYPE& soldier)
+    DrawProfile* ActiveProfile()
     {
+        return Logging() && config.profileSpriteDraw ? &stats.drawProfile : nullptr;
+    }
+
+    struct PaletteRefs
+    {
+        bool valid = false;
+        UINT32 owner = 0;
+        PaletteRepID ids[4]{};
+        BodyTables tables{};
+    };
+    PaletteRefs paletteRefs[TOTAL_SOLDIERS]{};
+    unsigned knownGeneration = 0;
+
+    void ClearPalettes()
+    {
+        for (auto& refs : paletteRefs) refs.valid = false;
+        for (auto& tables : paletteTables) tables.clear();
+        knownGeneration = paletteGeneration;
+    }
+
+    BodyTables ColorsFor(const SOLDIERTYPE& soldier, DrawProfile* profile)
+    {
+        if (knownGeneration != paletteGeneration) ClearPalettes();
+        auto* cached = soldier.ubID < TOTAL_SOLDIERS ? &paletteRefs[soldier.ubID] : nullptr;
+        const char* ids[] = {soldier.PantsPal, soldier.VestPal, soldier.SkinPal, soldier.HeadPal};
+        if (cached && cached->valid && cached->owner == soldier.uiUniqueSoldierIdValue)
+        {
+            unsigned i = 0;
+            while (i < 4 && !std::memcmp(cached->ids[i], ids[i], sizeof(PaletteRepID))) ++i;
+            if (i == 4) return cached->tables;
+        }
+        if (profile) ++profile->paletteRefreshes;
         const PaletteReplacementType* palettes[] = {
             FindPaletteReplacement(soldier.PantsPal), FindPaletteReplacement(soldier.VestPal),
             FindPaletteReplacement(soldier.SkinPal), FindPaletteReplacement(soldier.HeadPal)
@@ -5851,10 +5948,18 @@ public:
             }
             result[i] = &table;
         }
+        if (cached && gpPalRep)
+        {
+            for (unsigned i = 0; i < 4; ++i)
+                std::memcpy(cached->ids[i], ids[i], sizeof(PaletteRepID));
+            cached->tables = result;
+            cached->owner = soldier.uiUniqueSoldierIdValue;
+            cached->valid = true;
+        }
         return result;
     }
 
-    UINT16 ResolveColor(UINT32 pixel, const BodyTables& tables)
+    UINT16 ResolveColor(UINT32 pixel, const BodyTables& tables, DrawProfile* profile)
     {
         const unsigned slot = (pixel >> 17) & 7;
         const unsigned outline = (pixel >> 20) & 3;
@@ -5864,6 +5969,7 @@ public:
         if (table && table->resolved[index])
             return static_cast<UINT16>(table->resolved[index]);
 
+        if (profile) ++profile->paletteMisses;
         // A missing profile palette uses this material's own tint, which can
         // differ across models and must not enter the shared palette table.
         const auto tint = table ? table->tint : static_cast<UINT16>(pixel);
@@ -5885,7 +5991,7 @@ public:
     }
 
     const RenderedSprite* RequestDraw(const SOLDIERTYPE& soldier, UINT32 elapsed, SpriteKey key, bool turns, bool measureOnly,
-                                      const Clip& clip, ClipRange range, unsigned pose, unsigned count)
+                                      const Clip& clip, ClipRange range, unsigned pose, unsigned count, DrawSample& sample)
     {
         if (!config.asyncRendering || !config.spriteCacheBytes)
         {
@@ -5902,16 +6008,27 @@ public:
 
         const unsigned owner = soldier.ubID;
         if (!measureOnly) cache.outfits[owner] = key.equipment;
+        sample.Begin();
         const auto* hit = cache.Find(key);
         const auto* dressed = hit ? hit : cache.Compatible(key);
-        RequestVisible(owner, key, turns, !dressed);
+        sample.Finish(&DrawProfile::lookup);
+        RequestVisible(owner, key, turns, !dressed, hit != nullptr);
         // Start an uncovered action immediately if a worker is free. Do
         // not publish completed sprites between dirty bounds and blitting.
         if (!dressed && !visible.empty())
             StartUncovered();
+        sample.Finish(&DrawProfile::request);
         if (!measureOnly)
+        {
             Predict(soldier, key, clip, range, pose, count, elapsed);
-        auto result = dressed ? dressed : cache.Compatible(key.Base());
+            sample.Finish(&DrawProfile::predict);
+        }
+        auto result = dressed;
+        if (!result)
+        {
+            result = cache.Compatible(key.Base());
+            sample.Finish(&DrawProfile::lookup);
+        }
         if (!measureOnly && Logging())
             ++(hit ? stats.hits : dressed ? stats.compatible : result ? stats.base : stats.vanilla);
         return result;
@@ -6070,6 +6187,8 @@ public:
         if (!Logging()) return;
         const auto now = Clock::now();
         if (stats.start == Clock::time_point{}) stats.start = now;
+        if (config.profileSpriteDraw && (!flush || stats.drawProfile.frame > 0))
+            stats.drawProfile.EndFrame();
         const auto occupancy = Occupied(false);
         const auto active = occupancy.Lanes(ReadbackSlots());
         stats.peakReadbacks = (std::max)(stats.peakReadbacks, size_t(occupancy.reading));
@@ -6081,7 +6200,7 @@ public:
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - stats.start).count();
         if (!flush && elapsed < config.runtimeInterval) return;
         const auto misses = stats.compatible + stats.base + stats.vanilla + stats.syncMiss;
-        if (stats.hits || misses || stats.assets || stats.unmapped || stats.job.count || stats.sync.count)
+        if (stats.drawProfile.bounds || stats.drawProfile.draws || stats.hits || misses || stats.assets || stats.unmapped || stats.job.count || stats.sync.count)
         {
             wchar_t exe[MAX_PATH];
             const DWORD len = GetModuleFileNameW(nullptr, exe, MAX_PATH);
@@ -6128,6 +6247,7 @@ public:
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions
                     << " staleEvictions=" << cache.staleEvictions << " rejected=" << stats.rejected;
                 if (config.profileSpriteCache) cache.Report(out, stats.spriteProfile);
+                if (config.profileSpriteDraw) stats.drawProfile.Report(out);
                 out << " | ms(avg/max/count)";
                 stats.visibleWait.Print(out, "visibleQueue");
                 stats.predictionWait.Print(out, "predictionQueue");
@@ -6198,8 +6318,7 @@ public:
         sharedPoses.clear();
         cache.ClearBases();
         basePlans.clear();
-        for (auto& tables : paletteTables)
-            tables.clear();
+        ClearPalettes();
         baseFull = preferShared = false;
         planned.clear();
         movement.clear();
@@ -7000,6 +7119,11 @@ void PreloadGltfMovement(const char* source)
     renderer.LogPreload(source, start, before);
 }
 
+void InvalidateGltfPalettes()
+{
+    ++paletteGeneration;
+}
+
 void ServiceGltfEarly()
 {
     if (activeRenderer)
@@ -7188,8 +7312,12 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     // A first draw can precede sector preload. Register the frame service
     // before queuing assets, even when no sprite is ready on this draw.
     auto& renderer = SoldierRenderer();
+    auto* profile = renderer.ActiveProfile();
+    DrawSample sample{profile, measureOnly};
     auto equipment = config.Equipped(soldier);
+    sample.Finish(&DrawProfile::equipment);
     const auto* clipConfig = config.FindClip(soldier, soldier.usAnimState, surface, equipment);
+    sample.Finish(&DrawProfile::clip);
     // Bounds measurement and drawing must see the same clock, even across a timer tick.
     static UINT32 cycle = guiGameCycleCounter;
     static UINT32 now = GetJA2Clock();
@@ -7209,7 +7337,9 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         if (!measureOnly) renderer.Unavailable(slot, false);
         return false;
     }
+    sample.Begin();
     auto key = MakeSpriteKey(config, soldier, *clipConfig, std::move(equipment));
+    sample.Finish(&DrawProfile::key);
     if (!key)
     {
         if (!measureOnly) renderer.Unavailable(slot, true);
@@ -7229,7 +7359,7 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const float flashTime = key->time - clipConfig->startTime.value_or(range.first);
     const float requestedTime = key->time;
     const auto* sprite = renderer.RequestDraw(soldier, elapsed, std::move(*key),
-        gAnimSurfaceDatabase[surface].uiNumDirections == 8, measureOnly, *clipConfig, range, poseFrame, span.count);
+        gAnimSurfaceDatabase[surface].uiNumDirections == 8, measureOnly, *clipConfig, range, poseFrame, span.count, sample);
     if (!measureOnly) renderer.RecordCharacter(soldier, now, poseFrame, requestedTime, sprite);
     if (!sprite)
         return false;
@@ -7268,6 +7398,12 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     if (measureOnly)
         return true;
 
+    if (profile && slot < TOTAL_SOLDIERS && !profile->seen[slot])
+    {
+        profile->seen[slot] = true;
+        ++profile->visible;
+    }
+    sample.Begin();
     // Multi-tile soldiers use the vanilla direction's depth strips. Anchor
     // them to the STI frame origin even when the GLB has different bounds.
     std::array<UINT16, imageSize> columnZ;
@@ -7295,31 +7431,44 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         strips = nullptr;
     const auto depthAt = [&](int px) { return strips ? columnZ[px - x] : z; };
     const auto stride = pitch / sizeof(UINT16);
+    sample.Finish(&DrawProfile::depth);
     if (drawGroundShadow)
     {
+        const bool stock = config.shadowDarkness == 1.f && config.shadowOpacity == 1.f;
         shadowLayer.Visit(x, y, shadowBounds.iLeft, shadowBounds.iTop, shadowBounds.iRight, shadowBounds.iBottom,
             [&](int px, int py, UINT8) {
+                if (profile) ++profile->shadowPixels;
                 const auto offset = py * stride + px;
                 if (!testZ || depth[offset] < depthAt(px))
-                    color[offset] = GroundShadowColor(color[offset], config.shadowDarkness, config.shadowOpacity);
+                    color[offset] = stock ? ShadeTable[color[offset]] :
+                        GroundShadowColor(color[offset], config.shadowDarkness, config.shadowOpacity);
             });
+        sample.Finish(&DrawProfile::shadow);
     }
-    const auto colors = renderer.ColorsFor(soldier);
+    const auto colors = renderer.ColorsFor(soldier, profile);
+    sample.Finish(&DrawProfile::palettes);
     bodyLayer.Visit(x, y, bodyBounds.iLeft, bodyBounds.iTop, bodyBounds.iRight, bodyBounds.iBottom,
         [&](int px, int py, UINT32 pixel) {
-            if (pixel >> 17)
-                pixel = renderer.ResolveColor(pixel, colors);
+            if (profile) ++profile->bodyPixels;
             const auto offset = py * stride + px;
-            if (testZ && depth[offset] > depthAt(px))
+            const auto pixelZ = testZ ? depthAt(px) : z;
+            const bool hidden = testZ && depth[offset] > pixelZ;
+            // Keep the obscured checkerboard, but never write depth for it.
+            if (hidden && (!obscured || ((px + py) & 1)))
             {
-                if (obscured && ((px + py) & 1) == 0)
-                    color[offset] = static_cast<UINT16>(pixel);
+                if (profile) ++profile->rejected;
                 return;
             }
+            if (pixel >> 17)
+            {
+                if (profile) ++profile->palettePixels;
+                pixel = renderer.ResolveColor(pixel, colors, profile);
+            }
             color[offset] = static_cast<UINT16>(pixel);
-            if (testZ && writeZ)
-                depth[offset] = depthAt(px);
+            if (testZ && writeZ && !hidden)
+                depth[offset] = pixelZ;
         });
+    sample.Finish(&DrawProfile::body);
     if (flash.texture)
         for (int py = (std::max)(bounds.iTop, flash.rect.iTop); py < (std::min)(bounds.iBottom, flash.rect.iBottom); ++py)
             for (int px = (std::max)(bounds.iLeft, flash.rect.iLeft); px < (std::min)(bounds.iRight, flash.rect.iRight); ++px)
@@ -7328,5 +7477,6 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                 if (!testZ || depth[offset] <= depthAt(px))
                     flash.Blend(px, py, color[offset]);
             }
+    if (flash.texture) sample.Finish(&DrawProfile::flash);
     return true;
 }
