@@ -947,12 +947,8 @@ private:
         std::vector<UINT>().swap(indices);
 
         D3D11_MAPPED_SUBRESOURCE map{};
-        const auto probe = [&](bool opportunistic) {
-            if (opportunistic)
-            {
-                if (!lock.try_lock()) return false;
-            }
-            else lock.lock();
+        const auto probe = [&] {
+            lock.lock();
             const auto hr = context->Map(staging, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &map);
             lock.unlock();
             if (hr == DXGI_ERROR_WAS_STILL_DRAWING)
@@ -968,26 +964,54 @@ private:
         {
             pipeline->pending = true;
             timing.eventWait = true;
-            auto signal = WaitForSingleObject(pipeline->ready.get(), 1);
-            if (signal == WAIT_TIMEOUT)
+            // A long sheet can take several frames. Keep the notification
+            // armed instead of switching to continuous Map calls at 4 ms.
+            // Check periodically for a lost signal or device removal.
+            for (;;)
             {
+                const auto signal = WaitForSingleObject(pipeline->ready.get(), 8);
+                if (signal == WAIT_OBJECT_0)
+                {
+                    pipeline->pending = false;
+                    timing.signaled = timing.Now();
+                    break;
+                }
+                if (signal != WAIT_TIMEOUT)
+                {
+                    timing.eventFallback = true;
+                    break;
+                }
                 ++timing.eventProbes;
-                if (probe(true))
+                if (probe())
                 {
                     timing.mapEarly = true;
                     return map;
                 }
-                signal = WaitForSingleObject(pipeline->ready.get(), 3);
             }
-            pipeline->pending = signal != WAIT_OBJECT_0;
-            timing.eventFallback |= pipeline->pending;
-            if (!pipeline->pending) timing.signaled = timing.Now();
         }
-        // No notification support, timeout or a signal ahead of Map readiness.
-        for (unsigned retries = 0; !probe(false); ++retries)
+        // A notification can beat Map readiness by a few microseconds.
+        // Without notifications, give short copies a bounded opportunity to
+        // finish before paying the waitable timer's scheduling latency.
+        const auto burst = queued ? 3u : 192u;
+        for (unsigned retries = 0; !probe(); ++retries)
         {
-            if (retries < 32) SwitchToThread();
-            else Sleep(0);
+            if (retries < burst)
+            {
+                if (retries < 32) SwitchToThread();
+                else Sleep(0);
+                continue;
+            }
+            ++timing.mapParks;
+            // Relative due times use 100 ns units. Avoid changing the game's
+            // timer resolution. Older Windows versions can reject this flag.
+            static thread_local std::unique_ptr<void, ReadbackSlot::CloseEvent> timer(
+                CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                       TIMER_MODIFY_STATE | SYNCHRONIZE));
+            LARGE_INTEGER due{};
+            due.QuadPart = retries - burst < 4 ? -2500 : -10000;
+            if (!timer || !SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE) ||
+                WaitForSingleObject(timer.get(), 2) == WAIT_FAILED)
+                Sleep(1);
         }
         return map;
     }

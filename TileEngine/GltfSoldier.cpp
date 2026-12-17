@@ -4936,7 +4936,7 @@ struct JobTimes
     using Clock = std::chrono::steady_clock;
     using Stamp = Clock::time_point;
     Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, signaled{}, mapped{}, finished{};
-    unsigned eventProbes = 0, mapBusy = 0;
+    unsigned eventProbes = 0, mapBusy = 0, mapParks = 0;
     bool mapEarly = false;
     bool compact = false, expanded = false;
     bool eventWait = false, eventFallback = false, packed = false, oversized = false;
@@ -5102,7 +5102,7 @@ class FacingRenderer
         size_t cycleSheets = 0, cyclePoses = 0, cycleSplits = 0;
         size_t skinBatches = 0, packedViews = 0, oversized = 0, transferBytes = 0;
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
-        size_t eventProbes = 0, mapEarly = 0, mapBusy = 0;
+        size_t eventProbes = 0, mapEarly = 0, mapBusy = 0, mapParks = 0;
         Timing signalWait, afterSignal;
         Timing beforeDraw, beforePresent, afterPresent, background, demandedCollect;
         size_t presentStarts = 0;
@@ -5496,6 +5496,7 @@ class FacingRenderer
                 stats.eventProbes += t.eventProbes;
                 stats.mapEarly += t.mapEarly;
                 stats.mapBusy += t.mapBusy;
+                stats.mapParks += t.mapParks;
                 if (t.signaled != JobTimes::Stamp{})
                 {
                     stats.signalWait.Add(t.sent, t.signaled);
@@ -6005,6 +6006,7 @@ public:
                     << " readbackSlots=" << ReadbackSlots() << " peakReadbacks=" << stats.peakReadbacks
                     << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
                     << " eventProbes=" << stats.eventProbes << " mapEarly=" << stats.mapEarly << " mapBusy=" << stats.mapBusy
+                    << " mapParks=" << stats.mapParks
                     << " presentStarts=" << stats.presentStarts
                     << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
                     << " lateStarts=" << stats.lateStarts
