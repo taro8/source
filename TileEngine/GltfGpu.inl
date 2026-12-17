@@ -49,6 +49,13 @@ class GltfGpu
     Ptr<ID3D11ShaderResourceView> sunView;
     Ptr<ID3D11Buffer> sceneBuffer, partBuffer, vb, ib;
     UINT vbSize = 0, ibSize = 0;
+    struct SkinVertex { Vertex vertex; SkinInfluence skin; };
+    static_assert(sizeof(SkinVertex) == 80 && sizeof(SkinMatrix) == 128);
+    Ptr<ID3D11ComputeShader> skinCS;
+    Ptr<ID3D11Buffer> bindBuffer, boneBuffer, posedBuffer, extentBuffer;
+    Ptr<ID3D11ShaderResourceView> bindView, boneView, extentView;
+    Ptr<ID3D11UnorderedAccessView> posedUav, extentUav;
+    UINT skinCapacity = 0, boneCapacity = 0;
     std::unordered_map<const Texture*, Ptr<ID3D11ShaderResourceView>> textures;
     size_t textureBytes = 0;
 
@@ -114,7 +121,9 @@ class GltfGpu
         ;
         const auto build = [&](const char* entry, const char* profile) {
             Ptr<ID3DBlob> code, errors;
-            const auto hr = compile(shader, sizeof(shader)-1, "GltfSprite", nullptr, nullptr, entry,
+            const D3D_SHADER_MACRO options[] = {{"SKIN_COMPUTE", "1"}, {nullptr, nullptr}};
+            const auto hr = compile(shader, sizeof(shader)-1, "GltfSprite",
+                                    profile[0] == 'c' ? options : nullptr, nullptr, entry,
                                     profile, D3DCOMPILE_ENABLE_STRICTNESS, 0, &code, &errors);
             if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
             Check(hr);
@@ -133,6 +142,12 @@ class GltfGpu
         Check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &ps));
         code = build("DepthPS", "ps_5_0");
         Check(device->CreatePixelShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &depthPS));
+        try
+        {
+            code = build("SkinCS", "cs_5_0");
+            Check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &skinCS));
+        }
+        catch (HRESULT) { skinCS.Reset(); }
         D3D11_RASTERIZER_DESC rs{};
         rs.FillMode = D3D11_FILL_SOLID;
         rs.CullMode = D3D11_CULL_NONE;
@@ -250,8 +265,82 @@ class GltfGpu
         return mode == cgltf_wrap_mode_clamp_to_edge ? 1u : mode == cgltf_wrap_mode_mirrored_repeat ? 2u : 0u;
     }
 
+    void SkinInput(Ptr<ID3D11Buffer>& buffer, Ptr<ID3D11ShaderResourceView>& view,
+                   UINT bytes, DXGI_FORMAT format)
+    {
+        Buffer(buffer, bytes, D3D11_BIND_SHADER_RESOURCE);
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+        desc.Format = format;
+        desc.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+        desc.Buffer.NumElements = bytes / 16;
+        Check(device->CreateShaderResourceView(buffer.Get(), &desc, view.ReleaseAndGetAddressOf()));
+    }
+
+    void Skin(const std::vector<SkinVertex>& input, const std::vector<SkinMatrix>& bones)
+    {
+        if (!extentBuffer)
+        {
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = 40 * sizeof(UINT);
+            desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            Check(device->CreateBuffer(&desc, nullptr, &extentBuffer));
+            D3D11_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format = DXGI_FORMAT_R32_UINT;
+            u.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            u.Buffer.NumElements = 40;
+            Check(device->CreateUnorderedAccessView(extentBuffer.Get(), &u, &extentUav));
+            D3D11_SHADER_RESOURCE_VIEW_DESC v{};
+            v.Format = DXGI_FORMAT_R32_UINT;
+            v.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+            v.Buffer.NumElements = 40;
+            Check(device->CreateShaderResourceView(extentBuffer.Get(), &v, &extentView));
+        }
+        const UINT count = static_cast<UINT>(input.size());
+        if (skinCapacity < count)
+        {
+            SkinInput(bindBuffer, bindView, count*sizeof(SkinVertex), DXGI_FORMAT_R32G32B32A32_UINT);
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth = count*sizeof(Vertex);
+            desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS;
+            desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+            Check(device->CreateBuffer(&desc, nullptr, posedBuffer.ReleaseAndGetAddressOf()));
+            D3D11_UNORDERED_ACCESS_VIEW_DESC u{};
+            u.Format = DXGI_FORMAT_R32_TYPELESS;
+            u.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
+            u.Buffer.Flags = D3D11_BUFFER_UAV_FLAG_RAW;
+            u.Buffer.NumElements = desc.ByteWidth / 4;
+            Check(device->CreateUnorderedAccessView(posedBuffer.Get(), &u, posedUav.ReleaseAndGetAddressOf()));
+            skinCapacity = count;
+        }
+        if (boneCapacity < bones.size())
+        {
+            const UINT n = static_cast<UINT>(bones.size());
+            SkinInput(boneBuffer, boneView, n*sizeof(SkinMatrix), DXGI_FORMAT_R32G32B32A32_FLOAT);
+            boneCapacity = n;
+        }
+        Upload(bindBuffer.Get(), input.data(), input.size()*sizeof(SkinVertex));
+        Upload(boneBuffer.Get(), bones.data(), bones.size()*sizeof(SkinMatrix));
+        ID3D11Buffer* empty = nullptr;
+        UINT zero = 0;
+        context->IASetVertexBuffers(0, 1, &empty, &zero, &zero);
+        ID3D11ShaderResourceView* none = nullptr;
+        context->VSSetShaderResources(2, 1, &none);
+        const UINT clear[4]{UINT_MAX,UINT_MAX,UINT_MAX,UINT_MAX};
+        context->ClearUnorderedAccessViewUint(extentUav.Get(), clear);
+        ID3D11UnorderedAccessView* outputs[]{posedUav.Get(),extentUav.Get()};
+        ID3D11ShaderResourceView* inputs[]{bindView.Get(),boneView.Get()};
+        context->CSSetShader(skinCS.Get(), nullptr, 0);
+        context->CSSetConstantBuffers(0, 1, sceneBuffer.GetAddressOf());
+        context->CSSetShaderResources(3, 2, inputs);
+        context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
+        context->Dispatch((count+63)/64, 1, 1);
+        outputs[0] = outputs[1] = nullptr;
+        context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
+        context->VSSetShaderResources(2, 1, extentView.GetAddressOf());
+    }
+
     void Submit(const Scene& scene, const RenderSettings& cfg, const PosedFrame& frame,
-                const std::vector<Vertex>& vertices, const std::vector<UINT>& indices,
+                const std::vector<Vertex>& vertices, const std::vector<SkinVertex>& skin, const std::vector<UINT>& indices,
                 bool shadows, bool ground, Ptr<ID3D11Texture2D>& staging)
     {
         const UINT vertexBytes = static_cast<UINT>(vertices.size()*sizeof(Vertex));
@@ -266,11 +355,13 @@ class GltfGpu
             Buffer(ib, indexBytes, D3D11_BIND_INDEX_BUFFER);
             ibSize = indexBytes;
         }
-        Upload(vb.Get(), vertices.data(), vertexBytes);
+        if (skin.empty()) Upload(vb.Get(), vertices.data(), vertexBytes);
         Upload(ib.Get(), indices.data(), indexBytes);
         Upload(sceneBuffer.Get(), &scene, sizeof(scene));
         const UINT stride = sizeof(Vertex), offset = 0;
-        context->IASetVertexBuffers(0, 1, vb.GetAddressOf(), &stride, &offset);
+        if (!skin.empty()) Skin(skin, frame.palette);
+        auto* stream = skin.empty() ? vb.Get() : posedBuffer.Get();
+        context->IASetVertexBuffers(0, 1, &stream, &stride, &offset);
         context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
         const float clear[4]{};
         context->ClearRenderTargetView(target.Get(), clear);
@@ -417,6 +508,13 @@ public:
     using Views = std::vector<std::pair<unsigned, RenderedSprite>>;
     HRESULT Status() const { return status.load(); }
 
+    // Init publishes immutable shader handles before setting S_OK.
+    bool CanSkin() const
+    {
+        const auto state = Status();
+        return state == S_FALSE || (state == S_OK && skinCS.Get() != nullptr);
+    }
+
     bool Initialize()
     {
         if (Status() != S_FALSE) return Status() == S_OK;
@@ -443,6 +541,7 @@ public:
         if (FAILED(Status()) || !mask || cfg.lights.size() > 32) return false;
         try
         {
+            const bool skinned = !frame.palette.empty();
             Scene scene{};
             const auto lightView = XMMatrixRotationY(cfg.yaw + NORTHWEST*cfg.directionStep) *
                                    XMMatrixRotationX(cfg.elevation);
@@ -473,10 +572,17 @@ public:
                 directions[count] = d;
                 const auto rotation = XMMatrixRotationY(cfg.yaw+d*cfg.directionStep)*XMMatrixRotationX(cfg.elevation);
                 XMStoreFloat4x4(&scene.view[count], rotation);
-                if (shadows && !FitSun(scene.sun[count], frame,
-                        XMVector3TransformNormal(XMLoadFloat4(&scene.lights[0]), XMMatrixTranspose(rotation)),
-                        body.mapSize))
-                    return false;
+                if (shadows)
+                {
+                    const auto sun = XMVector3TransformNormal(XMLoadFloat4(&scene.lights[0]), XMMatrixTranspose(rotation));
+                    if (skinned)
+                    {
+                        const auto up = std::abs(XMVectorGetY(sun)) > 0.95f ? XMVectorSet(1,0,0,0) : XMVectorSet(0,1,0,0);
+                        XMStoreFloat4x4(&scene.sun[count], XMMatrixLookToLH(XMVectorZero(), sun, up));
+                    }
+                    else if (!FitSun(scene.sun[count], frame, sun, body.mapSize))
+                        return false;
+                }
                 ++count;
             }
             scene.ground.w = float(count);
@@ -488,9 +594,11 @@ public:
                 ni += part.indices.size();
             }
             if (!nv || !ni || nv > 1000000 || ni > 3000000) return false;
-            std::vector<Vertex> vertices(nv);
+            std::vector<Vertex> vertices(skinned ? 0 : nv);
+            std::vector<SkinVertex> skin(skinned ? nv : 0);
+            if (skinned) scene.shadows[0].w = static_cast<float>(nv);
             std::vector<UINT> indices(ni);
-            auto* v = vertices.data();
+            size_t vertex = 0, partIndex = 0;
             auto* index = indices.data();
             for (const auto* posedPart : frame.parts)
             {
@@ -500,8 +608,17 @@ public:
                 const auto* colors = part.colors.empty() ? nullptr : part.colors.data();
                 const auto* uv = part.uvs.data();
                 const auto* alpha = part.alphas.data();
-                for (size_t i = 0; i < part.positions.size(); ++i, ++v)
+                const UINT offset = skinned ? frame.offsets[partIndex++] : 0;
+                for (size_t i = 0; i < part.positions.size(); ++i, ++vertex)
                 {
+                    auto* v = skinned ? &skin[vertex].vertex : &vertices[vertex];
+                    if (skinned && !part.influences.empty())
+                    {
+                        auto& influence = skin[vertex].skin;
+                        influence = part.influences[i];
+                        auto& j = influence.joints;
+                        j.x += offset; j.y += offset; j.z += offset; j.w += offset;
+                    }
                     v->pos = pos[i];
                     v->normal = normals ? normals[i] : XMFLOAT3(0,0,0);
                     v->color = colors ? XMFLOAT4(colors[i][0],colors[i][1],colors[i][2],part.texture ? alpha[i] : 1.f)
@@ -520,7 +637,8 @@ public:
             std::unique_lock<std::mutex> lock(guard);
             timing.locked = timing.Now();
             if (!EnsureReady()) return false;
-            Submit(scene, cfg, frame, vertices, indices, shadows, ground, staging);
+            if (skinned && !skinCS) return false;
+            Submit(scene, cfg, frame, vertices, skin, indices, shadows, ground, staging);
             const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices);
             try
             {

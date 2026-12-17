@@ -18,6 +18,70 @@ cbuffer Part : register(b1) {
 Texture2D<float4> diffuse : register(t0);
 Texture2D<float> depths : register(t1);
 
+// Compute once per vertex for the entire batch. The output uses the same
+// 48-byte input layout as the CPU path, including rigid parts and UVs.
+Buffer<uint4> bindVertices : register(t3);
+Buffer<float4> boneRows : register(t4);
+RWByteAddressBuffer posed : register(u0);
+RWBuffer<uint> extrema : register(u1);
+Buffer<uint> fitted : register(t2);
+
+// Map signed floats to unsigned keys so InterlockedMin works across zero.
+uint ordered(float v) {
+    uint bits = asuint(v);
+    return bits ^ ((bits & 0x80000000u) ? 0xffffffffu : 0x80000000u);
+}
+float unpackBound(uint bits) {
+    return asfloat(bits ^ ((bits & 0x80000000u) ? 0x80000000u : 0xffffffffu));
+}
+#ifdef SKIN_COMPUTE
+groupshared uint groupBounds[40];
+[numthreads(64,1,1)]
+void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
+    bool shadows = shadowSettings[0].x > 0 || shadowSettings[1].x > 0;
+    uint fields = shadows ? (uint)ground.w * 5 : 0;
+    if (lane < fields) groupBounds[lane] = 0xffffffffu;
+    GroupMemoryBarrierWithGroupSync();
+    if (id < (uint)shadowSettings[0].w) {
+        uint at = id * 5;
+        float4 a = asfloat(bindVertices[at]);
+        float4 b = asfloat(bindVertices[at+1]);
+        float3 p = a.xyz, n = float3(a.w,b.xy);
+        float4 weights = asfloat(bindVertices[at+4]);
+        if (any(weights != 0)) {
+            uint4 joints = bindVertices[at+3];
+            float3 pos = 0, normal = 0;
+            [unroll] for (uint j=0;j<4;++j) {
+                if (weights[j] != 0) {
+                    uint i = joints[j]*8;
+                    pos += weights[j]*(p.x*boneRows[i].xyz + p.y*boneRows[i+1].xyz +
+                                       p.z*boneRows[i+2].xyz + boneRows[i+3].xyz);
+                    normal += weights[j]*(n.x*boneRows[i+4].xyz + n.y*boneRows[i+5].xyz +
+                                          n.z*boneRows[i+6].xyz);
+                }
+            }
+            p = pos;
+            n = normal;
+        }
+        posed.Store4(id*48,asuint(float4(p,n.x)));
+        posed.Store4(id*48+16,asuint(float4(n.yz,b.zw)));
+        posed.Store4(id*48+32,bindVertices[at+2]);
+        for (uint cell=0;cell<fields/5;++cell) {
+            float3 q = mul(float4(p,1),sun[cell]).xyz;
+            uint k = cell*5;
+            InterlockedMin(groupBounds[k],ordered(q.x));
+            InterlockedMin(groupBounds[k+1],ordered(q.y));
+            InterlockedMin(groupBounds[k+2],ordered(q.z));
+            InterlockedMin(groupBounds[k+3],ordered(-q.x));
+            InterlockedMin(groupBounds[k+4],ordered(-q.y));
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane < fields) InterlockedMin(extrema[lane],groupBounds[lane]);
+}
+
+#endif
+
 struct Input {
     float3 pos : POSITION;
     float3 normal : NORMAL;
@@ -40,6 +104,13 @@ Output VS(Input v, uint cell : SV_InstanceID) {
     o.uv = v.uv;
     o.color = v.color;
     o.projected = mul(float4(v.pos,1), sun[cell]).xyz;
+    if (shadowSettings[0].w > 0 && (shadowSettings[0].x > 0 || shadowSettings[1].x > 0)) {
+        uint k = cell*5;
+        float3 lo = float3(unpackBound(fitted[k]),unpackBound(fitted[k+1]),unpackBound(fitted[k+2]));
+        float2 span = -float2(unpackBound(fitted[k+3]),unpackBound(fitted[k+4])) - lo.xy;
+        float scale = (ground.z-4)/max(1e-6,max(span.x,span.y));
+        o.projected = (o.projected-lo)*float3(scale,scale,scale/4096) + float3(2,2,0.01);
+    }
     float3 p = mul(float4(v.pos,1), view[cell]).xyz;
     float2 xy = p.xy * float2(camera.x,-camera.x) + 128 + camera.yz;
     float z = 0.5 + p.z / 128;

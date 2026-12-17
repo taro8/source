@@ -1341,7 +1341,7 @@ struct RenderSettings
     bool renderAllDirections = true;
     bool backgroundMovement = true;
     bool asyncRendering = true;
-    bool useGpu = true;
+    bool useGpu = true, gpuSkinning = true;
     struct Priorities
     {
         bool enabled = true;
@@ -1454,6 +1454,7 @@ struct RenderSettings
         renderWorkers = read("Performance", "RENDER_WORKERS", 4, 1, 4);
         reservedWorkers = (std::min)(renderWorkers - 1,
             static_cast<unsigned>(read("Performance", "RESERVED_WORKERS", 1, 0, 3)));
+        gpuSkinning = flag("Rendering Backend", "GPU_SKINNING", true);
         readbackSlots = read("Performance", "GPU_READBACK_SLOTS", 2, 0, 4);
         predictFrames = read("Performance", "PREDICT_FRAMES", 3, 0, 8);
         deadlineWeight = read("Priorities", "DEADLINE", 150, 0, 1000);
@@ -3152,8 +3153,24 @@ UINT16 GroundShadowColor(UINT16 base, float darkness, float opacity)
 }
 
 // Model-space geometry is independent of the facing and the soldier palette.
+struct SkinInfluence
+{
+    XMUINT4 joints{};
+    XMFLOAT4 weights{};
+};
+struct SkinMatrix
+{
+    XMFLOAT4X4 position, normal;
+};
+struct BindJoint
+{
+    size_t node;
+    XMFLOAT4X4 inverse;
+};
 struct PosedPart
 {
+    std::vector<SkinInfluence> influences;
+    std::vector<BindJoint> bones;
     size_t nodeIndex = 0;
     std::vector<XMFLOAT3> positions, normals;
     std::vector<XMFLOAT2> uvs;
@@ -3176,7 +3193,8 @@ struct PosedMesh
     {
         size_t bytes = sizeof(*this) + parts.capacity() * sizeof(PosedPart);
         for (const auto& part : parts)
-            bytes += (part.positions.capacity() + part.normals.capacity()) * sizeof(XMFLOAT3) +
+            bytes += part.influences.capacity() * sizeof(SkinInfluence) + part.bones.capacity() * sizeof(BindJoint) +
+                     (part.positions.capacity() + part.normals.capacity()) * sizeof(XMFLOAT3) +
                      part.uvs.capacity() * sizeof(XMFLOAT2) + part.alphas.capacity() * sizeof(float) +
                      part.colors.capacity() * sizeof(Rgb) + part.indices.capacity() * sizeof(size_t);
         return bytes;
@@ -3190,6 +3208,23 @@ struct PosedFrame
     FlashAnchor flash;
     std::vector<std::shared_ptr<const PosedMesh>> meshes;
     std::vector<const PosedPart*> parts;
+    std::vector<SkinMatrix> palette;
+    std::vector<UINT> offsets;
+
+    void BuildPalette(const std::vector<cgltf_node>& pose)
+    {
+        for (const auto* part : parts)
+        {
+            offsets.push_back(static_cast<UINT>(palette.size()));
+            for (const auto& bone : part->bones)
+            {
+                const auto transform = XMLoadFloat4x4(&bone.inverse) * WorldMatrix(pose[bone.node]);
+                auto& matrix = palette.emplace_back();
+                XMStoreFloat4x4(&matrix.position, transform);
+                XMStoreFloat4x4(&matrix.normal, XMMatrixTranspose(XMMatrixInverse(nullptr, transform)));
+            }
+        }
+    }
 
     void Append(const std::shared_ptr<const PosedMesh>& mesh)
     {
@@ -3201,6 +3236,7 @@ struct PosedFrame
     {
         size_t bytes = sizeof(*this) + parts.capacity() * sizeof(const PosedPart*) +
                        meshes.capacity() * sizeof(std::shared_ptr<const PosedMesh>);
+        bytes += palette.capacity()*sizeof(SkinMatrix) + offsets.capacity()*sizeof(UINT);
         for (const auto& mesh : meshes) bytes += mesh->Bytes();
         return bytes;
     }
@@ -3329,7 +3365,7 @@ struct SharedPreparation
 template<class Sources>
 bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
                  const PoseNodes* bodyJoints, const XMMATRIX* socket,
-                 Sources& config, bool body, bool forceRigid = false)
+                 Sources& config, bool body, bool forceRigid = false, const cgltf_node* bindPose = nullptr)
 {
     bool hasMesh = false;
     // Body parts often share the same skin. Resolve each weighted joint once per pose.
@@ -3393,6 +3429,14 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
             const auto* normals = config.lights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
             if (normals)
                 part.normals.resize(vertices.size());
+            // Decode once per primitive. Store compact joint indices into the
+            // body skeleton, including for independently exported equipment.
+            std::vector<int> remap;
+            if (bindPose)
+            {
+                remap.assign(node.skin->joints_count, -1);
+                part.influences.resize(vertices.size());
+            }
             for (size_t v = 0; v < vertices.size(); ++v)
             {
                 float position[3], weight[4];
@@ -3425,6 +3469,26 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
                             return false;
                         if (weight[influence] == 0.f)
                             continue;
+                        if (bindPose)
+                        {
+                            if (remap[index] < 0)
+                            {
+                                const auto* source = node.skin->joints[index];
+                                const auto* joint = bodyJoints ? FindNode(*bodyJoints, source->name)
+                                    : &meshNodes[source - asset.nodes];
+                                if (!joint) return false;
+                                remap[index] = static_cast<int>(part.bones.size());
+                                auto& bone = part.bones.emplace_back();
+                                bone.node = joint - bindPose;
+                                XMStoreFloat4x4(&bone.inverse, XMMatrixIdentity());
+                                if (node.skin->inverse_bind_matrices && !cgltf_accessor_read_float(
+                                    node.skin->inverse_bind_matrices, index, &bone.inverse.m[0][0], 16))
+                                    return false;
+                            }
+                            joint[influence] = static_cast<UINT>(remap[index]);
+                            total += weight[influence];
+                            continue;
+                        }
                         if (!ready[index] && !resolveJoint(index))
                             return false;
                         result = XMVectorAdd(result, XMVectorScale(
@@ -3438,7 +3502,18 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
                     }
                     if (!(total > 0))
                         return false;
-                    result = XMVectorScale(result, 1.f / total);
+                    if (bindPose)
+                    {
+                        for (unsigned j = 0; j < 4; ++j)
+                        {
+                            if (!weight[j]) joint[j] = 0;
+                            weight[j] /= total;
+                        }
+                        part.influences[v] = {XMUINT4(joint), XMFLOAT4(weight)};
+                        result = point;
+                        skinnedNormal = normal;
+                    }
+                    else result = XMVectorScale(result, 1.f / total);
                 }
                 XMStoreFloat3(&vertices[v], result);
                 if (normals)
@@ -3924,7 +3999,7 @@ FlashAnchor WeaponAnchor(const cgltf_data& asset, const XMMATRIX& delta, float s
 }
 
 template<class Sources>
-bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, SharedPreparation& shared)
+bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, SharedPreparation& shared, bool allowSkinning = true)
 {
     const SharedPreparation::PoseKey poseKey{reinterpret_cast<uintptr_t>(key.model),
         reinterpret_cast<uintptr_t>(key.animation), key.time};
@@ -3936,8 +4011,14 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     const auto& named = skeleton->named;
     // The attachment identity distinguishes skinned, socket and sling transforms.
     // The base and a replacement can use the same file with different bindings.
+    const auto* bindPose = allowSkinning && config.useGpu && config.gpuSkinning ? pose.data() : nullptr;
     const auto meshKey = [&](const cgltf_data* asset, const Gear* gear, bool base) {
-        return SharedPreparation::MeshKey{poseKey, reinterpret_cast<uintptr_t>(asset),
+        // Only weighted meshes have pose-independent input. Rigid sockets and
+        // slings are already transformed by the CPU and keep their pose key.
+        auto binding = poseKey;
+        if (bindPose && (!gear || (gear->slot != GUNSLINGPOCKPOS && gear->socket == "-" && asset->skins_count)))
+            binding = {reinterpret_cast<uintptr_t>(key.model), 0, 0.f};
+        return SharedPreparation::MeshKey{binding, reinterpret_cast<uintptr_t>(asset),
                                          reinterpret_cast<uintptr_t>(gear), base};
     };
     std::vector<bool> hidden(pose.size());
@@ -3975,7 +4056,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
             }
             socket = &transform;
         }
-        return PrepareMesh(mesh, *asset, asset->nodes, &named, socket, config, false);
+        return PrepareMesh(mesh, *asset, asset->nodes, &named, socket, config, false, false, socket ? nullptr : bindPose);
     };
     const auto attach = [&](const Gear* gear) {
         const auto* asset = config.Load(gear->path);
@@ -4010,7 +4091,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
                 {
                     const auto replacement = shared.geometry.Get(meshKey(bodyPart, nullptr, false),
                         [&](PosedMesh& result) {
-                            return PrepareMesh(result, *bodyPart, bodyPart->nodes, &named, nullptr, config, true);
+                            return PrepareMesh(result, *bodyPart, bodyPart->nodes, &named, nullptr, config, true, false, bindPose);
                         });
                     if (replacement && std::any_of(replacement->parts.begin(), replacement->parts.end(),
                         [](const PosedPart& part) { return !part.indices.empty(); }))
@@ -4045,7 +4126,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
         }
     const auto bodyStart = frame.parts.size();
     const auto body = shared.geometry.Get(meshKey(key.model, nullptr, true), [&](PosedMesh& result) {
-        return PrepareMesh(result, *key.model, pose.data(), nullptr, nullptr, config, true);
+        return PrepareMesh(result, *key.model, pose.data(), nullptr, nullptr, config, true, false, bindPose);
     });
     if (!body) return false;
     frame.meshes.push_back(body);
@@ -4054,6 +4135,7 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     if (frame.parts.empty()) return false;
     // Preserve the original body-first depth tie order on CPU and GPU.
     std::rotate(frame.parts.begin(), frame.parts.begin() + bodyStart, frame.parts.end());
+    if (bindPose) frame.BuildPalette(pose);
     return true;
 }
 
@@ -4191,7 +4273,7 @@ class FacingRenderer
     // Declared before workers so all futures and readback resources die first.
     GltfGpu gpu;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
-    size_t gpuViews = 0, cpuViews = 0;
+    size_t gpuViews = 0, cpuViews = 0, gpuSkinViews = 0;
     double gpuInitMs = 0;
     unsigned reservedReadbacks = 0, preloadOverlaps = 0;
     Config& config;
@@ -4271,6 +4353,7 @@ class FacingRenderer
         size_t hits = 0, compatible = 0, base = 0, vanilla = 0, assets = 0, unmapped = 0;
         size_t gpu = 0, cpu = 0, failed = 0, rejected = 0, replaced = 0, predictions = 0;
         size_t peak = 0, samples = 0, busy = 0, full = 0, backlog = 0, syncMiss = 0;
+        size_t skinBatches = 0;
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
         Timing visibleWait, predictionWait, launch, pose, gpuLock, submit, readback, finish, software, job, collect, sync;
@@ -4303,7 +4386,7 @@ class FacingRenderer
         SpriteKey key;
         std::vector<std::pair<unsigned, RenderedSprite>> sprites;
         std::optional<PosedFrame> remaining;
-        bool hardware = false;
+        bool hardware = false, skinned = false;
     };
     struct Request
     {
@@ -4416,7 +4499,7 @@ class FacingRenderer
                 times.started = times.Now();
                 JobTimes::Finish done{times};
                 Batch result{key, {}};
-                if (!posed && !PrepareFrame(*sources, key, frame, *shared))
+                if (!posed && !PrepareFrame(*sources, key, frame, *shared, gpu.CanSkin()))
                     return result;
                 if (!posed)
                     times.prepared = times.Now();
@@ -4426,9 +4509,15 @@ class FacingRenderer
                                                 sources->readbackSlots ? &worker.pipeline : nullptr))
                 {
                     result.hardware = true;
+                    result.skinned = !frame.palette.empty();
                     if (queueTurns)
                         result.remaining.emplace(std::move(frame));
                     return result;
+                }
+                if (!frame.palette.empty())
+                {
+                    frame = {};
+                    if (!PrepareFrame(*sources, key, frame, *shared, false)) return result;
                 }
                 for (unsigned i = 0; i < 8; ++i)
                 {
@@ -4470,6 +4559,7 @@ class FacingRenderer
             stats.collect.Add(t.finished, Clock::now());
             if (batch.hardware)
             {
+                stats.skinBatches += batch.skinned;
                 stats.gpuLock.Add(t.locking, t.locked);
                 stats.submit.Add(t.locked, t.sent);
                 stats.eventWaits += t.eventWait;
@@ -4481,6 +4571,7 @@ class FacingRenderer
                 stats.software.Add(t.prepared == JobTimes::Stamp{} ? t.started : t.prepared, t.finished);
         }
         (batch.hardware ? gpuViews : cpuViews) += batch.sprites.size();
+        if (batch.skinned) gpuSkinViews += batch.sprites.size();
         if (batch.remaining)
             QueueDirections(batch.key, std::move(*batch.remaining));
         for (auto& view : batch.sprites)
@@ -4625,7 +4716,10 @@ class FacingRenderer
         GltfGpu::Views views;
         if (config.useGpu && gpu.Draw(raster, config, frame, key.direction, 1u << key.direction, staging, views))
             return cache.Store(key, std::move(views.front().second), speculative);
-        if (auto sprite = raster.Draw(config, key, frame))
+        PosedFrame software;
+        if (!frame.palette.empty() && !PrepareFrame(config, key, software, *preparation, false))
+            return nullptr;
+        if (auto sprite = raster.Draw(config, key, frame.palette.empty() ? frame : software))
             return cache.Store(key, std::move(*sprite), speculative);
         return nullptr;
     }
@@ -4672,7 +4766,7 @@ public:
                 return Render(key, job.frame, false);
 
         PosedFrame frame;
-        if (!PrepareFrame(config, key, frame, *preparation))
+        if (!PrepareFrame(config, key, frame, *preparation, gpu.CanSkin()))
             return nullptr;
         const auto* result = Render(key, frame, false);
         if (result && fillDirections)
@@ -4833,6 +4927,9 @@ public:
             << " | GPU views=" << gpuViews << " CPU views=" << cpuViews
             << " D3D11=" << (!config.useGpu ? "disabled" : FAILED(gpu.Status()) ? "failed" :
                                  gpu.Status() == S_OK ? "ready" : "idle")
+            << " skinning=" << (!config.useGpu || !config.gpuSkinning ? "CPU" :
+                gpu.Status() == S_FALSE ? "idle" : gpu.CanSkin() ? "GPU" : "fallback")
+            << " gpuSkinViews=" << gpuSkinViews
             << " gpuSetupMs=" << gpuInitMs << " readbacksReady=" << reservedReadbacks
             << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
@@ -4946,7 +5043,7 @@ public:
                     << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
                     << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
                     << " lateStarts=" << stats.lateStarts
-                    << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
+                    << " gpuSkinBatches=" << stats.skinBatches << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
                     << " cacheKiB=" << cache.UsedBytes()/1024 << " peakKiB=" << stats.peak/1024
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions
                     << " staleEvictions=" << cache.staleEvictions << " rejected=" << stats.rejected << " | ms(avg/max/count)";
@@ -4998,7 +5095,7 @@ public:
         pending.clear();
         queuedBytes = 0;
         preload.clear();
-        gpuViews = cpuViews = 0;
+        gpuViews = cpuViews = gpuSkinViews = 0;
         movementReady = movementExpected = 0;
         sharedPoses.clear();
         cache.ClearBases();
