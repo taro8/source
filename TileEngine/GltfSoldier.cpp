@@ -1354,6 +1354,7 @@ struct RenderSettings
     unsigned renderWorkers = 4, preloadWorkers = 4;
     unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150, readbackSlots = 2;
     size_t poseCacheBytes = 8 * 1024 * 1024, geometryCacheBytes = 32 * 1024 * 1024;
+    bool compressSprites = true;
     size_t spriteCacheBytes = 256 * 1024 * 1024;
     OutlineMode outlineMode = OutlineMode::Multiply;
     float outlineWidth = 1.f;
@@ -1430,6 +1431,7 @@ struct RenderSettings
         shadowOpacity = read("Ground Shadow", "OPACITY", 0.f, 0, 1);
         poseCacheBytes = size_t(read("Performance", "POSE_CACHE_MB", 8, 0, 64)) * 1024 * 1024;
         geometryCacheBytes = size_t(read("Performance", "GEOMETRY_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
+        compressSprites = flag("Performance", "COMPRESS_SPRITES", true);
         spriteCacheBytes = size_t(read("Performance", "SPRITE_CACHE_MB", 256, 0, 256)) * 1024 * 1024;
         preloadBudget = std::chrono::milliseconds(read("Performance", "PRELOAD_BUDGET_MS", 500, 0, INT_MAX));
         waitForMovement = flag("Performance", "WAIT_FOR_PLAYER_MOVEMENT", true);
@@ -2548,9 +2550,105 @@ struct CroppedLayer
                 pixels.push_back(convert(source.pixels[y * imageSize + x]));
     }
 
-    T At(int x, int y) const
+    // Absolute byte coordinates and length minus one cover the full 256px
+    // canvas. Body runs retain every color/palette bit. Shadow runs are binary.
+    static_assert(imageSize == 256);
+    static constexpr bool mask = sizeof(T) == 1;
+    static constexpr T emptyPixel = mask ? 0 : T(0x10000);
+    bool compressed = false;
+
+    size_t SavedBytes() const
     {
-        return pixels[(y - top) * (right - left) + x - left];
+        return compressed ? (size_t(right-left)*(bottom-top) - pixels.capacity())*sizeof(T) : 0;
+    }
+
+    void Compress()
+    {
+        if (compressed || pixels.empty()) return;
+        // Reuse temporary storage across a worker's sheet. Abort as soon as
+        // the encoded stream could no longer beat the original rectangle.
+        thread_local std::vector<T> scratch;
+        if (scratch.size() < pixels.size()) scratch.resize(pixels.size());
+        const auto* src = pixels.data();
+        auto* dst = scratch.data();
+        const int width = right-left;
+        size_t used = 0;
+        for (int y = top; y < bottom; ++y, src += width)
+        {
+            int x = 0;
+            while (x < width)
+            {
+                while (x < width && src[x] == emptyPixel) ++x;
+                if (x == width) break;
+                const int start = x;
+                while (x < width && src[x] != emptyPixel) ++x;
+                const int length = x-start;
+                if (used + (mask ? 3 : 1+length) >= pixels.size()) return;
+                if constexpr (mask)
+                {
+                    dst[used++] = T(y);
+                    dst[used++] = T(left+start);
+                    dst[used++] = T(length-1);
+                }
+                else
+                {
+                    dst[used++] = T((y<<16) | ((left+start)<<8) | (length-1));
+                    std::memcpy(dst+used, src+start, length*sizeof(T));
+                    used += length;
+                }
+            }
+        }
+        std::vector<T> packed(dst, dst+used);
+        if (packed.capacity() >= pixels.size()) return;
+        pixels.swap(packed);
+        compressed = true;
+    }
+
+    // Clip directly against the cached runs. No temporary decoded image.
+    template<class Draw>
+    void Visit(int x, int y, int x0, int y0, int x1, int y1, Draw draw) const
+    {
+        if (x0 >= x1 || y0 >= y1 || pixels.empty()) return;
+        const auto* src = pixels.data();
+        if (!compressed)
+        {
+            for (int py = y0; py < y1; ++py)
+            {
+                const auto* row = src + (py-y-top)*(right-left) + (x0-x-left);
+                for (int px = x0; px < x1; ++px, ++row)
+                    if (*row != emptyPixel) draw(px, py, *row);
+            }
+            return;
+        }
+        const auto* end = src + pixels.size();
+        while (src < end)
+        {
+            int py, start, length;
+            if constexpr (mask)
+            {
+                py = y + *src++;
+                start = x + *src++;
+                length = 1 + *src++;
+            }
+            else
+            {
+                const auto header = *src++;
+                py = y + int(header>>16);
+                start = x + int((header>>8)&255);
+                length = 1 + int(header&255);
+            }
+            if (py >= y1) break;
+            if (py >= y0)
+            {
+                const int stop = (std::min)(start+length, x1);
+                for (int px = (std::max)(start, x0); px < stop; ++px)
+                {
+                    if constexpr (mask) draw(px, py, T(1));
+                    else draw(px, py, src[px-start]);
+                }
+            }
+            if constexpr (!mask) src += length;
+        }
     }
 };
 
@@ -2565,7 +2663,9 @@ struct RenderedSprite
     float sampleTime = 0;
     FlashAnchor flash;
     // All 65536 packed colors are valid, including black. Keep coverage separately from RGB.
-    static constexpr UINT32 transparent = 0x10000;
+    static constexpr UINT32 transparent = CroppedLayer<UINT32>::emptyPixel;
+    void Compress() { body.Compress(); shadow.Compress(); }
+    size_t SavedBytes() const { return body.SavedBytes() + shadow.SavedBytes(); }
     CroppedLayer<UINT32> body;
     CroppedLayer<UINT8> shadow;
 
@@ -2620,7 +2720,7 @@ class SpriteCache
     Timeline poses, basePoses;
     // Shared silhouettes are protected from ordinary sprite LRU churn.
     std::unordered_map<SpriteKey, RenderedSprite, SpriteHash> bases;
-    size_t baseBytes = 0;
+    size_t baseBytes = 0, saved = 0, baseSaved = 0;
     size_t used = 0;
     size_t budget;
     std::optional<RenderedSprite> uncached;
@@ -2683,6 +2783,7 @@ public:
         if (victim == entries.end()) return false;
         ++evictions;
         staleEvictions += stale;
+        saved -= victim->second.sprite.SavedBytes();
         used -= victim->second.bytes;
         poses.erase(&victim->first);
         recency.erase(victim->second.position);
@@ -2698,7 +2799,7 @@ public:
         entries.clear();
         recency.clear();
         uncached.reset();
-        used = 0;
+        saved = used = 0;
         budget = bytes;
     }
 
@@ -2706,10 +2807,13 @@ public:
     {
         basePoses.clear();
         bases.clear();
+        saved -= baseSaved;
+        baseSaved = 0;
         used -= baseBytes;
         baseBytes = 0;
     }
 
+    size_t SavedBytes() const { return saved; }
     size_t BaseCount() const { return bases.size(); }
     size_t Count() const { return entries.size() + bases.size(); }
     size_t UsedBytes() const { return used; }
@@ -2785,10 +2889,13 @@ public:
                 used += bytes;
                 basePoses.insert(&result.first->first);
                 baseBytes += bytes;
+                saved += result.first->second.SavedBytes();
+                baseSaved += result.first->second.SavedBytes();
             }
             return &result.first->second;
         }
         auto inserted = entries.emplace(std::move(key), Entry{std::move(sprite), recency.end(), bytes}).first;
+        saved += inserted->second.sprite.SavedBytes();
         poses.insert(&inserted->first);
         const auto position = speculative && !prediction ? recency.end() : recency.begin();
         inserted->second.position = recency.insert(position, &inserted->first);
@@ -4630,8 +4737,13 @@ class FacingRenderer
                 times.started = times.Now();
                 JobTimes::Finish done{times};
                 Batch result{key, {}};
+                const auto finish = [&]() {
+                    if (sources->compressSprites)
+                        for (auto& view : result.sprites) view.second.Compress();
+                    return std::move(result);
+                };
                 if (!posed && !PrepareFrame(*sources, key, frame, *shared, gpu.CanSkin()))
-                    return result;
+                    return finish();
                 PosedFrame row;
                 if (worker.predictions.size() > 1 && !frame.palette.empty())
                 {
@@ -4653,7 +4765,7 @@ class FacingRenderer
                              sources->readbackSlots ? &worker.pipeline : nullptr))
                 {
                     result.hardware = result.skinned = result.multi = true;
-                    return result;
+                    return finish();
                 }
                 if (sources->useGpu && gpu.Draw(*scratch, *sources, frame, key.direction, mask,
                                                 worker.readback, result.sprites,
@@ -4663,12 +4775,12 @@ class FacingRenderer
                     result.skinned = !frame.palette.empty();
                     if (queueTurns)
                         result.remaining.emplace(std::move(frame));
-                    return result;
+                    return finish();
                 }
                 if (!frame.palette.empty())
                 {
                     frame = {};
-                    if (!PrepareFrame(*sources, key, frame, *shared, false)) return result;
+                    if (!PrepareFrame(*sources, key, frame, *shared, false)) return finish();
                 }
                 for (unsigned i = 0; i < 8; ++i)
                 {
@@ -4685,7 +4797,7 @@ class FacingRenderer
                 }
                 if (queueTurns && !result.sprites.empty())
                     result.remaining.emplace(std::move(frame));
-                return result;
+                return finish();
             });
         return true;
     }
@@ -4904,12 +5016,18 @@ class FacingRenderer
     {
         GltfGpu::Views views;
         if (config.useGpu && gpu.Draw(raster, config, frame, key.direction, 1u << key.direction, staging, views))
+        {
+            if (config.compressSprites) views.front().second.Compress();
             return cache.Store(key, std::move(views.front().second), speculative);
+        }
         PosedFrame software;
         if (!frame.palette.empty() && !PrepareFrame(config, key, software, *preparation, false))
             return nullptr;
         if (auto sprite = raster.Draw(config, key, frame.palette.empty() ? frame : software))
+        {
+            if (config.compressSprites) sprite->Compress();
             return cache.Store(key, std::move(*sprite), speculative);
+        }
         return nullptr;
     }
 
@@ -5119,6 +5237,7 @@ public:
                                  gpu.Status() == S_OK ? "ready" : "idle")
             << " skinning=" << (!config.useGpu || !config.gpuSkinning ? "CPU" :
                 gpu.Status() == S_FALSE ? "idle" : gpu.CanSkin() ? "GPU" : "fallback")
+            << " spriteSavedKiB=" << cache.SavedBytes()/1024
             << " preloadSheets=" << preloadSheets << " batchedPoses=" << batchedPoses
             << " splitSheets=" << splitSheets
             << " gpuSkinViews=" << gpuSkinViews
@@ -5244,6 +5363,7 @@ public:
                     << " meshUploadKiB=" << stats.meshBytes/1024
                     << " poseRows=" << stats.poseRows << " poseViews=" << stats.poseViews
                     << " gpuSkinBatches=" << stats.skinBatches << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
+                    << " spriteSavedKiB=" << cache.SavedBytes()/1024
                     << " cacheKiB=" << cache.UsedBytes()/1024 << " peakKiB=" << stats.peak/1024
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions
                     << " staleEvictions=" << cache.staleEvictions << " rejected=" << stats.rejected << " | ms(avg/max/count)";
@@ -6299,21 +6419,16 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto stride = pitch / sizeof(UINT16);
     if (drawGroundShadow)
     {
-        for (int py = shadowBounds.iTop; py < shadowBounds.iBottom; ++py)
-            for (int px = shadowBounds.iLeft; px < shadowBounds.iRight; ++px)
-            {
+        shadowLayer.Visit(x, y, shadowBounds.iLeft, shadowBounds.iTop, shadowBounds.iRight, shadowBounds.iBottom,
+            [&](int px, int py, UINT8) {
                 const auto offset = py * stride + px;
-                if (shadowLayer.At(px - x, py - y) && (!testZ || depth[offset] < depthAt(px)))
+                if (!testZ || depth[offset] < depthAt(px))
                     color[offset] = GroundShadowColor(color[offset], config.shadowDarkness, config.shadowOpacity);
-            }
+            });
     }
     const auto colors = renderer.ColorsFor(soldier);
-    for (int py = bodyBounds.iTop; py < bodyBounds.iBottom; ++py)
-        for (int px = bodyBounds.iLeft; px < bodyBounds.iRight; ++px)
-        {
-            auto pixel = bodyLayer.At(px - x, py - y);
-            if (pixel == RenderedSprite::transparent)
-                continue;
+    bodyLayer.Visit(x, y, bodyBounds.iLeft, bodyBounds.iTop, bodyBounds.iRight, bodyBounds.iBottom,
+        [&](int px, int py, UINT32 pixel) {
             if (pixel >> 17)
                 pixel = renderer.ResolveColor(pixel, colors);
             const auto offset = py * stride + px;
@@ -6321,12 +6436,12 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             {
                 if (obscured && ((px + py) & 1) == 0)
                     color[offset] = static_cast<UINT16>(pixel);
-                continue;
+                return;
             }
             color[offset] = static_cast<UINT16>(pixel);
             if (testZ && writeZ)
                 depth[offset] = depthAt(px);
-        }
+        });
     if (flash.texture)
         for (int py = (std::max)(bounds.iTop, flash.rect.iTop); py < (std::min)(bounds.iBottom, flash.rect.iBottom); ++py)
             for (int px = (std::max)(bounds.iLeft, flash.rect.iLeft); px < (std::min)(bounds.iRight, flash.rect.iRight); ++px)
