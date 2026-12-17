@@ -91,7 +91,7 @@ std::vector<BYTE> ReadFile(std::string path)
 
 using Texel = std::array<UINT8, 4>;
 
-struct Texture
+struct DecodedTexture
 {
     UINT width = 0;
     UINT height = 0;
@@ -121,7 +121,7 @@ struct Texture
     }
 };
 
-Texture DecodeTexture(const BYTE* encoded, size_t size, UINT limit, size_t available, bool preserve)
+DecodedTexture DecodeTexture(const BYTE* encoded, size_t size, UINT limit, bool preserve)
 {
     if (!encoded || !size || size > maxFileSize)
         return {};
@@ -149,7 +149,7 @@ Texture DecodeTexture(const BYTE* encoded, size_t size, UINT limit, size_t avail
         return {};
 
     GUID format{};
-    Texture texture;
+    DecodedTexture texture;
     if (FAILED(decoder->GetContainerFormat(&format)) ||
         (format != GUID_ContainerFormatPng && format != GUID_ContainerFormatJpeg) ||
         FAILED(decoder->GetFrame(0, frame.GetAddressOf())) ||
@@ -162,31 +162,19 @@ Texture DecodeTexture(const BYTE* encoded, size_t size, UINT limit, size_t avail
 
     texture.preserve = preserve;
     const UINT longest = (std::max)(texture.width, texture.height);
-    UINT target = preserve ? longest : (std::min)(limit, longest);
     ComPtr<IWICBitmapScaler> scaler;
     IWICBitmapSource* source = rgba.Get();
-    // Bound the retained buffer before allocating it. Published images stay
-    // immutable because prepared geometry and worker snapshots refer to them.
-    for (;;)
+    if (!preserve && longest > limit)
     {
-        const UINT w = (std::max)(1u, (texture.width * target + longest/2) / longest);
-        const UINT h = (std::max)(1u, (texture.height * target + longest/2) / longest);
-        if (size_t(w)*h*sizeof(Texel) <= available)
-        {
-            if (target < longest)
-            {
-                if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
-                    FAILED(scaler->Initialize(source, w, h, WICBitmapInterpolationModeFant)))
-                    return {};
-                source = scaler.Get();
-                texture.scaled = true;
-                texture.width = w;
-                texture.height = h;
-            }
-            break;
-        }
-        if (preserve || target <= 32) return {};
-        target /= 2;
+        const UINT w = (std::max)(1u, (texture.width * limit + longest/2) / longest);
+        const UINT h = (std::max)(1u, (texture.height * limit + longest/2) / longest);
+        if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(source, w, h, WICBitmapInterpolationModeFant)))
+            return {};
+        source = scaler.Get();
+        texture.scaled = true;
+        texture.width = w;
+        texture.height = h;
     }
     texture.pixels.resize(texture.width * texture.height);
     if (FAILED(source->CopyPixels(nullptr, texture.width * sizeof(Texel),
@@ -195,6 +183,136 @@ Texture DecodeTexture(const BYTE* encoded, size_t size, UINT limit, size_t avail
         return {};
     return texture;
 }
+
+using PixelLease = std::shared_ptr<const DecodedTexture>;
+struct Texture;
+
+// Only idle retention is bounded. An upload, a software draw or a flash
+// owns a lease until its final pixel read, even if its LRU entry is evicted.
+class CpuTextures
+{
+    using Entries = std::list<std::pair<const Texture*, PixelLease>>;
+    Entries ages;
+    std::unordered_map<const Texture*, Entries::iterator> index;
+    mutable std::mutex guard;
+    size_t bytes = 0, limit = 0;
+    uint64_t hits = 0, evictions = 0, reloads = 0, failures = 0, bypasses = 0;
+
+    void Trim()
+    {
+        while (bytes > limit)
+        {
+            const auto& oldest = ages.back();
+            bytes -= oldest.second->pixels.size()*sizeof(Texel);
+            index.erase(oldest.first);
+            ages.pop_back();
+            ++evictions;
+        }
+    }
+
+public:
+    void SetLimit(size_t budget)
+    {
+        std::lock_guard<std::mutex> lock(guard);
+        limit = budget;
+        Trim();
+    }
+
+    PixelLease Find(const Texture* key)
+    {
+        std::lock_guard<std::mutex> lock(guard);
+        const auto found = index.find(key);
+        if (found == index.end()) return {};
+        ages.splice(ages.begin(), ages, found->second);
+        ++hits;
+        return ages.front().second;
+    }
+
+    void Store(const Texture* key, const PixelLease& image, bool reload)
+    {
+        std::lock_guard<std::mutex> lock(guard);
+        if (!image) { ++failures; return; }
+        if (reload) ++reloads;
+        const size_t size = image->pixels.size()*sizeof(Texel);
+        if (size > limit) { ++bypasses; return; }
+        ages.emplace_front(key, image);
+        try { index.emplace(key, ages.begin()); }
+        catch (...) { ages.pop_front(); throw; }
+        bytes += size;
+        Trim();
+    }
+
+    void Report(std::ostream& out) const
+    {
+        std::unique_lock<std::mutex> lock(guard);
+        const auto counts = std::make_tuple(bytes, limit, hits, evictions, reloads, failures, bypasses);
+        lock.unlock();
+        const auto& [used, budget, found, removed, loaded, errors, skipped] = counts;
+        out << " texCpuKiB=" << used/1024 << " texCpuBudgetKiB=" << budget/1024
+            << " texCpuHits=" << found << " texCpuEvictions=" << removed
+            << " texCpuReloads=" << loaded << " texCpuReloadFailed=" << errors
+            << " texCpuBypasses=" << skipped;
+    }
+};
+
+// Stable identity for geometry and GPU cache keys. Embedded bytes belong
+// to the GLB. Keep compressed external files so workers never call the VFS.
+struct Texture
+{
+    UINT width = 0, height = 0;
+    bool preserve = false, scaled = false;
+    CpuTextures* cache = nullptr;
+    std::vector<BYTE> external;
+    std::string_view encoded;
+    mutable std::mutex decoding;
+    mutable std::weak_ptr<const DecodedTexture> active;
+
+    size_t Bytes() const { return size_t(width)*height*sizeof(Texel); }
+
+    void Initialize(CpuTextures& pool, std::vector<BYTE> bytes, std::string_view data,
+                    UINT edge, bool exact)
+    {
+        external = std::move(bytes);
+        if (!external.empty())
+            data = std::string_view(reinterpret_cast<const char*>(external.data()), external.size());
+        encoded = data;
+        auto image = std::make_shared<DecodedTexture>(DecodeTexture(
+            reinterpret_cast<const BYTE*>(data.data()), data.size(), edge, exact));
+        if (image->pixels.empty()) return;
+        cache = &pool;
+        preserve = exact;
+        scaled = image->scaled;
+        pool.Store(this, image, false);
+        active = image;
+        width = image->width;
+        height = image->height;
+    }
+
+    PixelLease Pin() const
+    {
+        // Serialize only competing requests for this image. WIC runs outside
+        // both the LRU lock and the immediate-context lock.
+        std::lock_guard<std::mutex> lock(decoding);
+        if (auto hit = cache->Find(this)) return hit;
+        if (auto pinned = active.lock()) return pinned;
+        PixelLease image;
+        try
+        {
+            auto decoded = std::make_shared<DecodedTexture>(DecodeTexture(
+                reinterpret_cast<const BYTE*>(encoded.data()), encoded.size(),
+                (std::max)(width, height), preserve));
+            if (decoded->width == width && decoded->height == height && !decoded->pixels.empty())
+                image = std::move(decoded);
+            cache->Store(this, image, true);
+        }
+        catch (const std::bad_alloc&)
+        {
+            if (!image) cache->Store(this, {}, true);
+        }
+        active = image;
+        return image;
+    }
+};
 
 // Resolve local glTF URIs in JA2's virtual filesystem. Allow sibling folders
 // inside ANIMS\Gltf, but never let an exported reference escape the asset tree.
@@ -1380,7 +1498,8 @@ struct RenderSettings
     bool backgroundMovement = true;
     bool asyncRendering = true;
     unsigned gpuPoseLimit = 4;
-    size_t gpuTextureBytes = 128u << 20, cpuTextureBytes = 128u << 20;
+    size_t gpuTextureBytes = 128u << 20, cpuTextureBytes = 16u << 20;
+    size_t softwareTextureBytes = 128u << 20;
     UINT textureLimit = 512;
     bool mipmaps = true, linearTextures = true;
     size_t gpuMeshBytes = 32 * 1024 * 1024;
@@ -1510,7 +1629,8 @@ struct RenderSettings
         gpuPost = flag("Rendering Backend", "GPU_POST_PROCESSING", true);
         gpuPoseLimit = read("Rendering Backend", "GPU_POSES_PER_BATCH", 4, 1, 8);
         textureLimit = read("Texture Management", "MAX_TEXTURE_RESOLUTION", 512, 32, 4096);
-        cpuTextureBytes = size_t(read("Texture Management", "CPU_TEXTURE_CACHE_MB", 128, 1, 512)) << 20;
+        cpuTextureBytes = size_t(read("Texture Management", "CPU_TEXTURE_CACHE_MB", 16, 1, 512)) << 20;
+        softwareTextureBytes = size_t(read("Texture Management", "SOFTWARE_TEXTURE_CACHE_MB", 128, 1, 512)) << 20;
         gpuTextureBytes = size_t(read("Texture Management", "GPU_TEXTURE_CACHE_MB", 128, 1, 512)) << 20;
         mipmaps = flag("Texture Management", "GENERATE_MIPMAPS", true);
         linearTextures = flag("Texture Management", "LINEAR_FILTERING", true);
@@ -1695,7 +1815,6 @@ struct SettingsWatch
                 return false;
             // Decode policy and resident images have the same lifetime.
             candidate.textureLimit = current.textureLimit;
-            candidate.cpuTextureBytes = current.cpuTextureBytes;
             current = std::move(candidate);
             return true;
         }
@@ -1735,7 +1854,8 @@ private:
     // compares bytes on hash collisions, including embedded NULs.
     std::unordered_map<std::string_view, Texture> embedded;
     std::set<std::string> preservedPaths;
-    size_t cpuUsed = 0, cpuLimit = 0, duplicates = 0, scaled = 0, failed = 0, decoded = 0;
+    CpuTextures pool;
+    size_t duplicates = 0, scaled = 0, failed = 0, decoded = 0;
     UINT maxEdge = 512;
     std::list<Job> jobs;
     // Last member so destruction joins the task before releasing its inputs.
@@ -1753,14 +1873,10 @@ private:
     void QueueDecode(Texture* texture, const std::string& path, std::string_view data, bool preserve)
     {
         jobs.push_back({path, [this, texture, data, preserve](std::vector<BYTE> bytes) {
-            const BYTE* input = data.empty() ? bytes.data() : reinterpret_cast<const BYTE*>(data.data());
-            *texture = DecodeTexture(input, data.empty() ? bytes.size() : data.size(),
-                                     maxEdge, cpuLimit - cpuUsed, preserve);
+            texture->Initialize(pool, std::move(bytes), data, maxEdge, preserve);
         }, [this, texture] {
-            // PumpAssets joins the single decode task before publishing counters.
-            cpuUsed += texture->pixels.size()*sizeof(Texel);
             scaled += texture->scaled;
-            if (texture->pixels.empty()) ++failed;
+            if (!texture->width) ++failed;
             else ++decoded;
         }});
     }
@@ -1824,7 +1940,7 @@ private:
 public:
     void ConfigureTextures(const RenderSettings& cfg, const std::set<std::string>& paths)
     {
-        cpuLimit = cfg.cpuTextureBytes;
+        SetTextureBudget(cfg);
         maxEdge = cfg.textureLimit;
         for (const auto& path : paths)
         {
@@ -1833,9 +1949,15 @@ public:
         }
     }
 
+    void SetTextureBudget(const RenderSettings& cfg)
+    {
+        pool.SetLimit(cfg.useGpu ? cfg.cpuTextureBytes : cfg.softwareTextureBytes);
+    }
+
     void ReportTextures(std::ostream& out) const
     {
-        out << " texCpuKiB=" << cpuUsed/1024 << " texDecoded=" << decoded
+        pool.Report(out);
+        out << " texDecoded=" << decoded
             << " texScaled=" << scaled << " texDuplicates=" << duplicates << " texFailed=" << failed;
     }
 
@@ -1863,13 +1985,13 @@ public:
     const Texture* SharedTexture(const std::string& path) const
     {
         const auto& texture = shared.at(PathKey(path));
-        return texture.pixels.empty() ? nullptr : &texture;
+        return texture.width ? &texture : nullptr;
     }
 
     const Texture* LoadTexture(const cgltf_image* image) const
     {
         const auto it = textures.find(image);
-        return it == textures.end() || !it->second || it->second->pixels.empty() ? nullptr : it->second;
+        return it == textures.end() || !it->second || !it->second->width ? nullptr : it->second;
     }
 
     // Reserve the highest-priority binding while loading. Only a completed
@@ -2012,6 +2134,7 @@ struct Config : RenderSettings, ModelCache
     {
         if (!watch.Poll(*this))
             return false;
+        SetTextureBudget(*this);
         // PlaybackClock holds Clip pointers. Reproject in place to keep time and identity.
         const auto project = [&](ClipMap& map) {
             for (auto& entry : map)
@@ -3332,7 +3455,7 @@ void VisitTrianglePixels(const XMFLOAT3& a, const XMFLOAT3& b, const XMFLOAT3& c
 
 struct TriangleTexture
 {
-    const Texture* image = nullptr;
+    PixelLease image;
     const cgltf_sampler* sampler = nullptr;
     const XMFLOAT2* uv = nullptr;
     float alphaCutoff = 0.f;
@@ -4059,7 +4182,7 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
 // Only fetch UVs and vertex colors once a triangle reaches a visible pixel.
 TriangleTexture MapTexture(const PosedPart& part)
 {
-    return {part.texture, part.sampler, part.uvs.data(), part.alphaCutoff, part.alphas.data()};
+    return {part.texture ? part.texture->Pin() : PixelLease{}, part.sampler, part.uvs.data(), part.alphaCutoff, part.alphas.data()};
 }
 
 bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, int size)
@@ -4119,7 +4242,8 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     {
         const auto& part = *posedPart;
         const bool masked = part.texture && part.alphaCutoff > 0;
-        auto texture = MapTexture(part);
+        auto texture = masked ? MapTexture(part) : TriangleTexture{};
+        if (masked && !texture.image) return false;
         const auto* indices = part.indices.data();
         const auto count = part.indices.size();
         auto* depth = map.depth.data();
@@ -4271,6 +4395,7 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
         const auto indexCount = part.indices.size();
         const auto* colors = part.colors.empty() ? nullptr : part.colors.data();
         auto mapped = MapTexture(part);
+        if (texture && !mapped.image) return false;
         for (size_t t = 0; t < indexCount; t += 3)
         {
             const auto* triangle = indices + t;
@@ -4287,6 +4412,22 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
             projected += part.positions.size();
     }
     return true;
+}
+
+// An exact palette can exceed the entire GPU-mode CPU budget. Keep the
+// largest such image alive across shadow passes, primitives and directions
+// of one software job, without retaining it in the long-lived rasterizer.
+PixelLease PinOversized(const PosedFrame& frame, const RenderSettings& cfg)
+{
+    size_t largest = cfg.useGpu ? cfg.cpuTextureBytes : cfg.softwareTextureBytes;
+    const Texture* selected = nullptr;
+    for (const auto* part : frame.parts)
+        if (part->texture && part->texture->Bytes() > largest)
+        {
+            selected = part->texture;
+            largest = selected->Bytes();
+        }
+    return selected ? selected->Pin() : PixelLease{};
 }
 
 struct PendingFrame
@@ -5063,6 +5204,7 @@ class FacingRenderer
                     frame = {};
                     if (!PrepareFrame(*sources, key, frame, *shared, false)) return finish();
                 }
+                const auto keepAlive = PinOversized(frame, *sources);
                 for (unsigned i = 0; i < 8; ++i)
                 {
                     key.direction = (result.key.direction + i) % 8;
@@ -5304,7 +5446,9 @@ class FacingRenderer
         PosedFrame software;
         if (!frame.palette.empty() && !PrepareFrame(config, key, software, *preparation, false))
             return nullptr;
-        if (auto sprite = raster.Draw(config, key, frame.palette.empty() ? frame : software))
+        const auto& cpuFrame = frame.palette.empty() ? frame : software;
+        const auto keepAlive = PinOversized(cpuFrame, config);
+        if (auto sprite = raster.Draw(config, key, cpuFrame))
         {
             if (config.compressSprites) sprite->Compress();
             return cache.Store(key, std::move(*sprite), speculative);
@@ -6502,7 +6646,7 @@ void RestartGltfFireAnimation(UINT16 slot)
 // backend. Local plane X is forward and Z is down. Keep the authored origin.
 struct FlashBillboard
 {
-    const Texture* texture = nullptr;
+    PixelLease texture;
     float x = 0, y = 0, dx = 0, dy = 0, left = 0, top = 0, width = 0, height = 0;
     SGPRect rect{};
 
@@ -6559,11 +6703,12 @@ struct FlashBillboard
                 edge(std::ceil(cx+rx), ox), edge(std::ceil(cy+ry), oy)};
         if (rect.iLeft >= rect.iRight || rect.iTop >= rect.iBottom)
             return;
+        texture = image->Pin();
+        if (!texture) return;
         bounds.iLeft = (std::min)(bounds.iLeft, rect.iLeft);
         bounds.iTop = (std::min)(bounds.iTop, rect.iTop);
         bounds.iRight = (std::max)(bounds.iRight, rect.iRight);
         bounds.iBottom = (std::max)(bounds.iBottom, rect.iBottom);
-        texture = image;
     }
 
     void Blend(int px, int py, UINT16& destination) const

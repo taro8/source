@@ -348,7 +348,67 @@ class GltfGpu
         return state.Get();
     }
 
-    ID3D11ShaderResourceView* Material(const Texture* tex)
+    // A cold batch pins only its missing images. Recheck after each unlock
+    // because another worker can change GPU residency during a WIC decode.
+    // A vector avoids allocating a hash table for every warm batch.
+    struct Uploads : std::vector<std::pair<const Texture*, PixelLease>>
+    {
+        const DecodedTexture* Find(const Texture* tex) const
+        {
+            for (const auto& entry : *this)
+                if (entry.first == tex) return entry.second.get();
+            return nullptr;
+        }
+    };
+    bool PrepareTextures(const PosedFrame& frame, std::unique_lock<std::mutex>& lock, Uploads& pins)
+    {
+        for (;;)
+        {
+            const Texture* missing = nullptr;
+            for (const auto* part : frame.parts)
+            {
+                const auto* tex = part->texture;
+                if (!tex) continue;
+                const auto found = textures.find(tex);
+                if (found != textures.end())
+                {
+                    if (!pins.empty()) ages.splice(ages.begin(), ages, found->second.age);
+                }
+                else if (!pins.Find(tex))
+                {
+                    missing = tex;
+                    break;
+                }
+            }
+            if (!missing) break;
+            // Check before pinning potentially many large buffers. Warm
+            // batches cost no set allocations. Each rescan touches resident
+            // batch members so the final uploads can only evict other images.
+            if (pins.empty())
+            {
+                size_t remaining = textureLimit;
+                std::set<const Texture*> counted;
+                for (const auto* part : frame.parts)
+                {
+                    const auto* tex = part->texture;
+                    if (!tex || !counted.insert(tex).second) continue;
+                    const size_t bytes = Footprint(*tex, generateMips && !tex->preserve);
+                    if (bytes > remaining) return false;
+                    remaining -= bytes;
+                }
+            }
+            const auto budget = textureLimit;
+            const auto mip = generateMips;
+            lock.unlock();
+            auto pixels = missing->Pin();
+            lock.lock();
+            if (!pixels || budget != textureLimit || mip != generateMips) return false;
+            pins.emplace_back(missing, std::move(pixels));
+        }
+        return true;
+    }
+
+    ID3D11ShaderResourceView* Material(const Texture* tex, const Uploads& pins)
     {
         if (!tex) return nullptr;
         const auto it = textures.find(tex);
@@ -374,7 +434,9 @@ class GltfGpu
             desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
             desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
         }
-        D3D11_SUBRESOURCE_DATA data{tex->pixels.data(), tex->width*4, 0};
+        const auto* imageData = pins.Find(tex);
+        if (!imageData) throw E_UNEXPECTED;
+        D3D11_SUBRESOURCE_DATA data{imageData->pixels.data(), tex->width*4, 0};
         Ptr<ID3D11Texture2D> image;
         Ptr<ID3D11ShaderResourceView> srv;
         Check(device->CreateTexture2D(&desc, mip ? nullptr : &data, &image));
@@ -388,7 +450,7 @@ class GltfGpu
         ages.push_front(tex);
         textures.emplace(tex, CachedTexture{srv, bytes, ages.begin()});
         textureBytes += bytes;
-        uploadedBytes += tex->pixels.size()*sizeof(Texel);
+        uploadedBytes += tex->Bytes();
         ++uploads;
         return srv.Get();
     }
@@ -713,7 +775,7 @@ class GltfGpu
 
     void Submit(const Scene& scene, const RenderSettings& cfg, const PosedFrame& frame, const Resident& resident,
                 const std::vector<Vertex>& vertices, const std::vector<SkinVertex>& skin, const std::vector<UINT>& indices,
-                bool shadows, bool ground, Ptr<ID3D11Texture2D>& staging, const PostSettings* post)
+                bool shadows, bool ground, Ptr<ID3D11Texture2D>& staging, const PostSettings* post, const Uploads& pins)
     {
         const UINT vertexBytes = static_cast<UINT>(vertices.size()*sizeof(Vertex));
         const UINT indexBytes = static_cast<UINT>(indices.size()*sizeof(UINT));
@@ -786,7 +848,7 @@ class GltfGpu
                     part.sampler ? Wrap(part.sampler->wrap_s) : 0u,
                     part.sampler ? Wrap(part.sampler->wrap_t) : 0u, cell};
                 Upload(partBuffer.Get(), &params, sizeof(params));
-                auto* texture = Material(part.texture);
+                auto* texture = Material(part.texture, pins);
                 if (texture && !part.texture->preserve)
                 {
                     auto* sampler = Sampler(cfg.linearTextures, params.wrapX, params.wrapY);
@@ -1095,12 +1157,8 @@ public:
             timing.locked = timing.Now();
             if (!EnsureReady()) return false;
             if (skinned && !skinCS) return false;
-            // A single oversized resource falls back to software without
-            // disabling D3D for subsequent jobs or exceeding the cache limit.
-            for (const auto* part : frame.parts)
-                if (part->texture && part->texture->pixels.size()*sizeof(Texel) > textureLimit/2 &&
-                    Footprint(*part->texture, generateMips && !part->texture->preserve) > textureLimit)
-                    return false;
+            Uploads pins;
+            if (!PrepareTextures(frame, lock, pins)) return false;
             if (cache && (nv*sizeof(SkinVertex) + ni*sizeof(UINT) > meshLimit ||
                           !ResolveMeshes(frame, (std::min)(cfg.gpuMeshBytes, meshLimit), resident, timing)))
             {
@@ -1119,7 +1177,8 @@ public:
             const bool checkOverflow = timing.compact && skinned;
             const UINT rows = post ? packetRows : (ground ? 2*side : side);
             timing.transferBytes += (count*(post ? imageSize : side)*rows + UINT(checkOverflow))*sizeof(UINT);
-            Submit(scene, cfg, frame, resident, vertices, skin, indices, shadows, ground, staging, post ? &*post : nullptr);
+            Submit(scene, cfg, frame, resident, vertices, skin, indices, shadows, ground, staging, post ? &*post : nullptr, pins);
+            pins.clear();
             const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices);
             const bool clipped = checkOverflow && *reinterpret_cast<const UINT*>(
                 static_cast<const BYTE*>(map.pData) + rows*map.RowPitch) != 0;
