@@ -1512,6 +1512,7 @@ struct RenderSettings
     } priority;
     unsigned renderWorkers = 4, preloadWorkers = 4;
     unsigned reservedWorkers = 1, predictFrames = 3, deadlineWeight = 150, readbackSlots = 2;
+    size_t jointCacheBytes = 16u << 20;
     size_t poseCacheBytes = 8 * 1024 * 1024, geometryCacheBytes = 32 * 1024 * 1024;
     bool profilePoses = false;
     bool compressSprites = true;
@@ -1590,6 +1591,7 @@ struct RenderSettings
         skinBrightness = std::pow(read("Appearance", "SKIN_BRIGHTNESS", 1.f, 0.01f, 32), 1.f / 2.2f);
         shadowDarkness = read("Ground Shadow", "DARKNESS", 0.f, 0, 2);
         shadowOpacity = read("Ground Shadow", "OPACITY", 0.f, 0, 1);
+        jointCacheBytes = size_t(read("Performance", "JOINT_CACHE_MB", 16, 0, 64)) << 20;
         poseCacheBytes = size_t(read("Performance", "POSE_CACHE_MB", 8, 0, 64)) * 1024 * 1024;
         geometryCacheBytes = size_t(read("Performance", "GEOMETRY_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
         compressSprites = flag("Performance", "COMPRESS_SPRITES", true);
@@ -2557,7 +2559,7 @@ struct PoseProfile
     struct Counts
     {
         Metric stages[Count]{};
-        uint64_t failed = 0, joints = 0, parts = 0;
+        uint64_t failed = 0, joints = 0, parts = 0, worlds = 0, transforms = 0;
     } totals;
     std::mutex guard;
 
@@ -2592,6 +2594,8 @@ struct PoseProfile
                 if (i == Total || local.stages[i].ns) out.stages[i].Add(local.stages[i].ns);
             out.failed += local.failed;
             out.joints += local.joints;
+            out.worlds += local.worlds;
+            out.transforms += local.transforms;
             out.parts += local.parts;
         }
     };
@@ -2618,7 +2622,8 @@ struct PoseProfile
             "poseWait","meshWait","cacheLock","bindChannels","bindWait","poseCopy"};
         static_assert(sizeof(names)/sizeof(*names) == Count);
         out << " | poseProfileUs failed=" << snapshot.failed << " joints=" << snapshot.joints
-            << " parts=" << snapshot.parts;
+            << " parts=" << snapshot.parts << " jointWorlds=" << snapshot.worlds
+            << " jointTransforms=" << snapshot.transforms;
         for (int i = 0; i < Count; ++i)
         {
             const auto& m = snapshot.stages[i];
@@ -3642,6 +3647,60 @@ struct BindJoint
     size_t node;
     XMFLOAT4X4 inverse;
 };
+// One table per (body, animation, sample time). Meshes use different
+// compact indices, so index by the resolved skeleton node. Equal node
+// names alone cannot identify a skin transform across independent exports.
+struct JointTable
+{
+    struct Node
+    {
+        XMFLOAT4X4 world;
+        size_t first = 0; // One-based chain of inverse-bind variants.
+    };
+    struct Variant
+    {
+        XMFLOAT4X4 inverse;
+        SkinMatrix matrix;
+        size_t next;
+    };
+    mutable std::mutex guard;
+    mutable std::vector<Node> nodes;
+    mutable std::vector<Variant> variants;
+
+    size_t Bytes() const
+    {
+        return sizeof(*this) + nodes.capacity()*sizeof(Node) + variants.capacity()*sizeof(Variant);
+    }
+
+    // Caller holds guard for one palette. Copy the result before the next
+    // lookup, which may grow variants. No pointers into pose or mesh storage.
+    const SkinMatrix& Resolve(const BindJoint& bone, const cgltf_node* pose, PoseProfile::Counts& stats) const
+    {
+        auto& node = nodes[bone.node];
+        for (size_t i = node.first; i; )
+        {
+            const auto& entry = variants[i-1];
+            if (!std::memcmp(&entry.inverse, &bone.inverse, sizeof(XMFLOAT4X4)))
+                return entry.matrix;
+            i = entry.next;
+        }
+        if (!node.first)
+        {
+            XMStoreFloat4x4(&node.world, WorldMatrix(pose[bone.node]));
+            ++stats.worlds;
+        }
+        auto& entry = variants.emplace_back();
+        entry.inverse = bone.inverse;
+        entry.next = node.first;
+        node.first = variants.size();
+        const auto transform = XMLoadFloat4x4(&bone.inverse) * XMLoadFloat4x4(&node.world);
+        XMStoreFloat4x4(&entry.matrix.position, transform);
+        XMStoreFloat4x4(&entry.matrix.normal, XMMatrixTranspose(XMMatrixInverse(nullptr, transform)));
+        ++stats.transforms;
+        return entry.matrix;
+    }
+};
+
 struct PosedPart
 {
     // Geometry can be evicted while the GPU still holds its buffers. Never
@@ -3711,18 +3770,19 @@ struct PosedFrame
         anchors.push_back(pose.flash);
     }
 
-    void BuildPalette(const std::vector<cgltf_node>& pose)
+    void BuildPalette(const std::vector<cgltf_node>& pose, const JointTable& table, PoseProfile::Counts& stats)
     {
+        // Preserve the contiguous primitive ranges used by both resident
+        // and streamed skinning, including repeated slots in prediction rows.
+        size_t count = 0;
+        for (const auto* part : parts) count += part->bones.size();
+        palette.reserve(count);
+        offsets.reserve(parts.size());
         for (const auto* part : parts)
         {
             offsets.push_back(static_cast<UINT>(palette.size()));
             for (const auto& bone : part->bones)
-            {
-                const auto transform = XMLoadFloat4x4(&bone.inverse) * WorldMatrix(pose[bone.node]);
-                auto& matrix = palette.emplace_back();
-                XMStoreFloat4x4(&matrix.position, transform);
-                XMStoreFloat4x4(&matrix.normal, XMMatrixTranspose(XMMatrixInverse(nullptr, transform)));
-            }
+                palette.push_back(table.Resolve(bone, pose.data(), stats));
         }
     }
 
@@ -3769,14 +3829,41 @@ class PreparationCache
     const size_t budget;
     size_t used = 0, hits = 0, misses = 0, evictions = 0;
 
+    void Trim()
+    {
+        while (used > budget)
+        {
+            const auto oldest = entries.find(recent.back());
+            used -= oldest->second->bytes;
+            entries.erase(oldest);
+            recent.pop_back();
+            ++evictions;
+        }
+    }
+
 public:
     explicit PreparationCache(size_t bytes) : budget(bytes) {}
+
+    // A later outfit may add inverse-bind variants. Only charge growth
+    // to the same live entry, never to a replacement for an evicted key.
+    void ChargeGrowth(const Key& key, const Value& value, size_t delta)
+    {
+        if (!budget || !delta) return;
+        std::lock_guard<std::mutex> lock(guard);
+        const auto entry = entries.find(key);
+        if (entry == entries.end() || entry->second->value.get() != &value) return;
+        entry->second->bytes += delta;
+        used += delta;
+        Trim();
+    }
 
     template<class Build>
     std::shared_ptr<const Value> Get(const Key& key, PoseProfile::Sample& profile, Build build)
     {
         constexpr bool skeleton = std::is_same_v<Value, SkeletonPose>;
-        PoseProfile::Scope lookup(profile, skeleton ? PoseProfile::SkeletonCache : PoseProfile::MeshCache);
+        constexpr bool joints = std::is_same_v<Value, JointTable>;
+        PoseProfile::Scope lookup(profile, joints ? PoseProfile::Palette :
+                                  skeleton ? PoseProfile::SkeletonCache : PoseProfile::MeshCache);
         const auto acquire = [&]() {
             PoseProfile::Scope waiting(profile, PoseProfile::LockWait);
             return std::unique_lock<std::mutex>(guard);
@@ -3827,16 +3914,9 @@ public:
             entry->position = recent.begin();
             entry->bytes = bytes;
             used += bytes;
-            while (used > budget)
-            {
-                const auto oldest = entries.find(recent.back());
-                used -= oldest->second->bytes;
-                entries.erase(oldest);
-                recent.pop_back();
-                ++evictions;
-            }
+            Trim();
         });
-        if (!producer && profile.owner)
+        if (!producer && profile.owner && !joints)
             profile.current = skeleton ? PoseProfile::PoseWait : PoseProfile::MeshWait;
         return entry->value;
     }
@@ -3860,10 +3940,11 @@ struct SharedPreparation
     std::map<const cgltf_data*, BodyBindings> bodies;
     PoseProfile profile;
     PreparationCache<PoseKey, SkeletonPose> poses;
+    PreparationCache<PoseKey, JointTable> joints;
     PreparationCache<MeshKey, PosedMesh> geometry;
 
     explicit SharedPreparation(const RenderSettings& cfg)
-        : poses(cfg.poseCacheBytes), geometry(cfg.geometryCacheBytes) {}
+        : poses(cfg.poseCacheBytes), joints(cfg.jointCacheBytes), geometry(cfg.geometryCacheBytes) {}
 
     bool Evaluate(PoseProfile::Sample& sample, const SpriteKey& key, SkeletonPose& result)
     {
@@ -3893,6 +3974,7 @@ struct SharedPreparation
     void Report(std::ostream& out)
     {
         poses.Report(out, "pose");
+        joints.Report(out, "joint");
         geometry.Report(out, "geometry");
         profile.Report(out);
     }
@@ -4719,7 +4801,15 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     if (bindPose)
     {
         PoseProfile::Scope matrices(profile, PoseProfile::Palette);
-        frame.BuildPalette(pose);
+        const auto table = shared.joints.Get(poseKey, profile, [&](JointTable& result) {
+            result.nodes.resize(pose.size());
+            result.variants.reserve(pose.size());
+            return true;
+        });
+        std::lock_guard<std::mutex> lock(table->guard);
+        const size_t before = table->Bytes();
+        frame.BuildPalette(pose, *table, profile.local);
+        shared.joints.ChargeGrowth(poseKey, *table, table->Bytes() - before);
     }
     profile.local.failed = 0;
     profile.local.joints = frame.palette.size();
