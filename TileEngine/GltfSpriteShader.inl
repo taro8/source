@@ -1,4 +1,4 @@
-// Compiled once on first use. Eight horizontal cells, one per requested view.
+// Compiled once on first use. Up to 64 horizontal cells, one per requested view.
 // The second row of the color target stores independent ground coverage.
 R"hlsl(
 cbuffer Scene : register(b0) {
@@ -9,7 +9,7 @@ cbuffer Scene : register(b0) {
     float4 ground; // displacement x/y, shadow resolution, instance count
     float4 shadowSettings[2]; // occlusion, softness, bias
     float4 curve[1025]; // body xy, equipment zw
-    float4 canvas; // physical cell size, safe radius for the body, single-cell viewport flag, unused w
+    float4 canvas; // physical cell size, safe radius for the body, per-pose viewport flag, views per pose
 };
 cbuffer Part : register(b1) {
     uint passId, flags, tint, slot;
@@ -44,8 +44,8 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     bool shadows = shadowSettings[0].x > 0 || shadowSettings[1].x > 0;
     // A regular pose contributes to every facing. A batched prediction
     // contributes only to its own cell, including the sun depth limits.
-    uint beginCell = poseCell == 0xffffffffu ? 0 : poseCell;
-    uint views = poseCell == 0xffffffffu ? (uint)ground.w : 1;
+    uint beginCell = poseCell == 0xffffffffu ? 0 : poseCell*(uint)canvas.w;
+    uint views = poseCell == 0xffffffffu ? (uint)ground.w : (uint)canvas.w;
     uint fields = shadows ? views * 5 : 0;
     if (lane < fields) groupBounds[lane] = 0xffffffffu;
     GroupMemoryBarrierWithGroupSync();
@@ -77,7 +77,7 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
         // outside the cell. Ground displacement is zero when shadows are off.
         if (canvas.x < 256) {
             for (uint d=beginCell;d<beginCell+views;++d) {
-                float2 xy=mul(float4(p,1),view[d]).xy*float2(camera.x,-camera.x)+camera.yz;
+                float2 xy=mul(float4(p,1),view[d & 7]).xy*float2(camera.x,-camera.x)+camera.yz;
                 if (any(abs(xy)>=canvas.y) || any(abs(xy+ground.xy*p.y)>=canvas.x*0.5)) {
                     InterlockedOr(overflowFlag[uint2(0,0)],1u);
                     break;
@@ -85,7 +85,7 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
             }
         }
         for (uint cell=0;cell<fields/5;++cell) {
-            float3 q = mul(float4(p,1),sun[beginCell+cell]).xyz;
+            float3 q = mul(float4(p,1),sun[(beginCell+cell) & 7]).xyz;
             uint k = cell*5;
             InterlockedMin(groupBounds[k],ordered(q.x));
             InterlockedMin(groupBounds[k+1],ordered(q.y));
@@ -118,11 +118,12 @@ struct Output {
 
 Output VS(Input v, uint cell : SV_InstanceID) {
     Output o = (Output)0;
-    cell += firstCell;
+    uint localCell = cell;
+    cell += firstCell*(uint)canvas.w;
     o.cell = cell;
     o.uv = v.uv;
     o.color = v.color;
-    o.projected = mul(float4(v.pos,1), sun[cell]).xyz;
+    o.projected = mul(float4(v.pos,1), sun[cell & 7]).xyz;
     if (shadowSettings[0].w > 0 && (shadowSettings[0].x > 0 || shadowSettings[1].x > 0)) {
         uint k = cell*5;
         float3 lo = float3(unpackBound(fitted[k]),unpackBound(fitted[k+1]),unpackBound(fitted[k+2]));
@@ -130,19 +131,21 @@ Output VS(Input v, uint cell : SV_InstanceID) {
         float scale = (ground.z-4)/max(1e-6,max(span.x,span.y));
         o.projected = (o.projected-lo)*float3(scale,scale,scale/4096) + float3(2,2,0.01);
     }
-    float3 p = mul(float4(v.pos,1), view[cell]).xyz;
+    float3 p = mul(float4(v.pos,1), view[cell & 7]).xyz;
     float2 xy = p.xy * float2(camera.x,-camera.x) + 128 + camera.yz;
     float z = 0.5 + p.z / 128;
     float size = canvas.x;
     if (passId == 0) {
         size = ground.z;
-        xy = o.projected.xy;
+        // Snap before the viewport offset, including the later poses'
+        // sun atlas, so both halves rasterize on the same subpixel grid.
+        xy = round(o.projected.xy * 256.0) / 256.0;
         z = o.projected.z;
     } else if (passId == 1) {
         xy += ground.xy * v.pos.y;
         z = 0.5;
     } else if ((flags & 2) && dot(v.normal,v.normal) > 1e-8) {
-        float3 n = normalize(mul(float4(v.normal,0), view[cell]).xyz);
+        float3 n = normalize(mul(float4(v.normal,0), view[cell & 7]).xyz);
         for (uint i=0; i<(uint)camera.w; ++i) {
             float value = max(0,dot(n,lights[i].xyz)) * lights[i].w;
             if (i == 0) o.light.x = value;
@@ -154,7 +157,7 @@ Output VS(Input v, uint cell : SV_InstanceID) {
     if (passId != 0)
         xy = round(xy * 256.0) / 256.0 - (256 - canvas.x) * 0.5;
     o.edges = float2(xy.x,size-xy.x);
-    o.pos = float4(canvas.z > 0 ? xy.x/size*2-1 : (cell + xy.x/size)*2/ground.w-1, 1-2*xy.y/size,z,1);
+    o.pos = float4((localCell + xy.x/size)*2/(canvas.z > 0 ? canvas.w : ground.w)-1, 1-2*xy.y/size,z,1);
     return o;
 }
 

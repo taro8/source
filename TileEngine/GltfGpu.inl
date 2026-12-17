@@ -3,6 +3,7 @@
 class GltfGpu
 {
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+    static constexpr UINT maxCells = 8 * 8;
     struct Scene
     {
         XMFLOAT4X4 view[8], sun[8];
@@ -121,7 +122,7 @@ class GltfGpu
         return Status() == S_OK;
     }
 
-    void EnsureStaging(Ptr<ID3D11Texture2D>& staging, bool packed)
+    void EnsureStaging(Ptr<ID3D11Texture2D>& staging, bool packed, UINT requiredWidth = imageSize * 8)
     {
         D3D11_TEXTURE2D_DESC desc{};
         // A compact GPU-skinned batch appends its expansion flag to the
@@ -132,10 +133,14 @@ class GltfGpu
             staging->GetDesc(&desc);
             // Retain a larger surface after a full-sheet retry to avoid
             // allocating it repeatedly for a sequence of oversized poses.
-            if (desc.Height >= rows) return;
+            if (desc.Height >= rows && desc.Width >= requiredWidth) return;
         }
+        // Keep both high-water marks across packed and raw retries.
+        const UINT width = (std::max)(desc.Width, requiredWidth);
+        const UINT height = (std::max)(desc.Height, rows);
         output->GetDesc(&desc);
-        desc.Height = rows;
+        desc.Width = width;
+        desc.Height = height;
         desc.BindFlags = 0;
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
@@ -210,7 +215,7 @@ class GltfGpu
         try
         {
             auto compactDesc = desc;
-            compactDesc.Width /= 2;
+            compactDesc.Width = maxCells * (imageSize / 2);
             compactDesc.Height /= 2;
             Check(device->CreateTexture2D(&compactDesc, nullptr, &smallOutput));
             Check(device->CreateRenderTargetView(smallOutput.Get(), nullptr, &smallTarget));
@@ -237,19 +242,20 @@ class GltfGpu
             Check(device->CreateComputeShader(code->GetBufferPointer(), code->GetBufferSize(), nullptr, &packCS));
             Check(device->CreateShaderResourceView(output.Get(), nullptr, &sheetView));
             auto packet = desc;
+            packet.Width = imageSize * maxCells;
             packet.Height = packetRows;
             packet.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
             Check(device->CreateTexture2D(&packet, nullptr, &packedOutput));
             Check(device->CreateUnorderedAccessView(packedOutput.Get(), nullptr, &packedUav));
             D3D11_BUFFER_DESC b{};
-            b.ByteWidth = 8 * 12 * sizeof(UINT);
+            b.ByteWidth = maxCells * 12 * sizeof(UINT);
             b.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
             Ptr<ID3D11Buffer> boxes;
             Check(device->CreateBuffer(&b, nullptr, &boxes));
             D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
             view.Format = DXGI_FORMAT_R32_UINT;
             view.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-            view.Buffer.NumElements = 8*12;
+            view.Buffer.NumElements = maxCells*12;
             Check(device->CreateUnorderedAccessView(boxes.Get(), &view, &boundsUav));
             Buffer(postBuffer, sizeof(PostSettings), D3D11_BIND_CONSTANT_BUFFER);
         }
@@ -261,6 +267,7 @@ class GltfGpu
         desc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
         Check(device->CreateTexture2D(&desc, nullptr, &z));
         Check(device->CreateDepthStencilView(z.Get(), nullptr, &depth));
+        desc.Width = imageSize * maxCells;
         desc.Height = imageSize;
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
         desc.BindFlags |= D3D11_BIND_SHADER_RESOURCE;
@@ -464,18 +471,18 @@ class GltfGpu
         if (!extentBuffer)
         {
             D3D11_BUFFER_DESC desc{};
-            desc.ByteWidth = 40 * sizeof(UINT);
+            desc.ByteWidth = maxCells * 5 * sizeof(UINT);
             desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
             Check(device->CreateBuffer(&desc, nullptr, &extentBuffer));
             D3D11_UNORDERED_ACCESS_VIEW_DESC u{};
             u.Format = DXGI_FORMAT_R32_UINT;
             u.ViewDimension = D3D11_UAV_DIMENSION_BUFFER;
-            u.Buffer.NumElements = 40;
+            u.Buffer.NumElements = maxCells * 5;
             Check(device->CreateUnorderedAccessView(extentBuffer.Get(), &u, &extentUav));
             D3D11_SHADER_RESOURCE_VIEW_DESC v{};
             v.Format = DXGI_FORMAT_R32_UINT;
             v.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
-            v.Buffer.NumElements = 40;
+            v.Buffer.NumElements = maxCells * 5;
             Check(device->CreateShaderResourceView(extentBuffer.Get(), &v, &extentView));
         }
         if (resident.empty() && bindCapacity < count)
@@ -670,7 +677,7 @@ class GltfGpu
         {
             if ((!pass && !shadows) || (pass == 1 && !ground)) continue;
             const float size = pass ? float(side) : scene.ground.z;
-            D3D11_VIEWPORT viewport{0, pass == 1 ? float(side) : 0.f, frame.cells.empty() ? size*count : size, size, 0, 1};
+            D3D11_VIEWPORT viewport{0, pass == 1 ? float(side) : 0.f, size*(frame.cells.empty() ? count : frame.viewsPerPose), size, 0, 1};
             context->RSSetViewports(1, &viewport);
             if (!pass)
             {
@@ -696,9 +703,9 @@ class GltfGpu
                 const UINT cell = frame.cells.empty() ? 0 : frame.cells[primitive];
                 // Keep projection identical to a standalone view. Move the
                 // viewport once per pose to place it in the shared sheet.
-                if (viewport.TopLeftX != cell*size)
+                if (viewport.TopLeftX != cell*size*frame.viewsPerPose)
                 {
-                    viewport.TopLeftX = cell*size;
+                    viewport.TopLeftX = cell*size*frame.viewsPerPose;
                     context->RSSetViewports(1, &viewport);
                 }
                 Part params{pass, flags, part.color, part.slot, part.alphaCutoff,
@@ -709,13 +716,13 @@ class GltfGpu
                 context->PSSetShaderResources(0, 1, &texture);
                 if (!resident.empty())
                     context->IASetIndexBuffer(resident[primitive++]->indices.Get(), DXGI_FORMAT_R32_UINT, 0);
-                context->DrawIndexedInstanced(static_cast<UINT>(part.indices.size()), frame.cells.empty() ? count : 1, resident.empty() ? start : 0, base, 0);
+                context->DrawIndexedInstanced(static_cast<UINT>(part.indices.size()), frame.cells.empty() ? count : frame.viewsPerPose, resident.empty() ? start : 0, base, 0);
                 start += static_cast<UINT>(part.indices.size());
                 base += static_cast<INT>(part.positions.size());
             }
         }
         context->OMSetRenderTargets(0, nullptr, nullptr);
-        EnsureStaging(staging, post != nullptr);
+        EnsureStaging(staging, post != nullptr, count*(post ? imageSize : side));
         if (post) PackSheet(*post, count);
         const UINT rows = post ? packetRows : (ground ? 2*side : side);
         const D3D11_BOX box{0,0,0,count*(post ? imageSize : side),rows,1};
@@ -889,14 +896,18 @@ public:
             for (size_t i = 0; i < body.curve.size(); ++i)
                 scene.curve[i] = {body.curve[i].x, body.curve[i].y, gear.curve[i].x, gear.curve[i].y};
 
-            unsigned directions[8]{}, count = 0;
+            unsigned directions[maxCells]{}, count = 0;
             const bool multi = !frame.cells.empty();
+            const bool fullRows = multi && frame.viewsPerPose == 8;
             if (multi && (!skinned || frame.anchors.size() > 8)) return false;
-            for (unsigned i = 0; i < (multi ? frame.anchors.size() : 8); ++i)
+            if (fullRows && (mask != 255 || expand || cfg.spriteResolution != 128)) return false;
+            for (unsigned i = 0; i < (multi ? frame.anchors.size()*frame.viewsPerPose : 8); ++i)
             {
-                unsigned d = multi ? start : (start+i)%8;
+                unsigned d = multi && !fullRows ? start : (start+i)%8;
                 if (!(mask & (1u<<d))) continue;
                 directions[count] = multi ? i : d;
+                // Further complete poses reuse the first eight projections.
+                if (count >= 8) { ++count; continue; }
                 const auto rotation = XMMatrixRotationY(cfg.yaw+d*cfg.directionStep)*XMMatrixRotationX(cfg.elevation);
                 XMStoreFloat4x4(&scene.view[count], rotation);
                 if (shadows)
@@ -991,8 +1002,9 @@ public:
                 stream();
             }
             if (!PostReady()) post.reset();
+            if (fullRows && !smallTarget) return false;
             if (!smallTarget) side = imageSize;
-            scene.canvas = {float(side), radius, multi ? 1.f : 0.f, 0};
+            scene.canvas = {float(side), radius, multi ? 1.f : 0.f, float(frame.viewsPerPose)};
             if (post) post->levels.w = float(side);
             timing.compact = side < imageSize;
             timing.expanded = side > cfg.spriteResolution;
@@ -1008,7 +1020,7 @@ public:
             {
                 for (unsigned i = 0; !clipped && i < count; ++i)
                 {
-                    const auto& anchor = multi ? frame.anchors[i] : frame.flash;
+                    const auto& anchor = multi ? frame.anchors[i/frame.viewsPerPose] : frame.flash;
                     if (post)
                     {
                         RenderedSprite sprite;

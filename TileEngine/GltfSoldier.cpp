@@ -3236,6 +3236,7 @@ struct PosedFrame
 
     // A prediction row uses the same facing in every cell. Each pose has
     // independent joint indices, geometry lifetime and muzzle anchor.
+    unsigned viewsPerPose = 1;
     std::vector<unsigned> cells;
     std::vector<FlashAnchor> anchors;
 
@@ -4333,6 +4334,7 @@ class FacingRenderer
     // Declared before workers so all futures and readback resources die first.
     GltfGpu gpu;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> staging;
+    size_t preloadSheets = 0, batchedPoses = 0, splitSheets = 0;
     size_t gpuViews = 0, cpuViews = 0, gpuSkinViews = 0;
     double gpuInitMs = 0;
     unsigned reservedReadbacks = 0, preloadOverlaps = 0;
@@ -4356,6 +4358,7 @@ class FacingRenderer
         bool fullCycle = false;
         bool player = false;
         unsigned age = 0;
+        bool singleRetry = false;
 
         SpriteKey Sample() const
         {
@@ -4470,6 +4473,8 @@ class FacingRenderer
         std::unique_ptr<SpriteRaster> raster;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> readback;
         SpriteKey key{};
+        std::optional<PreloadJob> extraSamples;
+        bool sharedSamples = false;
         std::vector<SpriteKey> predictions;
         unsigned demandedCells = 0;
         unsigned mask = 0, demanded = 0;
@@ -4517,7 +4522,9 @@ class FacingRenderer
         const unsigned bit = 1u << key.direction;
         for (auto& worker : workers)
             if (worker.task.valid() && !worker.discard && (worker.mask & bit) &&
-                (worker.key.SamePose(key) ||
+                (worker.key.SamePose(key) || (worker.extraSamples &&
+                 std::any_of(worker.predictions.begin(), worker.predictions.end(),
+                             [&](const SpriteKey& pose) { return pose.SamePose(key); })) ||
                  std::find(worker.predictions.begin(), worker.predictions.end(), key) != worker.predictions.end()))
             {
                 if (demand)
@@ -4533,7 +4540,8 @@ class FacingRenderer
     }
 
     bool Submit(Worker& worker, SpriteKey key, bool turns, PosedFrame frame = {},
-                bool demand = false, bool queueTurns = false, const Request* forecast = nullptr)
+                bool demand = false, bool queueTurns = false, const Request* forecast = nullptr,
+                const PreloadJob* partner = nullptr, bool sharedBase = false)
     {
         if (key.base && baseFull)
             return false;
@@ -4556,7 +4564,35 @@ class FacingRenderer
         auto sources = std::make_unique<WarmSources>(config, key);
         auto* scratch = worker.raster.get();
         worker.demandedCells = 0;
+        worker.extraSamples.reset();
         worker.predictions.clear();
+        // Take a consecutive run of complete, unclaimed poses. Stop at
+        // partial coverage so the regular scheduler can fill its gaps.
+        if (partner && mask == 255 && sources->useGpu && sources->gpuSkinning &&
+            sources->gpuMeshBytes && sources->gpuPoseLimit >= 2 && gpu.CanSkin())
+        {
+            auto job = *partner;
+            worker.predictions.push_back(key);
+            while (job.next < job.count && worker.predictions.size() < sources->gpuPoseLimit)
+            {
+                const auto next = job.Sample();
+                if (std::any_of(worker.predictions.begin(), worker.predictions.end(),
+                                [&](const SpriteKey& pose) { return pose.SamePose(next); }))
+                    break;
+                auto view = next;
+                for (view.direction = 0; view.direction < 8; ++view.direction)
+                    if (cache.Contains(view) || InFlight(view, false)) break;
+                if (view.direction != 8) break;
+                worker.predictions.push_back(next);
+                ++job.next;
+            }
+            if (worker.predictions.size() > 1)
+            {
+                worker.extraSamples = *partner;
+                worker.sharedSamples = sharedBase;
+            }
+            else worker.predictions.clear();
+        }
         if (forecast && sources->useGpu && sources->gpuSkinning && sources->gpuMeshBytes &&
             sources->gpuPoseLimit > 1 && gpu.CanSkin())
         {
@@ -4599,6 +4635,7 @@ class FacingRenderer
                 PosedFrame row;
                 if (worker.predictions.size() > 1 && !frame.palette.empty())
                 {
+                    if (worker.extraSamples) row.viewsPerPose = 8;
                     row.AppendPose(frame);
                     for (size_t i = 1; i < worker.predictions.size(); ++i)
                     {
@@ -4661,6 +4698,28 @@ class FacingRenderer
         auto batch = worker.task.get();
         if (worker.discard)
             return;
+        if (worker.extraSamples)
+        {
+            if (batch.multi)
+            {
+                ++preloadSheets;
+                batchedPoses += worker.predictions.size();
+            }
+            else
+            {
+                // The worker rendered only the first pose. Retry every
+                // remaining sample individually, preserving clip timing.
+                ++splitSheets;
+                auto& queue = worker.sharedSamples ? sharedPoses : preload;
+                for (size_t i = worker.predictions.size() - 1; i > 0; --i)
+                {
+                    auto retry = *worker.extraSamples;
+                    retry.next += static_cast<unsigned>(i - 1);
+                    retry.singleRetry = true;
+                    queue.push_front(std::move(retry));
+                }
+            }
+        }
         const auto& t = worker.raster->times;
         const bool measured = Logging() && t.submitted != JobTimes::Stamp{};
         if (measured)
@@ -4699,9 +4758,14 @@ class FacingRenderer
             QueueDirections(batch.key, std::move(*batch.remaining));
         for (auto& view : batch.sprites)
         {
-            if (batch.multi) batch.key = worker.predictions[view.first];
+            if (batch.multi && worker.extraSamples)
+            {
+                batch.key = worker.predictions[view.first / 8];
+                batch.key.direction = (batch.key.direction + view.first % 8) % 8;
+            }
+            else if (batch.multi) batch.key = worker.predictions[view.first];
             else batch.key.direction = view.first;
-            const bool demand = worker.predictions.empty() ? (worker.demanded & (1u << batch.key.direction)) != 0 :
+            const bool demand = (worker.extraSamples || worker.predictions.empty()) ? (worker.demanded & (1u << batch.key.direction)) != 0 :
                 (worker.demandedCells & (1u << (batch.multi ? view.first : 0))) != 0;
             if (!cache.Contains(batch.key) && !cache.Store(batch.key, std::move(view.second), !demand, worker.prediction))
             {
@@ -5055,6 +5119,8 @@ public:
                                  gpu.Status() == S_OK ? "ready" : "idle")
             << " skinning=" << (!config.useGpu || !config.gpuSkinning ? "CPU" :
                 gpu.Status() == S_FALSE ? "idle" : gpu.CanSkin() ? "GPU" : "fallback")
+            << " preloadSheets=" << preloadSheets << " batchedPoses=" << batchedPoses
+            << " splitSheets=" << splitSheets
             << " gpuSkinViews=" << gpuSkinViews
             << " post=" << (config.useGpu && config.gpuPost && gpu.PostReady() ? "GPU" : "CPU")
             << " canvas=" << config.spriteResolution
@@ -5229,6 +5295,7 @@ public:
         pending.clear();
         queuedBytes = 0;
         preload.clear();
+        preloadSheets = batchedPoses = splitSheets = 0;
         gpuViews = cpuViews = gpuSkinViews = 0;
         movementReady = movementExpected = 0;
         sharedPoses.clear();
@@ -5695,11 +5762,18 @@ private:
                 auto key = job.Sample();
                 const bool turns = job.fillDirections && config.renderAllDirections &&
                                    (job.fullCycle || job.next == 0);
-                if (++job.next == job.count)
+                ++job.next;
+                const bool batchCycle = loading && !job.singleRetry && !moving && turns && job.fullCycle && job.next < job.count &&
+                                  config.spriteResolution == 128;
+                const bool started = Submit(worker, std::move(key), turns, {}, loadingPlayer,
+                                            false, nullptr, batchCycle ? &job : nullptr, shared);
+                if (started && worker.extraSamples)
+                    job.next += static_cast<unsigned>(worker.predictions.size() - 1);
+                if (job.singleRetry || job.next == job.count)
                     queue.pop_front();
                 else
                     queue.splice(queue.end(), queue, queue.begin());
-                if (Submit(worker, std::move(key), turns, {}, loadingPlayer))
+                if (started)
                 {
                     preferShared = !shared;
                     return;
@@ -5892,8 +5966,8 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
     config.sectorPending = config.Busy();
     if (!config.sectorPending)
     {
-        // Round-robin dispatch covers a first pose in every direction before
-        // the next stride. Give controllable soldiers first access to the budget.
+        // Round-robin dispatch advances one sheet per cycle. Give
+        // controllable soldiers first access to the budget.
         std::stable_partition(ready.begin(), ready.end(),
             [](const Plan& job) { return job.player && job.movement; });
         for (auto& job : ready)
