@@ -72,7 +72,19 @@ class GltfGpu
     Ptr<ID3D11Buffer> bindBuffer, boneBuffer, posedBuffer, extentBuffer;
     Ptr<ID3D11ShaderResourceView> bindView, boneView, extentView;
     Ptr<ID3D11UnorderedAccessView> posedUav, extentUav;
-    UINT skinCapacity = 0, boneCapacity = 0;
+    UINT skinCapacity = 0, boneCapacity = 0, bindCapacity = 0;
+    Ptr<ID3D11Buffer> rangeBuffer;
+    struct MeshBuffers
+    {
+        Ptr<ID3D11ShaderResourceView> vertices;
+        Ptr<ID3D11Buffer> indices;
+        size_t bytes;
+        uint64_t lastUse;
+    };
+    using Resident = std::vector<const MeshBuffers*>;
+    std::unordered_map<uint64_t, MeshBuffers> meshes;
+    uint64_t batchId = 0;
+    size_t meshBytes = 0, meshLimit = SIZE_MAX;
     std::unordered_map<const Texture*, Ptr<ID3D11ShaderResourceView>> textures;
     size_t textureBytes = 0;
 
@@ -351,8 +363,104 @@ class GltfGpu
         Check(device->CreateShaderResourceView(buffer.Get(), &desc, view.ReleaseAndGetAddressOf()));
     }
 
-    void Skin(const std::vector<SkinVertex>& input, const std::vector<SkinMatrix>& bones)
+    static void PackVertices(const PosedPart& part, Vertex* vertices, SkinVertex* skin, UINT offset)
     {
+        const auto* pos = part.positions.data();
+        const auto* normals = part.normals.empty() ? nullptr : part.normals.data();
+        const auto* colors = part.colors.empty() ? nullptr : part.colors.data();
+        const auto* uv = part.uvs.data();
+        const auto* alpha = part.alphas.data();
+        for (size_t i = 0; i < part.positions.size(); ++i)
+        {
+            auto* v = skin ? &skin[i].vertex : &vertices[i];
+            if (skin && !part.influences.empty())
+            {
+                auto& influence = skin[i].skin;
+                influence = part.influences[i];
+                auto& j = influence.joints;
+                j.x += offset; j.y += offset; j.z += offset; j.w += offset;
+            }
+            v->pos = pos[i];
+            v->normal = normals ? normals[i] : XMFLOAT3(0,0,0);
+            v->color = colors ? XMFLOAT4(colors[i][0],colors[i][1],colors[i][2],part.texture ? alpha[i] : 1.f)
+                              : XMFLOAT4(1,1,1,1);
+            v->uv = part.texture ? uv[i] : XMFLOAT2(0,0);
+        }
+    }
+
+    Ptr<ID3D11Buffer> Immutable(const void* data, UINT bytes, UINT bind)
+    {
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth = bytes;
+        desc.BindFlags = bind;
+        desc.Usage = D3D11_USAGE_IMMUTABLE;
+        D3D11_SUBRESOURCE_DATA init{};
+        init.pSysMem = data;
+        Ptr<ID3D11Buffer> result;
+        Check(device->CreateBuffer(&desc, &init, &result));
+        return result;
+    }
+
+    // Called under guard through submission. Rehash preserves entry addresses.
+    // The complete batch fits the budget, so eviction never needs a pinned part.
+    bool ResolveMeshes(const PosedFrame& frame, size_t limit, Resident& resident, JobTimes& timing)
+    {
+        ++batchId;
+        resident.reserve(frame.parts.size());
+        for (const auto* part : frame.parts)
+        {
+            if (part->positions.empty() || part->indices.empty()) return false;
+            auto hit = meshes.find(part->uploadId);
+            if (hit != meshes.end()) hit->second.lastUse = batchId;
+        }
+        for (const auto* part : frame.parts)
+        {
+            auto hit = meshes.find(part->uploadId);
+            if (hit != meshes.end())
+            {
+                resident.push_back(&hit->second);
+                ++timing.meshHits;
+                continue;
+            }
+            const UINT vbBytes = static_cast<UINT>(part->positions.size()*sizeof(SkinVertex));
+            const UINT ibBytes = static_cast<UINT>(part->indices.size()*sizeof(UINT));
+            MeshBuffers entry{};
+            entry.bytes = vbBytes + ibBytes;
+            entry.lastUse = batchId;
+            while (meshBytes + entry.bytes > limit)
+            {
+                auto oldest = std::min_element(meshes.begin(), meshes.end(),
+                    [](const auto& a, const auto& b) { return a.second.lastUse < b.second.lastUse; });
+                if (oldest == meshes.end() || oldest->second.lastUse == batchId) return false;
+                meshBytes -= oldest->second.bytes;
+                meshes.erase(oldest);
+            }
+            try
+            {
+                std::vector<SkinVertex> vertices(part->positions.size());
+                PackVertices(*part, nullptr, vertices.data(), 0);
+                auto buffer = Immutable(vertices.data(), vbBytes, D3D11_BIND_SHADER_RESOURCE);
+                D3D11_SHADER_RESOURCE_VIEW_DESC view{};
+                view.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+                view.ViewDimension = D3D11_SRV_DIMENSION_BUFFER;
+                view.Buffer.NumElements = vbBytes / 16;
+                Check(device->CreateShaderResourceView(buffer.Get(), &view, &entry.vertices));
+                std::vector<UINT> indices(part->indices.begin(), part->indices.end());
+                entry.indices = Immutable(indices.data(), ibBytes, D3D11_BIND_INDEX_BUFFER);
+            }
+            catch (HRESULT) { return false; } // Try the existing streaming buffers.
+            const auto& stored = meshes.emplace(part->uploadId, std::move(entry)).first->second;
+            meshBytes += stored.bytes;
+            timing.meshBytes += stored.bytes;
+            ++timing.meshUploads;
+            resident.push_back(&stored);
+        }
+        return true;
+    }
+
+    void Skin(const std::vector<SkinVertex>& input, const PosedFrame& frame, const Resident& resident, UINT count)
+    {
+        const auto& bones = frame.palette;
         if (!extentBuffer)
         {
             D3D11_BUFFER_DESC desc{};
@@ -370,10 +478,14 @@ class GltfGpu
             v.Buffer.NumElements = 40;
             Check(device->CreateShaderResourceView(extentBuffer.Get(), &v, &extentView));
         }
-        const UINT count = static_cast<UINT>(input.size());
-        if (skinCapacity < count)
+        if (resident.empty() && bindCapacity < count)
         {
             SkinInput(bindBuffer, bindView, count*sizeof(SkinVertex), DXGI_FORMAT_R32G32B32A32_UINT);
+            bindCapacity = count;
+        }
+        if (!rangeBuffer) Buffer(rangeBuffer, sizeof(XMUINT4), D3D11_BIND_CONSTANT_BUFFER);
+        if (skinCapacity < count)
+        {
             D3D11_BUFFER_DESC desc{};
             desc.ByteWidth = count*sizeof(Vertex);
             desc.BindFlags = D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_UNORDERED_ACCESS;
@@ -393,7 +505,7 @@ class GltfGpu
             SkinInput(boneBuffer, boneView, n*sizeof(SkinMatrix), DXGI_FORMAT_R32G32B32A32_FLOAT);
             boneCapacity = n;
         }
-        Upload(bindBuffer.Get(), input.data(), input.size()*sizeof(SkinVertex));
+        if (resident.empty()) Upload(bindBuffer.Get(), input.data(), input.size()*sizeof(SkinVertex));
         Upload(boneBuffer.Get(), bones.data(), bones.size()*sizeof(SkinMatrix));
         ID3D11Buffer* empty = nullptr;
         UINT zero = 0;
@@ -403,7 +515,6 @@ class GltfGpu
         const UINT clear[4]{UINT_MAX,UINT_MAX,UINT_MAX,UINT_MAX};
         context->ClearUnorderedAccessViewUint(extentUav.Get(), clear);
         ID3D11UnorderedAccessView* outputs[]{posedUav.Get(),extentUav.Get()};
-        ID3D11ShaderResourceView* inputs[]{bindView.Get(),boneView.Get()};
         if (overflowUav)
         {
             const UINT zeros[4]{};
@@ -412,9 +523,24 @@ class GltfGpu
         }
         context->CSSetShader(skinCS.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, sceneBuffer.GetAddressOf());
-        context->CSSetShaderResources(3, 2, inputs);
+        context->CSSetConstantBuffers(3, 1, rangeBuffer.GetAddressOf());
+        context->CSSetShaderResources(4, 1, boneView.GetAddressOf());
         context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
-        context->Dispatch((count+63)/64, 1, 1);
+        // Keep one output, shadow extent reduction and overflow flag for the
+        // assembled character. Only the local vertex and joint ranges vary.
+        UINT base = 0;
+        const auto dispatch = [&](ID3D11ShaderResourceView* view, UINT n, UINT palette, UINT cell) {
+            const XMUINT4 range{n, palette, base, cell};
+            Upload(rangeBuffer.Get(), &range, sizeof(range));
+            context->CSSetShaderResources(3, 1, &view);
+            context->Dispatch((n+63)/64, 1, 1);
+            base += n;
+        };
+        if (resident.empty()) dispatch(bindView.Get(), count, 0, UINT_MAX);
+        for (size_t i = 0; i < resident.size(); ++i)
+            dispatch(resident[i]->vertices.Get(), static_cast<UINT>(frame.parts[i]->positions.size()), frame.offsets[i],
+                     frame.cells.empty() ? UINT_MAX : frame.cells[i]);
+        context->CSSetShaderResources(3, 1, &none);
         outputs[0] = outputs[1] = nullptr;
         context->CSSetUnorderedAccessViews(4, 1, outputs, nullptr);
         context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
@@ -505,7 +631,7 @@ class GltfGpu
         return true;
     }
 
-    void Submit(const Scene& scene, const RenderSettings& cfg, const PosedFrame& frame,
+    void Submit(const Scene& scene, const RenderSettings& cfg, const PosedFrame& frame, const Resident& resident,
                 const std::vector<Vertex>& vertices, const std::vector<SkinVertex>& skin, const std::vector<UINT>& indices,
                 bool shadows, bool ground, Ptr<ID3D11Texture2D>& staging, const PostSettings* post)
     {
@@ -521,14 +647,15 @@ class GltfGpu
             Buffer(ib, indexBytes, D3D11_BIND_INDEX_BUFFER);
             ibSize = indexBytes;
         }
-        if (skin.empty()) Upload(vb.Get(), vertices.data(), vertexBytes);
-        Upload(ib.Get(), indices.data(), indexBytes);
+        if (vertexBytes) Upload(vb.Get(), vertices.data(), vertexBytes);
+        if (indexBytes) Upload(ib.Get(), indices.data(), indexBytes);
         Upload(sceneBuffer.Get(), &scene, sizeof(scene));
         const UINT stride = sizeof(Vertex), offset = 0;
-        if (!skin.empty()) Skin(skin, frame.palette);
-        auto* stream = skin.empty() ? vb.Get() : posedBuffer.Get();
+        const bool skinned = !frame.palette.empty();
+        if (skinned) Skin(skin, frame, resident, static_cast<UINT>(scene.shadows[0].w));
+        auto* stream = skinned ? posedBuffer.Get() : vb.Get();
         context->IASetVertexBuffers(0, 1, &stream, &stride, &offset);
-        context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
+        if (resident.empty()) context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
         const float clear[4]{};
         const UINT side = static_cast<UINT>(scene.canvas.x);
         const bool compact = side < imageSize;
@@ -543,7 +670,7 @@ class GltfGpu
         {
             if ((!pass && !shadows) || (pass == 1 && !ground)) continue;
             const float size = pass ? float(side) : scene.ground.z;
-            D3D11_VIEWPORT viewport{0, pass == 1 ? float(side) : 0.f, size*count, size, 0, 1};
+            D3D11_VIEWPORT viewport{0, pass == 1 ? float(side) : 0.f, frame.cells.empty() ? size*count : size, size, 0, 1};
             context->RSSetViewports(1, &viewport);
             if (!pass)
             {
@@ -559,19 +686,30 @@ class GltfGpu
             }
             UINT start = 0;
             INT base = 0;
+            size_t primitive = 0;
             for (const auto* posedPart : frame.parts)
             {
                 const auto& part = *posedPart;
                 const UINT flags = (part.texture ? 1u : 0u) | (!part.normals.empty() ? 2u : 0u) |
                     (part.equipment && cfg.separateEquipment ? 4u : 0u) |
                     (!part.colors.empty() ? 8u : 0u);
+                const UINT cell = frame.cells.empty() ? 0 : frame.cells[primitive];
+                // Keep projection identical to a standalone view. Move the
+                // viewport once per pose to place it in the shared sheet.
+                if (viewport.TopLeftX != cell*size)
+                {
+                    viewport.TopLeftX = cell*size;
+                    context->RSSetViewports(1, &viewport);
+                }
                 Part params{pass, flags, part.color, part.slot, part.alphaCutoff,
                     part.sampler ? Wrap(part.sampler->wrap_s) : 0u,
-                    part.sampler ? Wrap(part.sampler->wrap_t) : 0u, 0};
+                    part.sampler ? Wrap(part.sampler->wrap_t) : 0u, cell};
                 Upload(partBuffer.Get(), &params, sizeof(params));
                 auto* texture = Material(part.texture);
                 context->PSSetShaderResources(0, 1, &texture);
-                context->DrawIndexedInstanced(static_cast<UINT>(part.indices.size()), count, start, base, 0);
+                if (!resident.empty())
+                    context->IASetIndexBuffer(resident[primitive++]->indices.Get(), DXGI_FORMAT_R32_UINT, 0);
+                context->DrawIndexedInstanced(static_cast<UINT>(part.indices.size()), frame.cells.empty() ? count : 1, resident.empty() ? start : 0, base, 0);
                 start += static_cast<UINT>(part.indices.size());
                 base += static_cast<INT>(part.positions.size());
             }
@@ -583,7 +721,7 @@ class GltfGpu
         const D3D11_BOX box{0,0,0,count*(post ? imageSize : side),rows,1};
         const auto& sheet = compact ? smallOutput : output;
         context->CopySubresourceRegion(staging.Get(),0,0,0,0,post ? packedOutput.Get() : sheet.Get(),0,&box);
-        if (compact && !skin.empty())
+        if (compact && skinned)
             context->CopySubresourceRegion(staging.Get(),0,0,rows,0,overflow.Get(),0,nullptr);
     }
 
@@ -693,6 +831,16 @@ public:
         return state == S_FALSE || (state == S_OK && skinCS.Get() != nullptr);
     }
 
+    void ResetMeshes(size_t limit)
+    {
+        std::lock_guard<std::mutex> lock(guard);
+        meshes.clear();
+        meshBytes = 0;
+        // Pending workers may still submit using the previous INI budget.
+        meshLimit = limit;
+        if (context) context->IASetIndexBuffer(nullptr, DXGI_FORMAT_R32_UINT, 0);
+    }
+
     bool Initialize()
     {
         if (Status() != S_FALSE) return Status() == S_OK;
@@ -742,11 +890,13 @@ public:
                 scene.curve[i] = {body.curve[i].x, body.curve[i].y, gear.curve[i].x, gear.curve[i].y};
 
             unsigned directions[8]{}, count = 0;
-            for (unsigned i = 0; i < 8; ++i)
+            const bool multi = !frame.cells.empty();
+            if (multi && (!skinned || frame.anchors.size() > 8)) return false;
+            for (unsigned i = 0; i < (multi ? frame.anchors.size() : 8); ++i)
             {
-                unsigned d = (start+i)%8;
+                unsigned d = multi ? start : (start+i)%8;
                 if (!(mask & (1u<<d))) continue;
-                directions[count] = d;
+                directions[count] = multi ? i : d;
                 const auto rotation = XMMatrixRotationY(cfg.yaw+d*cfg.directionStep)*XMMatrixRotationX(cfg.elevation);
                 XMStoreFloat4x4(&scene.view[count], rotation);
                 if (shadows)
@@ -798,45 +948,33 @@ public:
                 ni += part.indices.size();
             }
             if (!nv || !ni || nv > 1000000 || ni > 3000000) return false;
-            std::vector<Vertex> vertices(skinned ? 0 : nv);
-            std::vector<SkinVertex> skin(skinned ? nv : 0);
             if (skinned) scene.shadows[0].w = static_cast<float>(nv);
-            std::vector<UINT> indices(ni);
-            size_t vertex = 0, partIndex = 0;
-            auto* index = indices.data();
-            for (const auto* posedPart : frame.parts)
-            {
-                const auto& part = *posedPart;
-                const auto* pos = part.positions.data();
-                const auto* normals = part.normals.empty() ? nullptr : part.normals.data();
-                const auto* colors = part.colors.empty() ? nullptr : part.colors.data();
-                const auto* uv = part.uvs.data();
-                const auto* alpha = part.alphas.data();
-                const UINT offset = skinned ? frame.offsets[partIndex++] : 0;
-                for (size_t i = 0; i < part.positions.size(); ++i, ++vertex)
+            std::vector<Vertex> vertices;
+            std::vector<SkinVertex> skin;
+            std::vector<UINT> indices;
+            Resident resident;
+            auto& timing = rasterizer.times;
+            const auto stream = [&]() {
+                if (skinned) skin.resize(nv);
+                else vertices.resize(nv);
+                indices.reserve(ni);
+                size_t vertex = 0, partIndex = 0;
+                for (const auto* part : frame.parts)
                 {
-                    auto* v = skinned ? &skin[vertex].vertex : &vertices[vertex];
-                    if (skinned && !part.influences.empty())
-                    {
-                        auto& influence = skin[vertex].skin;
-                        influence = part.influences[i];
-                        auto& j = influence.joints;
-                        j.x += offset; j.y += offset; j.z += offset; j.w += offset;
-                    }
-                    v->pos = pos[i];
-                    v->normal = normals ? normals[i] : XMFLOAT3(0,0,0);
-                    v->color = colors ? XMFLOAT4(colors[i][0],colors[i][1],colors[i][2],part.texture ? alpha[i] : 1.f)
-                                      : XMFLOAT4(1,1,1,1);
-                    v->uv = part.texture ? uv[i] : XMFLOAT2(0,0);
+                    PackVertices(*part, skinned ? nullptr : vertices.data()+vertex,
+                                 skinned ? skin.data()+vertex : nullptr, skinned ? frame.offsets[partIndex++] : 0);
+                    vertex += part->positions.size();
+                    for (auto index : part->indices) indices.push_back(static_cast<UINT>(index));
                 }
-                const auto* src = part.indices.data();
-                for (size_t i = 0; i < part.indices.size(); ++i)
-                    *index++ = static_cast<UINT>(src[i]);
-            }
+                timing.meshUploads += frame.parts.size();
+                timing.meshBytes += nv*(skinned ? sizeof(SkinVertex) : sizeof(Vertex)) + ni*sizeof(UINT);
+            };
+            const bool cache = skinned && nv*sizeof(SkinVertex) + ni*sizeof(UINT) <= cfg.gpuMeshBytes;
+            if (multi && !cache) return false;
+            if (!cache) stream();
 
             // Serialize only immediate-context access. Each worker owns a
             // staging surface, so another batch can run during CPU processing.
-            auto& timing = rasterizer.times;
             std::optional<PostSettings> post;
             if (cfg.gpuPost && !retryFull)
                 post = MakePostSettings(cfg, rasterizer, ground);
@@ -845,9 +983,16 @@ public:
             timing.locked = timing.Now();
             if (!EnsureReady()) return false;
             if (skinned && !skinCS) return false;
+            if (cache && (nv*sizeof(SkinVertex) + ni*sizeof(UINT) > meshLimit ||
+                          !ResolveMeshes(frame, (std::min)(cfg.gpuMeshBytes, meshLimit), resident, timing)))
+            {
+                if (multi) return false;
+                resident.clear();
+                stream();
+            }
             if (!PostReady()) post.reset();
             if (!smallTarget) side = imageSize;
-            scene.canvas = {float(side), radius, 0, 0};
+            scene.canvas = {float(side), radius, multi ? 1.f : 0.f, 0};
             if (post) post->levels.w = float(side);
             timing.compact = side < imageSize;
             timing.expanded = side > cfg.spriteResolution;
@@ -855,7 +1000,7 @@ public:
             const bool checkOverflow = timing.compact && skinned;
             const UINT rows = post ? packetRows : (ground ? 2*side : side);
             timing.transferBytes += (count*(post ? imageSize : side)*rows + UINT(checkOverflow))*sizeof(UINT);
-            Submit(scene, cfg, frame, vertices, skin, indices, shadows, ground, staging, post ? &*post : nullptr);
+            Submit(scene, cfg, frame, resident, vertices, skin, indices, shadows, ground, staging, post ? &*post : nullptr);
             const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices);
             const bool clipped = checkOverflow && *reinterpret_cast<const UINT*>(
                 static_cast<const BYTE*>(map.pData) + rows*map.RowPitch) != 0;
@@ -863,18 +1008,19 @@ public:
             {
                 for (unsigned i = 0; !clipped && i < count; ++i)
                 {
+                    const auto& anchor = multi ? frame.anchors[i] : frame.flash;
                     if (post)
                     {
                         RenderedSprite sprite;
                         if (!Unpack(map, i, sprite)) break;
-                        sprite.flash = frame.flash;
+                        sprite.flash = anchor;
                         result.emplace_back(directions[i], std::move(sprite));
                         continue;
                     }
                     ReadCell(rasterizer, map, i, ground, side);
                     if (rasterizer.image.left >= rasterizer.image.right)
                         break;
-                    result.emplace_back(directions[i], rasterizer.Finish(cfg, frame.flash));
+                    result.emplace_back(directions[i], rasterizer.Finish(cfg, anchor));
                 }
             }
             catch (...)

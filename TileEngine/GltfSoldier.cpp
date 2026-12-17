@@ -1342,6 +1342,8 @@ struct RenderSettings
     bool renderAllDirections = true;
     bool backgroundMovement = true;
     bool asyncRendering = true;
+    unsigned gpuPoseLimit = 4;
+    size_t gpuMeshBytes = 32 * 1024 * 1024;
     bool useGpu = true, gpuSkinning = true, gpuPost = true;
     struct Priorities
     {
@@ -1462,6 +1464,8 @@ struct RenderSettings
             valid = false;
         }
         gpuPost = flag("Rendering Backend", "GPU_POST_PROCESSING", true);
+        gpuPoseLimit = read("Rendering Backend", "GPU_POSES_PER_BATCH", 4, 1, 8);
+        gpuMeshBytes = size_t(read("Rendering Backend", "GPU_MESH_CACHE_MB", 32, 0, 256)) * 1024 * 1024;
         gpuSkinning = flag("Rendering Backend", "GPU_SKINNING", true);
         readbackSlots = read("Performance", "GPU_READBACK_SLOTS", 2, 0, 4);
         predictFrames = read("Performance", "PREDICT_FRAMES", 3, 0, 8);
@@ -3180,6 +3184,14 @@ struct BindJoint
 };
 struct PosedPart
 {
+    // Geometry can be evicted while the GPU still holds its buffers. Never
+    // identify a new primitive by a recycled CPU address.
+    static uint64_t NextId()
+    {
+        static std::atomic<uint64_t> serial{0};
+        return serial.fetch_add(1, std::memory_order_relaxed);
+    }
+    uint64_t uploadId = NextId();
     std::vector<SkinInfluence> influences;
     std::vector<BindJoint> bones;
     size_t nodeIndex = 0;
@@ -3221,6 +3233,22 @@ struct PosedFrame
     std::vector<const PosedPart*> parts;
     std::vector<SkinMatrix> palette;
     std::vector<UINT> offsets;
+
+    // A prediction row uses the same facing in every cell. Each pose has
+    // independent joint indices, geometry lifetime and muzzle anchor.
+    std::vector<unsigned> cells;
+    std::vector<FlashAnchor> anchors;
+
+    void AppendPose(const PosedFrame& pose)
+    {
+        const auto base = static_cast<UINT>(palette.size());
+        for (auto offset : pose.offsets) offsets.push_back(base + offset);
+        palette.insert(palette.end(), pose.palette.begin(), pose.palette.end());
+        meshes.insert(meshes.end(), pose.meshes.begin(), pose.meshes.end());
+        parts.insert(parts.end(), pose.parts.begin(), pose.parts.end());
+        cells.insert(cells.end(), pose.parts.size(), static_cast<unsigned>(anchors.size()));
+        anchors.push_back(pose.flash);
+    }
 
     void BuildPalette(const std::vector<cgltf_node>& pose)
     {
@@ -3897,6 +3925,22 @@ struct PendingFrame
 // Sling meshes are rigid in the exported rest pose, even if weighted to
 // the hand. Center the entire object (all primitives) along Blender Y
 // (glTF -Z). Keep lateral and vertical offsets relative to the rest grip.
+// Express rigid attachments as single-joint skins so the same local
+// geometry is reusable across poses, including the sling's grip offset.
+void BindRigid(PosedMesh& mesh, size_t node, const XMMATRIX& inverse)
+{
+    BindJoint joint{};
+    joint.node = node;
+    XMStoreFloat4x4(&joint.inverse, inverse);
+    SkinInfluence weight{};
+    weight.weights.x = 1.f;
+    for (auto& part : mesh.parts)
+    {
+        part.bones.assign(1, joint);
+        part.influences.assign(part.positions.size(), weight);
+    }
+}
+
 void PlaceSling(PosedMesh& frame, size_t first, const XMMATRIX& shoulder, XMVECTOR grip, const XMFLOAT3& offset)
 {
     float low = std::numeric_limits<float>::infinity(), high = -low;
@@ -4024,10 +4068,8 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     // The base and a replacement can use the same file with different bindings.
     const auto* bindPose = allowSkinning && config.useGpu && config.gpuSkinning ? pose.data() : nullptr;
     const auto meshKey = [&](const cgltf_data* asset, const Gear* gear, bool base) {
-        // Only weighted meshes have pose-independent input. Rigid sockets and
-        // slings are already transformed by the CPU and keep their pose key.
         auto binding = poseKey;
-        if (bindPose && (!gear || (gear->slot != GUNSLINGPOCKPOS && gear->socket == "-" && asset->skins_count)))
+        if (bindPose)
             binding = {reinterpret_cast<uintptr_t>(key.model), 0, 0.f};
         return SharedPreparation::MeshKey{binding, reinterpret_cast<uintptr_t>(asset),
                                          reinterpret_cast<uintptr_t>(gear), base};
@@ -4043,10 +4085,10 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
             const auto grip = hand ? WorldMatrix(key.model->nodes[hand - pose.data()]).r[3] : XMVectorZero();
             const auto first = mesh.parts.size();
             const auto identity = XMMatrixIdentity();
-            if (PrepareMesh(mesh, *asset, asset->nodes, nullptr, &identity, config, false, true))
-                PlaceSling(mesh, first, WorldMatrix(*shoulder), grip, config.slingOffset);
-            else
+            if (!PrepareMesh(mesh, *asset, asset->nodes, nullptr, &identity, config, false, true))
                 return false;
+            PlaceSling(mesh, first, bindPose ? identity : WorldMatrix(*shoulder), grip, config.slingOffset);
+            if (bindPose) BindRigid(mesh, shoulder - pose.data(), identity);
             return true;
         }
         // An unweighted mesh exported in body space already includes its rest offset.
@@ -4059,12 +4101,17 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
             const auto* bone = FindNode(named, (rigid ? gear->rigidFallback : gear->socket).c_str());
             if (!bone)
                 return false;
-            transform = WorldMatrix(*bone);
-            if (rigid)
+            const auto node = bone - pose.data();
+            const auto inverse = rigid ? XMMatrixInverse(nullptr, WorldMatrix(key.model->nodes[node])) : XMMatrixIdentity();
+            if (bindPose)
             {
-                const auto& rest = key.model->nodes[bone - pose.data()];
-                transform = XMMatrixInverse(nullptr, WorldMatrix(rest)) * transform;
+                const auto identity = XMMatrixIdentity();
+                if (!PrepareMesh(mesh, *asset, asset->nodes, &named, &identity, config, false, false))
+                    return false;
+                BindRigid(mesh, node, inverse);
+                return true;
             }
+            transform = inverse * WorldMatrix(*bone);
             socket = &transform;
         }
         return PrepareMesh(mesh, *asset, asset->nodes, &named, socket, config, false, false, socket ? nullptr : bindPose);
@@ -4217,7 +4264,7 @@ struct JobTimes
     Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, mapped{}, finished{};
     bool compact = false, expanded = false;
     bool eventWait = false, eventFallback = false, packed = false, oversized = false;
-    size_t transferBytes = 0;
+    size_t transferBytes = 0, meshHits = 0, meshUploads = 0, meshBytes = 0;
     Stamp Now() const { return submitted == Stamp{} ? Stamp{} : Clock::now(); }
     struct Finish
     {
@@ -4367,6 +4414,9 @@ class FacingRenderer
         size_t gpu = 0, cpu = 0, failed = 0, rejected = 0, replaced = 0, predictions = 0;
         size_t peak = 0, samples = 0, busy = 0, full = 0, backlog = 0, syncMiss = 0;
         size_t compactViews = 0, expandedViews = 0;
+        size_t meshHits = 0, meshUploads = 0;
+        uint64_t meshBytes = 0;
+        size_t poseRows = 0, poseViews = 0;
         size_t skinBatches = 0, packedViews = 0, oversized = 0, transferBytes = 0;
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
@@ -4400,7 +4450,7 @@ class FacingRenderer
         SpriteKey key;
         std::vector<std::pair<unsigned, RenderedSprite>> sprites;
         std::optional<PosedFrame> remaining;
-        bool hardware = false, skinned = false;
+        bool hardware = false, skinned = false, multi = false;
     };
     struct Request
     {
@@ -4420,6 +4470,8 @@ class FacingRenderer
         std::unique_ptr<SpriteRaster> raster;
         Microsoft::WRL::ComPtr<ID3D11Texture2D> readback;
         SpriteKey key{};
+        std::vector<SpriteKey> predictions;
+        unsigned demandedCells = 0;
         unsigned mask = 0, demanded = 0;
         bool discard = false, prediction = false;
         std::atomic<bool> yieldTurns{false};
@@ -4464,17 +4516,24 @@ class FacingRenderer
     {
         const unsigned bit = 1u << key.direction;
         for (auto& worker : workers)
-            if (worker.task.valid() && !worker.discard && (worker.mask & bit) && worker.key.SamePose(key))
+            if (worker.task.valid() && !worker.discard && (worker.mask & bit) &&
+                (worker.key.SamePose(key) ||
+                 std::find(worker.predictions.begin(), worker.predictions.end(), key) != worker.predictions.end()))
             {
                 if (demand)
+                {
                     worker.demanded |= bit;
+                    const auto cell = std::find(worker.predictions.begin(), worker.predictions.end(), key);
+                    if (cell != worker.predictions.end())
+                        worker.demandedCells |= 1u << (cell - worker.predictions.begin());
+                }
                 return true;
             }
         return false;
     }
 
     bool Submit(Worker& worker, SpriteKey key, bool turns, PosedFrame frame = {},
-                bool demand = false, bool queueTurns = false)
+                bool demand = false, bool queueTurns = false, const Request* forecast = nullptr)
     {
         if (key.base && baseFull)
             return false;
@@ -4496,6 +4555,28 @@ class FacingRenderer
         const bool posed = !frame.parts.empty();
         auto sources = std::make_unique<WarmSources>(config, key);
         auto* scratch = worker.raster.get();
+        worker.demandedCells = 0;
+        worker.predictions.clear();
+        if (forecast && sources->useGpu && sources->gpuSkinning && sources->gpuMeshBytes &&
+            sources->gpuPoseLimit > 1 && gpu.CanSkin())
+        {
+            // Only take existing predictions for this actor. Never wait for
+            // more frames or pull speculative work into a visible request.
+            worker.predictions.push_back(key);
+            for (auto it = upcoming.begin(); it != upcoming.end() && worker.predictions.size() < sources->gpuPoseLimit;)
+            {
+                const auto& next = it->key;
+                if (it->owner != forecast->owner || next.direction != key.direction || !next.SameAppearance(key))
+                {
+                    ++it;
+                    continue;
+                }
+                if (!cache.Contains(next) && !InFlight(next, false) &&
+                    std::find(worker.predictions.begin(), worker.predictions.end(), next) == worker.predictions.end())
+                    worker.predictions.push_back(next);
+                it = upcoming.erase(it);
+            }
+        }
         worker.key = key;
         worker.mask = mask;
         worker.demanded = demand ? mask : 0;
@@ -4515,9 +4596,28 @@ class FacingRenderer
                 Batch result{key, {}};
                 if (!posed && !PrepareFrame(*sources, key, frame, *shared, gpu.CanSkin()))
                     return result;
+                PosedFrame row;
+                if (worker.predictions.size() > 1 && !frame.palette.empty())
+                {
+                    row.AppendPose(frame);
+                    for (size_t i = 1; i < worker.predictions.size(); ++i)
+                    {
+                        PosedFrame next;
+                        if (!PrepareFrame(*sources, worker.predictions[i], next, *shared, true) || next.palette.empty())
+                            break;
+                        row.AppendPose(next);
+                    }
+                }
                 if (!posed)
                     times.prepared = times.Now();
                 scratch->UpdateOutline(*sources);
+                if (row.anchors.size() == worker.predictions.size() && row.anchors.size() > 1 &&
+                    gpu.Draw(*scratch, *sources, row, key.direction, mask, worker.readback, result.sprites,
+                             sources->readbackSlots ? &worker.pipeline : nullptr))
+                {
+                    result.hardware = result.skinned = result.multi = true;
+                    return result;
+                }
                 if (sources->useGpu && gpu.Draw(*scratch, *sources, frame, key.direction, mask,
                                                 worker.readback, result.sprites,
                                                 sources->readbackSlots ? &worker.pipeline : nullptr))
@@ -4574,11 +4674,15 @@ class FacingRenderer
             if (batch.hardware)
             {
                 stats.skinBatches += batch.skinned;
+                if (batch.multi) { ++stats.poseRows; stats.poseViews += batch.sprites.size(); }
                 if (t.compact) stats.compactViews += batch.sprites.size();
                 if (t.expanded) stats.expandedViews += batch.sprites.size();
                 if (t.packed) stats.packedViews += batch.sprites.size();
                 stats.oversized += t.oversized;
                 stats.transferBytes += t.transferBytes;
+                stats.meshHits += t.meshHits;
+                stats.meshUploads += t.meshUploads;
+                stats.meshBytes += t.meshBytes;
                 stats.gpuLock.Add(t.locking, t.locked);
                 stats.submit.Add(t.locked, t.sent);
                 stats.eventWaits += t.eventWait;
@@ -4595,8 +4699,10 @@ class FacingRenderer
             QueueDirections(batch.key, std::move(*batch.remaining));
         for (auto& view : batch.sprites)
         {
-            batch.key.direction = view.first;
-            const bool demand = (worker.demanded & (1u << view.first)) != 0;
+            if (batch.multi) batch.key = worker.predictions[view.first];
+            else batch.key.direction = view.first;
+            const bool demand = worker.predictions.empty() ? (worker.demanded & (1u << batch.key.direction)) != 0 :
+                (worker.demandedCells & (1u << (batch.multi ? view.first : 0))) != 0;
             if (!cache.Contains(batch.key) && !cache.Store(batch.key, std::move(view.second), !demand, worker.prediction))
             {
                 if (measured) ++stats.rejected;
@@ -4771,6 +4877,7 @@ public:
         if (!config.ReloadSettings())
             return false;
         ResetSector();
+        gpu.ResetMeshes(config.gpuMeshBytes);
         cache.Reset(config.spriteCacheBytes);
         raster.UpdateOutline(config);
         return true;
@@ -5067,6 +5174,9 @@ public:
                     << " canvas128=" << stats.compactViews << " expanded256=" << stats.expandedViews
                     << " packedViews=" << stats.packedViews << " oversizedBatches=" << stats.oversized
                     << " readbackKiB=" << stats.transferBytes/1024
+                    << " meshHits=" << stats.meshHits << " meshUploads=" << stats.meshUploads
+                    << " meshUploadKiB=" << stats.meshBytes/1024
+                    << " poseRows=" << stats.poseRows << " poseViews=" << stats.poseViews
                     << " gpuSkinBatches=" << stats.skinBatches << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed
                     << " cacheKiB=" << cache.UsedBytes()/1024 << " peakKiB=" << stats.peak/1024
                     << " budgetKiB=" << cache.BudgetBytes()/1024 << " evictions=" << cache.evictions
@@ -5535,7 +5645,7 @@ private:
             });
             auto request = std::move(upcoming.front());
             upcoming.pop_front();
-            if (Submit(worker, std::move(request.key), false))
+            if (Submit(worker, std::move(request.key), false, {}, false, false, &request))
             {
                 worker.prediction = true;
                 if (Logging())

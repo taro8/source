@@ -9,12 +9,12 @@ cbuffer Scene : register(b0) {
     float4 ground; // displacement x/y, shadow resolution, instance count
     float4 shadowSettings[2]; // occlusion, softness, bias
     float4 curve[1025]; // body xy, equipment zw
-    float4 canvas; // physical cell size, safe radius for the body, unused zw
+    float4 canvas; // physical cell size, safe radius for the body, single-cell viewport flag, unused w
 };
 cbuffer Part : register(b1) {
     uint passId, flags, tint, slot;
     float cutoff;
-    uint wrapX, wrapY, spare;
+    uint wrapX, wrapY, firstCell;
 };
 Texture2D<float4> diffuse : register(t0);
 Texture2D<float> depths : register(t1);
@@ -36,15 +36,20 @@ float unpackBound(uint bits) {
     return asfloat(bits ^ ((bits & 0x80000000u) ? 0x80000000u : 0xffffffffu));
 }
 #ifdef SKIN_COMPUTE
+cbuffer MeshRange : register(b3) { uint vertexCount, paletteBase, outputBase, poseCell; };
 RWTexture2D<uint> overflowFlag : register(u4);
 groupshared uint groupBounds[40];
 [numthreads(64,1,1)]
 void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     bool shadows = shadowSettings[0].x > 0 || shadowSettings[1].x > 0;
-    uint fields = shadows ? (uint)ground.w * 5 : 0;
+    // A regular pose contributes to every facing. A batched prediction
+    // contributes only to its own cell, including the sun depth limits.
+    uint beginCell = poseCell == 0xffffffffu ? 0 : poseCell;
+    uint views = poseCell == 0xffffffffu ? (uint)ground.w : 1;
+    uint fields = shadows ? views * 5 : 0;
     if (lane < fields) groupBounds[lane] = 0xffffffffu;
     GroupMemoryBarrierWithGroupSync();
-    if (id < (uint)shadowSettings[0].w) {
+    if (id < vertexCount) {
         uint at = id * 5;
         float4 a = asfloat(bindVertices[at]);
         float4 b = asfloat(bindVertices[at+1]);
@@ -55,7 +60,7 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
             float3 pos = 0, normal = 0;
             [unroll] for (uint j=0;j<4;++j) {
                 if (weights[j] != 0) {
-                    uint i = joints[j]*8;
+                    uint i = (joints[j]+paletteBase)*8;
                     pos += weights[j]*(p.x*boneRows[i].xyz + p.y*boneRows[i+1].xyz +
                                        p.z*boneRows[i+2].xyz + boneRows[i+3].xyz);
                     normal += weights[j]*(n.x*boneRows[i+4].xyz + n.y*boneRows[i+5].xyz +
@@ -65,13 +70,13 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
             p = pos;
             n = normal;
         }
-        posed.Store4(id*48,asuint(float4(p,n.x)));
-        posed.Store4(id*48+16,asuint(float4(n.yz,b.zw)));
-        posed.Store4(id*48+32,bindVertices[at+2]);
+        posed.Store4((id+outputBase)*48,asuint(float4(p,n.x)));
+        posed.Store4((id+outputBase)*48+16,asuint(float4(n.yz,b.zw)));
+        posed.Store4((id+outputBase)*48+32,bindVertices[at+2]);
         // Test actual posed positions, including isolated meshes entirely
         // outside the cell. Ground displacement is zero when shadows are off.
         if (canvas.x < 256) {
-            for (uint d=0;d<(uint)ground.w;++d) {
+            for (uint d=beginCell;d<beginCell+views;++d) {
                 float2 xy=mul(float4(p,1),view[d]).xy*float2(camera.x,-camera.x)+camera.yz;
                 if (any(abs(xy)>=canvas.y) || any(abs(xy+ground.xy*p.y)>=canvas.x*0.5)) {
                     InterlockedOr(overflowFlag[uint2(0,0)],1u);
@@ -80,7 +85,7 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
             }
         }
         for (uint cell=0;cell<fields/5;++cell) {
-            float3 q = mul(float4(p,1),sun[cell]).xyz;
+            float3 q = mul(float4(p,1),sun[beginCell+cell]).xyz;
             uint k = cell*5;
             InterlockedMin(groupBounds[k],ordered(q.x));
             InterlockedMin(groupBounds[k+1],ordered(q.y));
@@ -90,7 +95,7 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
         }
     }
     GroupMemoryBarrierWithGroupSync();
-    if (lane < fields) InterlockedMin(extrema[lane],groupBounds[lane]);
+    if (lane < fields) InterlockedMin(extrema[beginCell*5+lane],groupBounds[lane]);
 }
 
 #endif
@@ -113,6 +118,7 @@ struct Output {
 
 Output VS(Input v, uint cell : SV_InstanceID) {
     Output o = (Output)0;
+    cell += firstCell;
     o.cell = cell;
     o.uv = v.uv;
     o.color = v.color;
@@ -148,7 +154,7 @@ Output VS(Input v, uint cell : SV_InstanceID) {
     if (passId != 0)
         xy = round(xy * 256.0) / 256.0 - (256 - canvas.x) * 0.5;
     o.edges = float2(xy.x,size-xy.x);
-    o.pos = float4((cell + xy.x/size)*2/ground.w-1, 1-2*xy.y/size,z,1);
+    o.pos = float4(canvas.z > 0 ? xy.x/size*2-1 : (cell + xy.x/size)*2/ground.w-1, 1-2*xy.y/size,z,1);
     return o;
 }
 
