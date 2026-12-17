@@ -9,6 +9,7 @@ cbuffer Scene : register(b0) {
     float4 ground; // displacement x/y, shadow resolution, instance count
     float4 shadowSettings[2]; // occlusion, softness, bias
     float4 curve[1025]; // body xy, equipment zw
+    float4 canvas; // physical cell size, safe radius for the body, unused zw
 };
 cbuffer Part : register(b1) {
     uint passId, flags, tint, slot;
@@ -35,6 +36,7 @@ float unpackBound(uint bits) {
     return asfloat(bits ^ ((bits & 0x80000000u) ? 0x80000000u : 0xffffffffu));
 }
 #ifdef SKIN_COMPUTE
+RWTexture2D<uint> overflowFlag : register(u4);
 groupshared uint groupBounds[40];
 [numthreads(64,1,1)]
 void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
@@ -66,6 +68,17 @@ void SkinCS(uint id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
         posed.Store4(id*48,asuint(float4(p,n.x)));
         posed.Store4(id*48+16,asuint(float4(n.yz,b.zw)));
         posed.Store4(id*48+32,bindVertices[at+2]);
+        // Test actual posed positions, including isolated meshes entirely
+        // outside the cell. Ground displacement is zero when shadows are off.
+        if (canvas.x < 256) {
+            for (uint d=0;d<(uint)ground.w;++d) {
+                float2 xy=mul(float4(p,1),view[d]).xy*float2(camera.x,-camera.x)+camera.yz;
+                if (any(abs(xy)>=canvas.y) || any(abs(xy+ground.xy*p.y)>=canvas.x*0.5)) {
+                    InterlockedOr(overflowFlag[uint2(0,0)],1u);
+                    break;
+                }
+            }
+        }
         for (uint cell=0;cell<fields/5;++cell) {
             float3 q = mul(float4(p,1),sun[cell]).xyz;
             uint k = cell*5;
@@ -114,7 +127,7 @@ Output VS(Input v, uint cell : SV_InstanceID) {
     float3 p = mul(float4(v.pos,1), view[cell]).xyz;
     float2 xy = p.xy * float2(camera.x,-camera.x) + 128 + camera.yz;
     float z = 0.5 + p.z / 128;
-    float size = 256;
+    float size = canvas.x;
     if (passId == 0) {
         size = ground.z;
         xy = o.projected.xy;
@@ -130,6 +143,10 @@ Output VS(Input v, uint cell : SV_InstanceID) {
             else o.light.y += value;
         }
     }
+    // Snap in logical sprite space before viewport scaling so changing
+    // cell size or position cannot move a vertex across a subpixel tie.
+    if (passId != 0)
+        xy = round(xy * 256.0) / 256.0 - (256 - canvas.x) * 0.5;
     o.edges = float2(xy.x,size-xy.x);
     o.pos = float4((cell + xy.x/size)*2/ground.w-1, 1-2*xy.y/size,z,1);
     return o;
@@ -201,7 +218,7 @@ cbuffer Post : register(b2) {
     uint4 masks;
     int4 shifts;
     uint4 style; // whole edge, fringe, body grade, gear grade
-    float4 levels; // body and gear saturation, ground present, unused
+    float4 levels; // body and gear saturation, ground present, physical cell size
     uint4 lookup[256]; // pixel grid, packed edge ramps, two channel curves
 };
 Texture2D<uint> sheet : register(t5);
@@ -212,7 +229,10 @@ groupshared uint tileBox[12];
 uint sampleBody(uint cell, int2 p, bool grid) {
     if (any(p<0) || any(p>=256)) return 0;
     if (grid) p = int2(lookup[p.x].x,lookup[p.y].x);
-    return sheet[int2(cell*256,0)+p];
+    int side=int(levels.w);
+    p-=(256-side)>>1;
+    if (any(p<0) || any(p>=side)) return 0;
+    return sheet[int2(cell*side,0)+p];
 }
 void includePoint(uint k, uint2 p) {
     InterlockedMin(tileBox[k],p.x);
@@ -224,11 +244,14 @@ void includePoint(uint k, uint2 p) {
 void BoundsCS(uint3 id : SV_DispatchThreadID, uint lane : SV_GroupIndex) {
     if (lane<12) tileBox[lane]=256;
     GroupMemoryBarrierWithGroupSync();
-    uint cell=id.x/256;
-    uint2 p=uint2(id.x%256,id.y);
+    // Keep crops, fractional grid samples and the tactical origin in the
+    // original 256-wide space even when the physical sheet is smaller.
+    uint side=uint(levels.w);
+    uint cell=id.x/side;
+    uint2 p=uint2(id.x%side,id.y)+(256-side)/2;
     if (sheet[id.xy]) includePoint(0,p);
     if (sampleBody(cell,p,true)) includePoint(4,p);
-    if (levels.z && sheet[id.xy+uint2(0,256)]) includePoint(8,p);
+    if (levels.z && sheet[id.xy+uint2(0,side)]) includePoint(8,p);
     GroupMemoryBarrierWithGroupSync();
     if (lane<12 && tileBox[lane]<256) InterlockedMin(bounds[cell*12+lane],tileBox[lane]);
 }
@@ -306,7 +329,8 @@ void PackCS(uint3 id : SV_DispatchThreadID) {
             uint at=(i-pixels)*4+j;
             if (at<shadow) {
                 uint2 p=mask.xy+uint2(at%ms.x,at/ms.x);
-                bytes|=sheet[uint2(cell*256,256)+p]<<(8*j);
+                uint side=uint(levels.w);
+                bytes|=sheet[uint2(cell*side,side)+p-(256-side)/2]<<(8*j);
             }
         }
         packet[addressOf(cell,word)]=bytes;

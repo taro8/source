@@ -1335,6 +1335,7 @@ struct RenderSettings
     float flashScale = 1.f;
     float offsetX = 0;
     float offsetY = 0;
+    unsigned spriteResolution = 128;
     float pixelSize = 1.f;
     std::chrono::milliseconds preloadBudget{500};
     bool waitForMovement = true;
@@ -1454,6 +1455,12 @@ struct RenderSettings
         renderWorkers = read("Performance", "RENDER_WORKERS", 4, 1, 4);
         reservedWorkers = (std::min)(renderWorkers - 1,
             static_cast<unsigned>(read("Performance", "RESERVED_WORKERS", 1, 0, 3)));
+        spriteResolution = read("Rendering Backend", "SPRITE_RESOLUTION", 128, 128, 256);
+        if (spriteResolution != 128 && spriteResolution != 256)
+        {
+            spriteResolution = 128;
+            valid = false;
+        }
         gpuPost = flag("Rendering Backend", "GPU_POST_PROCESSING", true);
         gpuSkinning = flag("Rendering Backend", "GPU_SKINNING", true);
         readbackSlots = read("Performance", "GPU_READBACK_SLOTS", 2, 0, 4);
@@ -4208,6 +4215,7 @@ struct JobTimes
     using Clock = std::chrono::steady_clock;
     using Stamp = Clock::time_point;
     Stamp submitted{}, started{}, prepared{}, locking{}, locked{}, sent{}, mapped{}, finished{};
+    bool compact = false, expanded = false;
     bool eventWait = false, eventFallback = false, packed = false, oversized = false;
     size_t transferBytes = 0;
     Stamp Now() const { return submitted == Stamp{} ? Stamp{} : Clock::now(); }
@@ -4358,6 +4366,7 @@ class FacingRenderer
         size_t hits = 0, compatible = 0, base = 0, vanilla = 0, assets = 0, unmapped = 0;
         size_t gpu = 0, cpu = 0, failed = 0, rejected = 0, replaced = 0, predictions = 0;
         size_t peak = 0, samples = 0, busy = 0, full = 0, backlog = 0, syncMiss = 0;
+        size_t compactViews = 0, expandedViews = 0;
         size_t skinBatches = 0, packedViews = 0, oversized = 0, transferBytes = 0;
         size_t peakReadbacks = 0, overlapStarts = 0, eventWaits = 0, eventFallbacks = 0;
         size_t predictionStarts = 0, lateStarts = 0, peakPredictions = 0;
@@ -4565,6 +4574,8 @@ class FacingRenderer
             if (batch.hardware)
             {
                 stats.skinBatches += batch.skinned;
+                if (t.compact) stats.compactViews += batch.sprites.size();
+                if (t.expanded) stats.expandedViews += batch.sprites.size();
                 if (t.packed) stats.packedViews += batch.sprites.size();
                 stats.oversized += t.oversized;
                 stats.transferBytes += t.transferBytes;
@@ -4939,6 +4950,7 @@ public:
                 gpu.Status() == S_FALSE ? "idle" : gpu.CanSkin() ? "GPU" : "fallback")
             << " gpuSkinViews=" << gpuSkinViews
             << " post=" << (config.useGpu && config.gpuPost && gpu.PostReady() ? "GPU" : "CPU")
+            << " canvas=" << config.spriteResolution
             << " gpuSetupMs=" << gpuInitMs << " readbacksReady=" << reservedReadbacks
             << " hr=0x" << std::hex << static_cast<UINT>(gpu.Status()) << std::dec
             << " | preload workers=" << config.preloadWorkers
@@ -5052,6 +5064,7 @@ public:
                     << " overlapStarts=" << stats.overlapStarts << " eventWaits=" << stats.eventWaits << " eventFallbacks=" << stats.eventFallbacks
                     << " peakPredictions=" << stats.peakPredictions << " predictionsStarted=" << stats.predictionStarts
                     << " lateStarts=" << stats.lateStarts
+                    << " canvas128=" << stats.compactViews << " expanded256=" << stats.expandedViews
                     << " packedViews=" << stats.packedViews << " oversizedBatches=" << stats.oversized
                     << " readbackKiB=" << stats.transferBytes/1024
                     << " gpuSkinBatches=" << stats.skinBatches << " gpuViews=" << stats.gpu << " cpuViews=" << stats.cpu << " emptyJobs=" << stats.failed

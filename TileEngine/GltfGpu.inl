@@ -6,7 +6,7 @@ class GltfGpu
     struct Scene
     {
         XMFLOAT4X4 view[8], sun[8];
-        XMFLOAT4 lights[32], camera, ground, shadows[2], curve[1025];
+        XMFLOAT4 lights[32], camera, ground, shadows[2], curve[1025], canvas;
     };
     struct Part
     {
@@ -15,7 +15,7 @@ class GltfGpu
         UINT wrapX, wrapY, spare;
     };
     struct Vertex { XMFLOAT3 pos, normal; XMFLOAT4 color; XMFLOAT2 uv; };
-    static_assert(sizeof(Vertex) == 48 && sizeof(Part) == 32 && sizeof(Scene) == 18000);
+    static_assert(sizeof(Vertex) == 48 && sizeof(Part) == 32 && sizeof(Scene) == 18016);
 
     // Keep graphics imports optional even on systems without the shader compiler.
     struct Library
@@ -52,7 +52,11 @@ class GltfGpu
     struct SkinVertex { Vertex vertex; SkinInfluence skin; };
     static_assert(sizeof(SkinVertex) == 80 && sizeof(SkinMatrix) == 128);
     Ptr<ID3D11ComputeShader> skinCS, boundsCS, packCS;
-    Ptr<ID3D11Texture2D> packedOutput;
+    Ptr<ID3D11Texture2D> packedOutput, smallOutput, overflow;
+    Ptr<ID3D11RenderTargetView> smallTarget;
+    Ptr<ID3D11DepthStencilView> smallDepth;
+    Ptr<ID3D11ShaderResourceView> smallSheet;
+    Ptr<ID3D11UnorderedAccessView> overflowUav;
     Ptr<ID3D11ShaderResourceView> sheetView;
     Ptr<ID3D11UnorderedAccessView> packedUav, boundsUav;
     Ptr<ID3D11Buffer> postBuffer;
@@ -108,7 +112,9 @@ class GltfGpu
     void EnsureStaging(Ptr<ID3D11Texture2D>& staging, bool packed)
     {
         D3D11_TEXTURE2D_DESC desc{};
-        const UINT rows = packed ? packetRows : imageSize * 2;
+        // A compact GPU-skinned batch appends its expansion flag to the
+        // same readback, so no additional GPU/CPU synchronization is needed.
+        const UINT rows = packed ? packetRows + 1 : imageSize * 2;
         if (staging)
         {
             staging->GetDesc(&desc);
@@ -187,6 +193,28 @@ class GltfGpu
         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         Check(device->CreateTexture2D(&desc, nullptr, &output));
         Check(device->CreateRenderTargetView(output.Get(), nullptr, &target));
+        // The small color and depth surfaces also reduce the cost of clears.
+        // Allocate once, leaving the full sheet available for immediate retry.
+        try
+        {
+            auto compactDesc = desc;
+            compactDesc.Width /= 2;
+            compactDesc.Height /= 2;
+            Check(device->CreateTexture2D(&compactDesc, nullptr, &smallOutput));
+            Check(device->CreateRenderTargetView(smallOutput.Get(), nullptr, &smallTarget));
+            Check(device->CreateShaderResourceView(smallOutput.Get(), nullptr, &smallSheet));
+            compactDesc.Format = DXGI_FORMAT_D32_FLOAT;
+            compactDesc.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+            Ptr<ID3D11Texture2D> smallZ;
+            Check(device->CreateTexture2D(&compactDesc, nullptr, &smallZ));
+            Check(device->CreateDepthStencilView(smallZ.Get(), nullptr, &smallDepth));
+            compactDesc.Width = compactDesc.Height = 1;
+            compactDesc.Format = DXGI_FORMAT_R32_UINT;
+            compactDesc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            Check(device->CreateTexture2D(&compactDesc, nullptr, &overflow));
+            Check(device->CreateUnorderedAccessView(overflow.Get(), nullptr, &overflowUav));
+        }
+        catch (HRESULT) { smallTarget.Reset(); }
         // Optional path. Retain the original sheet for CPU finishing if
         // compute is unavailable or the user disables GPU post-processing.
         try
@@ -376,12 +404,19 @@ class GltfGpu
         context->ClearUnorderedAccessViewUint(extentUav.Get(), clear);
         ID3D11UnorderedAccessView* outputs[]{posedUav.Get(),extentUav.Get()};
         ID3D11ShaderResourceView* inputs[]{bindView.Get(),boneView.Get()};
+        if (overflowUav)
+        {
+            const UINT zeros[4]{};
+            context->ClearUnorderedAccessViewUint(overflowUav.Get(), zeros);
+            context->CSSetUnorderedAccessViews(4, 1, overflowUav.GetAddressOf(), nullptr);
+        }
         context->CSSetShader(skinCS.Get(), nullptr, 0);
         context->CSSetConstantBuffers(0, 1, sceneBuffer.GetAddressOf());
         context->CSSetShaderResources(3, 2, inputs);
         context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
         context->Dispatch((count+63)/64, 1, 1);
         outputs[0] = outputs[1] = nullptr;
+        context->CSSetUnorderedAccessViews(4, 1, outputs, nullptr);
         context->CSSetUnorderedAccessViews(0, 2, outputs, nullptr);
         context->VSSetShaderResources(2, 1, extentView.GetAddressOf());
     }
@@ -419,11 +454,12 @@ class GltfGpu
         const UINT clear[4]{256,256,256,256};
         context->ClearUnorderedAccessViewUint(boundsUav.Get(), clear);
         context->CSSetConstantBuffers(2, 1, postBuffer.GetAddressOf());
-        context->CSSetShaderResources(5, 1, sheetView.GetAddressOf());
+        const UINT side = static_cast<UINT>(settings.levels.w);
+        context->CSSetShaderResources(5, 1, side == imageSize ? sheetView.GetAddressOf() : smallSheet.GetAddressOf());
         ID3D11UnorderedAccessView* targets[]{boundsUav.Get(), packedUav.Get()};
         context->CSSetUnorderedAccessViews(2, 2, targets, nullptr);
         context->CSSetShader(boundsCS.Get(), nullptr, 0);
-        context->Dispatch(count*16,16,1);
+        context->Dispatch(count*(side/16),side/16,1);
         context->CSSetShader(packCS.Get(), nullptr, 0);
         context->Dispatch(packetRows,count,1);
         targets[0] = targets[1] = nullptr;
@@ -494,16 +530,20 @@ class GltfGpu
         context->IASetVertexBuffers(0, 1, &stream, &stride, &offset);
         context->IASetIndexBuffer(ib.Get(), DXGI_FORMAT_R32_UINT, 0);
         const float clear[4]{};
-        context->ClearRenderTargetView(target.Get(), clear);
-        context->ClearDepthStencilView(depth.Get(), D3D11_CLEAR_DEPTH, 0, 0);
+        const UINT side = static_cast<UINT>(scene.canvas.x);
+        const bool compact = side < imageSize;
+        auto& colorTarget = compact ? smallTarget : target;
+        auto& depthTarget = compact ? smallDepth : depth;
+        context->ClearRenderTargetView(colorTarget.Get(), clear);
+        context->ClearDepthStencilView(depthTarget.Get(), D3D11_CLEAR_DEPTH, 0, 0);
         const UINT count = static_cast<UINT>(scene.ground.w);
         ID3D11ShaderResourceView* none = nullptr;
         context->PSSetShaderResources(1, 1, &none);
         for (UINT pass = 0; pass < 3; ++pass)
         {
             if ((!pass && !shadows) || (pass == 1 && !ground)) continue;
-            const float size = pass ? imageSize : scene.ground.z;
-            D3D11_VIEWPORT viewport{0, pass == 1 ? float(imageSize) : 0.f, size*count, size, 0, 1};
+            const float size = pass ? float(side) : scene.ground.z;
+            D3D11_VIEWPORT viewport{0, pass == 1 ? float(side) : 0.f, size*count, size, 0, 1};
             context->RSSetViewports(1, &viewport);
             if (!pass)
             {
@@ -513,7 +553,7 @@ class GltfGpu
             }
             else
             {
-                context->OMSetRenderTargets(1, target.GetAddressOf(), pass == 2 ? depth.Get() : nullptr);
+                context->OMSetRenderTargets(1, colorTarget.GetAddressOf(), pass == 2 ? depthTarget.Get() : nullptr);
                 context->PSSetShader(ps.Get(), nullptr, 0);
                 if (shadows) context->PSSetShaderResources(1, 1, sunView.GetAddressOf());
             }
@@ -539,26 +579,30 @@ class GltfGpu
         context->OMSetRenderTargets(0, nullptr, nullptr);
         EnsureStaging(staging, post != nullptr);
         if (post) PackSheet(*post, count);
-        const UINT rows = post ? packetRows : (ground ? 2u*imageSize : UINT(imageSize));
-        const D3D11_BOX box{0,0,0,count*imageSize,rows,1};
-        context->CopySubresourceRegion(staging.Get(),0,0,0,0,post ? packedOutput.Get() : output.Get(),0,&box);
+        const UINT rows = post ? packetRows : (ground ? 2*side : side);
+        const D3D11_BOX box{0,0,0,count*(post ? imageSize : side),rows,1};
+        const auto& sheet = compact ? smallOutput : output;
+        context->CopySubresourceRegion(staging.Get(),0,0,0,0,post ? packedOutput.Get() : sheet.Get(),0,&box);
+        if (compact && !skin.empty())
+            context->CopySubresourceRegion(staging.Get(),0,0,rows,0,overflow.Get(),0,nullptr);
     }
 
     static void ReadCell(SpriteRaster& raster, const D3D11_MAPPED_SUBRESOURCE& map,
-                         UINT cell, bool ground)
+                         UINT cell, bool ground, int side)
     {
         raster.Clear();
         auto& image = raster.image;
         auto& shadow = raster.shadow;
-        for (int y = 0; y < imageSize; ++y)
+        const int pad = (imageSize-side)/2;
+        for (int y = pad; y < pad+side; ++y)
         {
-            const auto* row = reinterpret_cast<const UINT*>(static_cast<const BYTE*>(map.pData) + y*map.RowPitch)
-                              + cell*imageSize;
-            const auto* mask = row + imageSize*(map.RowPitch/sizeof(UINT));
-            for (int x = 0; x < imageSize; ++x)
+            const auto* row = reinterpret_cast<const UINT*>(static_cast<const BYTE*>(map.pData) + (y-pad)*map.RowPitch)
+                              + cell*side;
+            const auto* mask = ground ? row + side*(map.RowPitch/sizeof(UINT)) : nullptr;
+            for (int x = pad; x < pad+side; ++x)
             {
                 const int index = y*imageSize+x;
-                if (ground && mask[x])
+                if (ground && mask[x-pad])
                 {
                     shadow.pixels[index] = 1;
                     if (x < shadow.left) shadow.left = x;
@@ -566,7 +610,7 @@ class GltfGpu
                     if (y < shadow.top) shadow.top = y;
                     shadow.bottom = y+1;
                 }
-                const UINT value = row[x];
+                const UINT value = row[x-pad];
                 if (!value) continue;
                 UINT color;
                 if (value & 0x20000000u)
@@ -669,7 +713,7 @@ public:
 
     bool Draw(SpriteRaster& rasterizer, const RenderSettings& cfg, const PosedFrame& frame,
               unsigned start, unsigned mask, Ptr<ID3D11Texture2D>& staging, Views& result,
-              ReadbackSlot* pipeline = nullptr, bool retryFull = false)
+              ReadbackSlot* pipeline = nullptr, bool retryFull = false, bool expand = false)
     {
         if (FAILED(Status()) || !mask || cfg.lights.size() > 32) return false;
         try
@@ -719,6 +763,33 @@ public:
                 ++count;
             }
             scene.ground.w = float(count);
+            UINT side = expand ? imageSize : cfg.spriteResolution;
+            // Leave room for complete pixelation blocks around the silhouette.
+            const float radius = side*0.5f - std::ceil(cfg.pixelSize);
+            if (side < imageSize && !skinned)
+            {
+                // CPU-skinned and rigid-only frames already have final positions.
+                for (unsigned d = 0; d < count && side < imageSize; ++d)
+                {
+                    const auto& m = scene.view[d];
+                    for (const auto* part : frame.parts)
+                    {
+                        for (const auto& p : part->positions)
+                        {
+                            const float x = (p.x*m._11+p.y*m._21+p.z*m._31)*cfg.scale+cfg.offsetX;
+                            const float y = -(p.x*m._12+p.y*m._22+p.z*m._32)*cfg.scale+cfg.offsetY;
+                            if (std::abs(x) >= radius || std::abs(y) >= radius ||
+                                std::abs(x+scene.ground.x*p.y) >= side*0.5f ||
+                                std::abs(y+scene.ground.y*p.y) >= side*0.5f)
+                            {
+                                side = imageSize;
+                                break;
+                            }
+                        }
+                        if (side == imageSize) break;
+                    }
+                }
+            }
             size_t nv = 0, ni = 0;
             for (const auto* posedPart : frame.parts)
             {
@@ -775,13 +846,22 @@ public:
             if (!EnsureReady()) return false;
             if (skinned && !skinCS) return false;
             if (!PostReady()) post.reset();
+            if (!smallTarget) side = imageSize;
+            scene.canvas = {float(side), radius, 0, 0};
+            if (post) post->levels.w = float(side);
+            timing.compact = side < imageSize;
+            timing.expanded = side > cfg.spriteResolution;
             timing.packed = post.has_value();
-            timing.transferBytes += count*imageSize*sizeof(UINT)*(post ? packetRows : (ground ? 2 : 1)*imageSize);
+            const bool checkOverflow = timing.compact && skinned;
+            const UINT rows = post ? packetRows : (ground ? 2*side : side);
+            timing.transferBytes += (count*(post ? imageSize : side)*rows + UINT(checkOverflow))*sizeof(UINT);
             Submit(scene, cfg, frame, vertices, skin, indices, shadows, ground, staging, post ? &*post : nullptr);
             const auto map = MapCopy(lock, staging.Get(), timing, pipeline, vertices, indices);
+            const bool clipped = checkOverflow && *reinterpret_cast<const UINT*>(
+                static_cast<const BYTE*>(map.pData) + rows*map.RowPitch) != 0;
             try
             {
-                for (unsigned i = 0; i < count; ++i)
+                for (unsigned i = 0; !clipped && i < count; ++i)
                 {
                     if (post)
                     {
@@ -791,7 +871,7 @@ public:
                         result.emplace_back(directions[i], std::move(sprite));
                         continue;
                     }
-                    ReadCell(rasterizer, map, i, ground);
+                    ReadCell(rasterizer, map, i, ground, side);
                     if (rasterizer.image.left >= rasterizer.image.right)
                         break;
                     result.emplace_back(directions[i], rasterizer.Finish(cfg, frame.flash));
@@ -806,15 +886,15 @@ public:
             lock.lock();
             context->Unmap(staging.Get(), 0);
             if (result.size() == count) return true;
-            if (post)
+            if (clipped || post)
             {
-                // A custom scale may exceed the packet. Another worker may
-                // already have overwritten the atlas, so redraw once in full.
+                // Discard the whole batch before retrying. Canvas expansion
+                // and packet overflow are independent, each can happen once.
                 result.clear();
-                timing.oversized = true;
+                if (!clipped) timing.oversized = true;
                 if (pipeline) pipeline->reading.store(false);
                 lock.unlock();
-                return Draw(rasterizer, cfg, frame, start, mask, staging, result, pipeline, true);
+                return Draw(rasterizer, cfg, frame, start, mask, staging, result, pipeline, retryFull || !clipped, expand || clipped);
             }
         }
         catch (HRESULT error) { status.store(error); }
