@@ -1,10 +1,24 @@
 # JA2 1.13 | 3D tactical characters
 
-**Artist, modder and maintainer handoff · 14 December 2026**
+**Player and modder guide | 18 December 2026**
 
 JA2 chooses the action, facing, position and gameplay events. This renderer builds the corresponding character from a posed body and equipment, lights it, renders it into a small image and draws that image into the tactical scene. The result behaves like a sprite. An artist supplies one 3D action for all eight directions.
 
-**New to the project?** Start with [the first test](#1-first-test), then [make a walk override](#2-first-edit). Animators should read [export](#3-blender-export) and [timing](#5-playback). Modders can go straight to [equipment](#7-equipment) and [filters](#8-filters-and-variants). For a vanilla sprite where you expected a model, use [diagnosis](#11-diagnosis). The separate [coverage matrix](MercenaryAnimationCoverage.md#engine-state-and-surface-matrix) lists candidate actions for production.
+## Just want to play?
+
+Use the JA2 executable supplied with the character pack and its matching data files. Keep the original game artwork installed. You can play without Blender, Python or configuration edits.
+
+1. Load a tactical save. Pick a healthy regular male merc with a rifle, stand on dry ground, walk a few tiles and turn around.
+2. Swap rifles or remove a helmet. Watch the character after closing inventory. The game updates the outfit automatically. A generic weapon may appear briefly while the correct model loads.
+3. Try another body type or put the rifle away. This pack covers only some characters and actions. Switching back to original artwork for an unsupported action is expected. A generic gun image does not change which gun the merc carries.
+
+**If everything looks like classic JA2**, check the executable and active mod first. **If a character looks wrong**, see [common problems](#11-diagnosis). For a report, include a screenshot, save, game build, mod name, merc, exact items, stance and steps to repeat it. Mention whether the problem disappears after a few seconds or a full restart.
+
+**If loading feels slow**, see [performance settings](#10-performance-and-preload). Leave automatic graphics selection on for normal play. You can stop here if the test works.
+
+### Making a mod?
+
+Start with [the first test](#1-first-test) and [a shotgun walk override](#2-first-edit). Artists can jump to [Blender export](#3-blender-export), [playback](#5-playback) or [textures](#6-bodies-and-materials). For item packs see [equipment](#7-equipment) and [variants](#8-filters-and-variants). The [coverage matrix](MercenaryAnimationCoverage.md#engine-state-and-surface-matrix) lists candidate actions. The [engineering handoff](GltfRendererHandoff.md) covers implementation, benchmarks and diagnostics.
 
 ## 1. First test
 
@@ -22,12 +36,12 @@ All paths below start at the checkout root unless marked **data-relative**. In t
 | `ANIMS\Gltf\Animations\` | One GLB per action by convention |
 | `ANIMS\Gltf\Textures\` | Shared artwork such as `gradient palette.png` |
 
-**Baseline in this checkout.** Only `REGMALE` is mapped. Its `regular-male` mesh is `Photobooth_RGM.glb`. The two active actions are `stand rifle walk.glb` and `stand rifle idle.glb`. Both target 183 nodes on the current rig. The older `walk.glb` and `rifle-idle.glb` use a different hierarchy. Leave those out of a fresh pack unless a separate compatible rig needs them. Filenames alone never register an action.
+**Baseline in this checkout.** Only `REGMALE` is mapped. Its `regular-male` mesh is `Photobooth_RGM.glb`. Start with `stand rifle walk.glb` and `stand rifle idle.glb`. There are also crouch, prone and weapon actions. The older `walk.glb` and `rifle-idle.glb` use a different hierarchy. Leave those out of a fresh pack unless a separate compatible rig needs them. Filenames alone never register an action.
 
 1. With the game closed, verify the files above exist. Run [the rig check](#4-check-the-export) if available.
 2. Start the game and load a tactical save with a healthy regular male on dry, level ground. Equip an item mapped to `GenericRifle` in the main hand. Use the normal standing pose and ordinary walking mode.
 3. Watch idle, take several steps, stop and turn. Both actions should show the same body, palette and equipment. Look at the feet relative to the selected tile and the ground shadow.
-4. Empty the main hand and walk again. The baseline uses the original sprite here. Running, injured movement, water and other unmapped actions can also switch to sprites. This is expected during incremental production.
+4. Empty the main hand and walk again. The baseline uses the original sprite here. Injured movement, water and other unmapped actions can also switch to sprites. This is expected during incremental production.
 5. Exit JA2 completely after changing XML, models, textures or animations and relaunch. Render settings can be edited live as described in [section 9](#9-camera-and-appearance). The configuration, loaded assets and failed lookups can persist for the process lifetime. Reloading a save is insufficient. Data edits require no C++ build.
 
 ## 2. First edit
@@ -64,7 +78,7 @@ Keep the production rig and its controls in Blender. Work on a copy or use expor
 |---|---|---|
 | Format | glTF 2.0 binary, `.glb` | Same |
 | Selection | Intended mesh objects and their armature | Animated armature with the intended actions selected for export |
-| Armature | Use rest position for the bind pose, export deformation bones only | Same exported hierarchy, bake evaluated motion |
+| Armature | Use rest position for the bind pose, retain every required joint, parent and socket | Same exported hierarchy, bake evaluated motion |
 | Remove armature object | Preserve the wrapper used by the baseline rig, `Human.rigify` | Match the body exactly |
 | Flatten hierarchy / add leaf bones | Off | Off |
 | Skinning | On, normalized weights, at most four effective influences per vertex | Mesh and skin data unnecessary |
@@ -109,12 +123,7 @@ python tools/CheckGltfRig.py "gamedir\Data-1.13\ANIMS\Gltf\Animations\stand shot
 
 Use `--data "path\to\Data-1.13"` for a complete alternative data tree, `--body REGFEMALE` for another registered body, or `--clip "Name"` with an explicit multi-clip GLB. The checker reads physical files. It cannot combine VFS layers. By default it checks **all** XML actions against one body, so select explicit files when rigs intentionally differ.
 
-Expected baseline output includes the following two lines.
-
-```text
-PASS stand rifle walk.glb (183 targets, 0 issues)
-PASS stand rifle idle.glb (183 targets, 0 issues)
-```
+Check walk and idle first. In the 17 December development checkout, 16 checks passed and 10 mapped exports were missing (three burst and seven hip-fire files). Check paths and pack contents before altering the rig. Recheck your own distribution.
 
 A failure returns exit code 1 and prints up to eight example issues per action. Compare the first unexpected parent. For example, `DEF-spine` parented to `root` in an old clip and `Human.rigify` in the current body indicates different exported hierarchies. Re-export from the same armature preset. Renaming a file or removing the parent check cannot convert local coordinates.
 
@@ -201,6 +210,19 @@ The profile aliases ignore case and apply to the body. Separate equipment does n
 
 With usable UVs, the shared image takes priority, followed by the asset's base-color texture. Without a usable texture the renderer checks `[Material Colors]`, the body palette, then the material base color. Vertex colors can modulate the result where no fixed or profile override applies. Export normals for directional lighting. Use simple base colors and alpha masks. Do not depend on Blender shader graphs, normal maps, metallic reflections or translucent layering. A `Texture` mapping is global to its material name. For different artwork per family, use distinct exported material names and mesh bindings. There is no per-family texture attribute.
 
+### Keep textures small and palette colors precise
+
+For ordinary clothing and weapons, start with a 512-pixel longest edge. Share images across meshes. A 4096 x 4096 RGBA image takes 64 MiB decoded, even if its PNG is tiny. A 512 x 512 version takes 1 MiB before mipmaps. Several unique images on a single outfit add up quickly.
+
+In `[Texture Management]`, `MAX_TEXTURE_RESOLUTION = 512` reduces larger ordinary images at load time while keeping their proportions. Source files stay intact. `GENERATE_MIPMAPS = TRUE` lets the GPU use smaller copies for fine detail. Restart after changing texture settings.
+
+For a grid of exact color swatches, filtering can mix adjacent colors. The supplied palette already has this exception in CharacterModels.xml. Edit the existing row if needed.
+
+```xml
+  <Texture material="gradient palette" file="ANIMS\Gltf\Textures\gradient palette.png" preserve="true" />
+```
+
+`preserve="true"` keeps the original size, skips mipmaps and samples individual pixels on the GPU. Keep this image compact yourself. Place UVs inside each swatch and check boots and belt in several directions. The exception does not disable lighting or tinting.
 ## 7. Equipment
 
 A **mesh** identifies geometry. A **family** associates a visual with an inventory slot and optionally an animation set. A **rule** or **assignment** maps game items to that family. The game still owns item stats. Many item IDs can share the same family and rendered sprites.
@@ -212,8 +234,19 @@ A **mesh** identifies geometry. A **family** associates a visual with an invento
 | `MP5` | `MP5` | 5 | `smg` |
 | `GenericShotgun` | `shotgun` | 5 | `shotgun` |
 | `GenericVest` | `kevlar-vest` | 1 | None |
+| `GenericHelmet` | `kevlar-helmet` | 0 | None |
+| `GenericCombatPack` | `combat-backpack` | combatpack | None |
+| `GenericBackpack` | `big-backpack` | backpack | None |
 
 The three child sets currently inherit `rifle-standard`. The base rules map rifle and MG classes to `GenericRifle`, SMGs to `MP5`, shotguns to `GenericShotgun` and vest armour to `GenericVest`. The `AK` and `Krinkov` prefixes select `AK` ahead of class rules. Use explicit assignments for exceptions.
+
+### When an item is missing or looks generic
+
+A bad attachment can be omitted while the body and other gear still draw. A failed replacement should leave the body part visible. For a missing two-handed gun, the renderer tries the class model and then the generic rifle. One-handed backups use `DefaultPistol` and `DefaultPistolLeft` independently. Keep the offhand clear for a two-handed weapon. Empty hands should stay empty. Test your specific weapon after loading finishes, since a temporary shared pose can also display a generic gun.
+
+### Line up a muzzle flash
+
+Put one Empty named `muzzle flash position` at the barrel tip in the weapon export. Verify it survives export. Missing or ambiguous markers make the renderer estimate the tip from triangles toward glTF +Z. In CharacterAnimations.xml, copy a working firing row and retain its `flashFile`. For example, `flashStart="2"` and `flashEnd="4"` show the flash on frames 2 through 4 inclusive, counting from 1. Keep the flash plane's origin, UVs and PNG transparency. Check repeated shots and bursts facing both ways. The global `[Muzzle Flash] SCALE` and item `flashScale` multiply together. Zero in either hides the flash.
 
 ### Add a wearable
 
@@ -229,7 +262,7 @@ This example affects the whole helmet class. For a single item, omit the class r
 
 - **Weighted** — Omit `socket` or set it to `-`. Export with the rig. The renderer resolves weighted joints by name on the posed body and uses the accessory's inverse bind matrices. Share the same rest pose and units.
 - **Rigid** — Export an unskinned mesh with its offset authored relative to the socket, then set `socket` to the exact body node name. Its local transform is applied with that node's posed world transform.
-- **Body-space fallback** — For a mesh already placed in body rest space, use `socket="-" rigidFallback="DEF-spine.003"` as in the vest. Only when the asset has no skins does JA2 apply the bone's change from rest. A skinned replacement uses weights. A wrong socket or an incompatible skin can invalidate the entire rendered pose.
+- **Body-space fallback** — For a mesh already placed in body rest space, use `socket="-" rigidFallback="DEF-spine.003"` as in the vest. Only when the asset has no skins does JA2 apply the bone's change from rest. A skinned replacement uses weights. A wrong socket or an incompatible skin can leave the item missing or misplaced.
 
 ### Match items by name
 
@@ -305,7 +338,7 @@ Define every referenced ID in its own table. Include all desired effects in the 
 
 ## 9. Camera and appearance
 
-Edit [CharacterRenderSettings.ini](gamedir/Data-1.13/ANIMS/Gltf/CharacterRenderSettings.ini) and save while viewing the tactical screen. The development configuration enables live reload.
+Edit [CharacterRenderSettings.ini](gamedir/Data-1.13/ANIMS/Gltf/CharacterRenderSettings.ini). **Live reload is off in this checkout.** Close JA2 before editing and restart afterward. For repeated appearance tests, enable the following before launch. The steps below assume polling is enabled.
 
 ```ini
 [Debug]
@@ -315,7 +348,7 @@ RELOAD_INTERVAL_MS = 500
 
 1. Launch the updated executable and load a tactical scene with a visible GLB character. Edit the active data profile's file. Try `PIXEL_SIZE = 1.5` in `[Appearance]` as a visible test, then restore it to 1.
 2. Save the file. The game checks every 500 ms by default (range 100–60000 ms) and waits another 75 ms for stable contents. A valid edit refreshes the tactical view, including the outline and camera-relative animation offsets. An editor that pauses the game in the background may require switching back to JA2 first.
-3. The first draw rebuilds visible sprites on demand. JA2 clears the rendered cache and pending work while retaining loaded meshes, textures, clips and playback clocks. Cache size and direction settings take effect immediately. The preload time budget applies on the next save load or sector entry.
+3. The first draw rebuilds visible sprites on demand. JA2 clears the rendered cache and pending work. Restart for backend or texture changes.
 4. For local adjustments, place an optional `ANIMS\Gltf\CharacterRenderSettings.Override` alongside the INI before starting JA2. It uses the same keys and takes priority. Edit either file while playing. Restart if you add an override that the active VFS profile has not indexed.
 
 Use a semicolon at the start of comment lines. Keep existing scalar keys, including the debug section, and edit their values in place. Malformed numbers, invalid booleans, out-of-range values and missing previously loaded scalar keys can cause the edit to be rejected. The last valid settings stay active. Correct the file and save again. Numbered light and material rows can be added or removed. XML mappings and GLB or image changes still require a restart.
@@ -374,41 +407,33 @@ Compare the same soldier, gear, facing, terrain and animation frame at normal ga
 
 ## 10. Performance and preload
 
-The CPU skins and rasterizes on demand. A cached sprite contains cropped body pixels and a ground mask. The cache key includes the body asset, animation, sampled time, direction, palette colors, pants ramp and resolved gear. Position on the map is separate. Two soldiers can reuse a sprite when all key fields agree. A new palette, variant, time sample or facing may require new work. Assets and shared images are cached separately by path.
+JA2 makes a small picture for each pose, direction and outfit, then reuses it as the merc moves around the map. This is why the first turn or equipment change can take longer than repeating it.
 
-| Setting | Meaning |
-|---|---|
-| `SPRITE_CACHE_MB = 32` | Finished sprite budget in MiB, 0–256. Zero disables reuse and movement preload. This is not a process memory cap |
-| `PRELOAD_BUDGET_MS = 3000` | Soft time budget on sector entry and save load. Defaults to 500 ms when omitted. Zero defers rendering to play. File reads and a job already underway can exceed the budget |
-| `ASYNC_RENDERING = TRUE` | Queue tactical cache misses. FALSE or a zero cache restores synchronous drawing |
-| `RENDER_WORKERS = 2` | Maximum concurrent background jobs, from 1 to 4. Each worker uses private raster buffers outside the sprite cache |
-| `BACKGROUND_MOVEMENT = TRUE` | Recheck player mercs every 250 ms and prepare run, walk and crawl cycles after gear changes. FALSE keeps sector preload and demand-driven turns |
-| `RENDER_ALL_DIRECTIONS = TRUE` | Draw the requested view first, then queue other views for eight-direction actions. FALSE disables speculative turns |
+### What should I change?
 
-Preload considers living, active, in-sector soldiers with valid positions and registered bodies. It checks current gear and resolved surfaces for these mapped states on both sector entry and save load.
+Start with the supplied settings. To experiment, close JA2, back up `Data-1.13\ANIMS\Gltf\CharacterRenderSettings.ini` in your active profile and change one existing line. Restart and try the same save. Restore the backup with the game closed to undo your changes. Check for an override file if changes seem to do nothing.
 
-| Group | States |
-|---|---|
-| Movement | `WALKING`, `RUNNING`, `CRAWLING` |
-| Idle | `STANDING`, `CROUCHING`, `PRONE` |
-| Aim | `AIM_RIFLE_STAND`, `AIM_RIFLE_CROUCH`, `AIM_RIFLE_PRONE` |
-| Dual and alternate aim | `AIM_DUAL_STAND`, `AIM_DUAL_CROUCH`, `AIM_DUAL_PRONE`, `AIM_ALTERNATIVE_STAND` |
+| What you notice | What to try | Trade-off |
+|---|---|---|
+| Sector entry takes too long | In `[Performance]` try `WAIT_FOR_PLAYER_MOVEMENT = FALSE` | More poses may be prepared as you start playing |
+| First steps look uneven | Restore `WAIT_FOR_PLAYER_MOVEMENT = TRUE` and keep `BACKGROUND_MOVEMENT = TRUE` | Loading can exceed the 500 ms target while the game prepares player movement, weapon actions and first idle poses |
+| Graphical glitches on one PC | In `[Rendering Backend]` compare `BACKEND = CPU` with `BACKEND = AUTO` | CPU still renders the models and can take longer. AUTO tries Direct3D 11 and can fall back to software. Restore AUTO after the test |
+| Memory pressure with many outfits | Try `SPRITE_CACHE_MB = 128` instead of 256 | Fewer finished pictures fit, so JA2 may repeat work |
+| Artwork looks blurry | Check the original image, UVs and texture limit in [section 6](#6-bodies-and-materials) | Raising the global limit affects every ordinary large texture. Test one outfit first |
 
-Only mapped actions qualify. Add other clips in CharacterAnimations.xml as they become available. Ready and lowering transitions are separate states. Independent clips preload one cycle of FPS samples, including the final held pose for a non-looping clip. Speed changes playback timing without changing the set of samples. For unusually long clips exceeding 4,096 sampled intervals, only the first pose is queued. Other poses remain available on demand.
+### For pack authors
 
-During sector loading, current facings are prepared round-robin within the time budget. During tactical play, visible requests take priority over the next animation sample, then movement and preload work, then spare views. The game thread resolves gear and files and collects finished sprites after presentation. Workers pose and rasterize characters. While waiting, the renderer can reuse a recent pose with matching animation, direction, body, equipment and colors. Without a compatible pose, JA2 briefly draws the vanilla sprite. A separate asset worker reads loose GLBs, external buffers and images, validates models and decodes textures. JA2 still resolves the active mod layer and reads raw bytes for archive-only files on the game thread. Models become available between frames once their textures are ready. Pending gear retains its slot until loading succeeds or fails. The vanilla sprite can briefly appear while assets are pending. The synchronous sector preload budget is unchanged. The preload log measures the loading phase only. `assets pending=yes` means the frame service will finish loading and plan the remaining sector work. Asset loading stays asynchronous even with `ASYNC_RENDERING = FALSE`.
+These values describe the development INI. A distributed mod can supply different settings.
 
-With background movement enabled, player mercs with registered bodies and mapped movement clips get the first pose of each action, then the remaining run poses, then walking and crawling. A changed visual combination queues a new cycle. With all directions enabled, turning alone does not restart a cycle. With it disabled, warmup follows the current facing. Normalized and legacy movement prepare one JA2 cycle. Non-unit speeds can request additional poses on later cycles. Independent actions continue to use ordinary preload.
+- **Loading.** `PRELOAD_BUDGET_MS = 500` is a soft target. Zero defers sprite generation, though graphics setup may still run. `PRELOAD_WORKERS = 4` applies during blocking preload. Only mapped actions with usable assets can be prepared.
+- **During play.** `ASYNC_RENDERING = TRUE` lets workers prepare missing views. `RENDER_WORKERS = 4`, `RESERVED_WORKERS = 1` and `PREDICT_FRAMES = 3` leave room for visible requests while anticipating upcoming poses. `RENDER_ALL_DIRECTIONS = TRUE` also prepares other facings. Switching it off saves work but can make first turns slower.
+- **Equipment.** Inventory events refresh the outfit. `EQUIPMENT_AUDIT_MS = 500` periodically checks for missed changes. Keep this safety check on when testing a mod. Zero disables the check. XML and model edits still need a restart.
+- **Finished pictures.** `COMPRESS_SPRITES = TRUE` skips transparent stretches where that saves space. The 256 MiB sprite budget covers finished pictures only. Zero disables reuse and preload.
+- **Textures.** AUTO uses a 16 MiB decoded image cache (`CPU_TEXTURE_CACHE_MB`) even during software fallback. Explicit CPU mode uses `SOFTWARE_TEXTURE_CACHE_MB = 128`. The separate `GPU_TEXTURE_CACHE_MB = 128` includes mipmaps. Older, unused images are removed first and can be loaded again. These budgets do not cap total game memory.
 
-Speculative entries never evict existing sprites. When a speculative sprite cannot fit, visible work continues but background preparation stops until the next sector or renderer reset. Normal draws can still replace the least recently used entry. Sector changes discard queued results while completed sprites can survive. Live renderer reload drops the cache and schedules movement again.
+### What to send with a bug report
 
-Open `GltfPreload.log` beside the executable. The following example uses the current log field names. Older logs label the first queue "pending movement jobs".
-
-```text
-2026-12-14 00:20:20 | Save load A9 level=0 | elapsed=1357.4 ms budget=3000 ms | sprites added=76 total=76 | cache=0.43/32.00 MiB (1.33%) | pending preload jobs=0 turn jobs=0
-```
-
-That load took about 1.36 seconds and added 76 cached views. Neither queue had outstanding jobs. The count measures rendered views, not characters or unique GLBs. Zero new entries can mean reuse, no qualifying mappings, incompatible assets or a disabled/full cache. This log does not diagnose individual asset failures.
+Open `GltfPreload.log` beside the executable for loading results. With `RUNTIME_LOG = TRUE`, `GltfRuntime.log` records gameplay intervals. Include the relevant lines and the test time. A view is one picture of a pose from one direction. Hundreds of views can belong to a handful of mercs. A short loading time alone says little about how smoothly the first turn plays.
 
 For a reproducible comparison, restart the process, load the same save, note the newest log line, then move and turn the same group. If preload jobs remain and there is cache space, try a larger budget. If the cache fills, increasing time alone cannot help. Test more cache or fewer speculative turns. If cold rendering is slow, inspect vertex counts, rig size, texture dimensions and the number of distinct appearances. Compare cold and warm runs separately.
 
@@ -449,7 +474,7 @@ For debugging, break in [GltfSoldier.cpp](TileEngine/GltfSoldier.cpp) and follow
 1. `DrawGltfSoldier` — inspect body type, `usAnimState`, numeric surface, frames per direction and facing. Confirm the tactical draw hook ran.
 2. `Config::Equipped` and `FindClip` — inspect resolved slots, mesh paths, family variants and selected row. If absent, inspect `AnimationXml::Start`, `LoadMeshMappings` and `IndexEquipment` at startup.
 3. `MakeSpriteKey`, `ModelCache::Load` and `ModelCache::PumpAssets` — check cgltf validation, selected animation and asset paths. `Config::Range` and `SampleTime` choose the sampled time.
-4. `FacingRenderer::RequestDraw`, `FacingRenderer::Submit`, `PrepareFrame`, `MakePose` and `PrepareMesh` — check cache misses, parents, sampler return values, body and each accessory separately. A failed component can reject the whole frame.
+4. `FacingRenderer::RequestDraw`, `FacingRenderer::Submit`, `PrepareFrame`, `MakePose` and `PrepareMesh` — check cache misses, parents, sampler return values, body and each accessory separately. Check failed attachments separately from body or clip failures.
 5. `DrawFacing` and `FacingRenderer::Render` — inspect projected bounds, normals, textures, pixelation and contour. The final draw combines cropped layers with terrain, clipping, obscuration and the JA2 depth buffer.
 
 [Sector entry](Strategic/strategicmap.cpp) and [save load](Ja2/SaveLoadGame.cpp) call `PreloadGltfMovement`. The [game loop](Ja2/gameloop.cpp) calls `ServiceGltfWarmup` after tactical frames. [GltfSoldier.h](TileEngine/GltfSoldier.h) exposes the integration points. For a renderer change, rebuild the JA2 target using the project's configured build tree. In this checkout the existing MSVC developer environment uses `cmake --build build\msvc-debug --target JA2 --parallel 8`.
@@ -457,6 +482,8 @@ For debugging, break in [GltfSoldier.cpp](TileEngine/GltfSoldier.cpp) and follow
 **Scope boundaries.** The system draws tactical characters. Original animation instructions, sprite metadata and fallback assets remain necessary. Special sprite artwork such as water wakes or animated blood pools is not automatically extracted into the new render. Corpse rendering, portraits and shop previews are separate paths. Preserve the vanilla action where an effect is essential and no replacement exists.
 
 ### Before handing off a pack
+
+- [ ] Test AUTO and CPU with the same save. Swap weapons, remove a helmet, check both hands and fire twice. Verify the palette and muzzle flash after turning. Disable live reload and unnecessary profiling for distribution.
 
 - [ ] Include the compatible executable or branch revision, data profile name, CharacterModels.xml, CharacterAnimations.xml, any custom CharacterEquipmentAssignments.xml, CharacterRenderSettings.ini, referenced GLBs, external images and any external binary buffers. Preserve relative paths. Verify the actual archive or clean checkout, since local assets can be untracked or ignored.
 - [ ] Supply the editable Blender rig, actions, linked textures, export preset and Blender version separately for artists. Record any custom bones, nonstandard offsets and intentionally shared actions.
