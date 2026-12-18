@@ -168,6 +168,7 @@ A surface called `NOTHING` may also cover other hand items. To add an empty-hand
 | `clip` | Exact internal animation name, overriding `action`. Omit or use `*` for automatic selection. A single animation is selected regardless of its name. Named matches must be unique and case-sensitive |
 | `start` | Optional nonnegative time in seconds. By default the earliest input key across channels supplies the start and the latest supplies the end. No need to enter `0.041666667` manually |
 | `playback` | `normalized`, `independent` or `legacy`. Omission selects legacy |
+| `syncDuration` | Default false. For a linear, non-looping independent clip, set true to time JA2's frame steps to the clip duration divided by speed. This changes when gameplay events occur in single player. Use only for transitions with a fixed frame sequence. Missing assets and network games retain stock timing. |
 | `speed` | Positive multiplier, default 1 for normalized and independent. Omit for legacy or the row is skipped |
 | `fps` | Positive value. Required for legacy. Defaults to 24 for independent. Normalized ignores it for timing |
 | `loop` | `true` by default for normalized and independent. Use `false` for a single progression. Legacy uses JA2's frame directly |
@@ -181,7 +182,7 @@ A surface called `NOTHING` may also cover other hand items. To add an empty-hand
 
 ## 6. Bodies and materials
 
-For one item, add a single row in `CharacterModels.xml`. The live Red Beret example is `<Gear item="288" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />`. For a shared model, use `file` directly on a `Family` and assign items to its exact ID. Both elements accept numeric slots or `helmet`, `vest`, `legs`, `hand`, `offhand` and `backpack`.
+For one item, add a single row in `CharacterModels.xml`. The live Red Beret example is `<Gear item="288" slot="helmet" file="ANIMS\Gltf\Meshes\helmet red beret.glb" />`. For a shared model, use `file` directly on a `Family` and assign items to its exact ID. See the [complete inventory slot list](#inventory-slot-reference) for numeric IDs and XML names.
 
 For a body with its own file, use `<Body type="BIGMALE" file="ANIMS\Gltf\Meshes\large male.glb" />`. For reusable mesh IDs, define each file once in `CharacterModels.xml` and bind it by ID. These existing rows illustrate the syntax. Do not duplicate them.
 
@@ -224,6 +225,84 @@ For a grid of exact color swatches, filtering can mix adjacent colors. The suppl
 
 `preserve="true"` keeps the original size, skips mipmaps and samples individual pixels on the GPU. Keep this image compact yourself. Place UVs inside each swatch and check boots and belt in several directions. The exception does not disable lighting or tinting.
 ## 7. Equipment
+
+### Inventory slot reference
+
+JA2 defines 55 soldier inventory positions (0 through 54). Use the XML value below in `CharacterModels.xml`. Numbers work for every slot. The engine constants are for reading source code. The Old column marks slots used by the classic inventory layout.
+
+| ID | Position | XML attribute | Engine constant | Old |
+|---:|---|---|---|:---:|
+| 0 | Helmet | `slot="helmet"` | `HELMETPOS` | Yes |
+| 1 | Body armour | `slot="vest"` | `VESTPOS` | Yes |
+| 2 | Leg armour | `slot="legs"` | `LEGPOS` | Yes |
+| 3 | Face gear 1 | `slot="3"` | `HEAD1POS` | Yes |
+| 4 | Face gear 2 | `slot="4"` | `HEAD2POS` | Yes |
+| 5 | Main hand | `slot="hand"` | `HANDPOS` | Yes |
+| 6 | Off hand | `slot="offhand"` | `SECONDHANDPOS` | Yes |
+| 7 | Load-bearing vest | `slot="lbevest"` | `VESTPOCKPOS` | No |
+| 8 | Left thigh rig | `slot="leftholster"` | `LTHIGHPOCKPOS` | No |
+| 9 | Right thigh rig | `slot="rightholster"` | `RTHIGHPOCKPOS` | No |
+| 10 | Combat pack | `slot="combatpack"` | `CPACKPOCKPOS` | No |
+| 11 | Backpack | `slot="backpack"` | `BPACKPOCKPOS` | No |
+| 12 | Gun sling | `slot="sling"` | `GUNSLINGPOCKPOS` | No |
+| 13 | Knife | `slot="13"` | `KNIFEPOCKPOS` | No |
+
+#### Storage pockets
+
+These IDs refer to the contents of a pocket. The carrier and its local pocket index describe the new inventory layout. Which pockets are usable depends on the equipped load-bearing equipment (LBE). The index is zero-based within that carrier.
+
+| ID | Pocket | XML attribute | Engine constant | Carrier (slot) | Local index | Old |
+|---:|---|---|---|---|---:|:---:|
+| 14 | Big 1 | `slot="14"` | `BIGPOCK1POS` | Combat pack (10) | 4 | Yes |
+| 15 | Big 2 | `slot="15"` | `BIGPOCK2POS` | Combat pack (10) | 5 | Yes |
+| 16 | Big 3 | `slot="16"` | `BIGPOCK3POS` | Combat pack (10) | 6 | Yes |
+| 17 | Big 4 | `slot="17"` | `BIGPOCK4POS` | Backpack (11) | 8 | Yes |
+| 18 | Big 5 | `slot="18"` | `BIGPOCK5POS` | Backpack (11) | 9 | No |
+| 19 | Big 6 | `slot="19"` | `BIGPOCK6POS` | Backpack (11) | 10 | No |
+| 20 | Big 7 | `slot="20"` | `BIGPOCK7POS` | Backpack (11) | 11 | No |
+| 21 | Med 1 | `slot="21"` | `MEDPOCK1POS` | Load-bearing vest (7) | 10 | No |
+| 22 | Med 2 | `slot="22"` | `MEDPOCK2POS` | Load-bearing vest (7) | 11 | No |
+| 23 | Med 3 | `slot="23"` | `MEDPOCK3POS` | Left thigh rig (8) | 4 | No |
+| 24 | Med 4 | `slot="24"` | `MEDPOCK4POS` | Right thigh rig (9) | 4 | No |
+| 25 | Small 1 | `slot="25"` | `SMALLPOCK1POS` | Load-bearing vest (7) | 0 | Yes |
+| 26 | Small 2 | `slot="26"` | `SMALLPOCK2POS` | Load-bearing vest (7) | 1 | Yes |
+| 27 | Small 3 | `slot="27"` | `SMALLPOCK3POS` | Load-bearing vest (7) | 2 | Yes |
+| 28 | Small 4 | `slot="28"` | `SMALLPOCK4POS` | Load-bearing vest (7) | 3 | Yes |
+| 29 | Small 5 | `slot="29"` | `SMALLPOCK5POS` | Load-bearing vest (7) | 4 | Yes |
+| 30 | Small 6 | `slot="30"` | `SMALLPOCK6POS` | Load-bearing vest (7) | 5 | Yes |
+| 31 | Small 7 | `slot="31"` | `SMALLPOCK7POS` | Load-bearing vest (7) | 6 | Yes |
+| 32 | Small 8 | `slot="32"` | `SMALLPOCK8POS` | Load-bearing vest (7) | 7 | Yes |
+| 33 | Small 9 | `slot="33"` | `SMALLPOCK9POS` | Load-bearing vest (7) | 8 | No |
+| 34 | Small 10 | `slot="34"` | `SMALLPOCK10POS` | Load-bearing vest (7) | 9 | No |
+| 35 | Small 11 | `slot="35"` | `SMALLPOCK11POS` | Left thigh rig (8) | 0 | No |
+| 36 | Small 12 | `slot="36"` | `SMALLPOCK12POS` | Left thigh rig (8) | 1 | No |
+| 37 | Small 13 | `slot="37"` | `SMALLPOCK13POS` | Left thigh rig (8) | 2 | No |
+| 38 | Small 14 | `slot="38"` | `SMALLPOCK14POS` | Left thigh rig (8) | 3 | No |
+| 39 | Small 15 | `slot="39"` | `SMALLPOCK15POS` | Right thigh rig (9) | 0 | No |
+| 40 | Small 16 | `slot="40"` | `SMALLPOCK16POS` | Right thigh rig (9) | 1 | No |
+| 41 | Small 17 | `slot="41"` | `SMALLPOCK17POS` | Right thigh rig (9) | 2 | No |
+| 42 | Small 18 | `slot="42"` | `SMALLPOCK18POS` | Right thigh rig (9) | 3 | No |
+| 43 | Small 19 | `slot="43"` | `SMALLPOCK19POS` | Combat pack (10) | 0 | No |
+| 44 | Small 20 | `slot="44"` | `SMALLPOCK20POS` | Combat pack (10) | 1 | No |
+| 45 | Small 21 | `slot="45"` | `SMALLPOCK21POS` | Combat pack (10) | 2 | No |
+| 46 | Small 22 | `slot="46"` | `SMALLPOCK22POS` | Combat pack (10) | 3 | No |
+| 47 | Small 23 | `slot="47"` | `SMALLPOCK23POS` | Backpack (11) | 0 | No |
+| 48 | Small 24 | `slot="48"` | `SMALLPOCK24POS` | Backpack (11) | 1 | No |
+| 49 | Small 25 | `slot="49"` | `SMALLPOCK25POS` | Backpack (11) | 2 | No |
+| 50 | Small 26 | `slot="50"` | `SMALLPOCK26POS` | Backpack (11) | 3 | No |
+| 51 | Small 27 | `slot="51"` | `SMALLPOCK27POS` | Backpack (11) | 4 | No |
+| 52 | Small 28 | `slot="52"` | `SMALLPOCK28POS` | Backpack (11) | 5 | No |
+| 53 | Small 29 | `slot="53"` | `SMALLPOCK29POS` | Backpack (11) | 6 | No |
+| 54 | Small 30 | `slot="54"` | `SMALLPOCK30POS` | Backpack (11) | 7 | No |
+
+#### Choosing the right slot
+
+- Use `slot="vest"` for body armour and `slot="lbevest"` for the rig worn over it. To show a backpack use `slot="backpack"`. Slot 17 checks the first big pocket inside it.
+- Use `slot="3"` or `slot="4"` for face gear and `slot="13"` for a knife. These have no named aliases. The renderer skips `sling` in classic inventory mode.
+- `placement="equipped"` (default) checks the item itself. `placement="attachment"` checks items attached to it. `placement="both"` checks both. For example, a scope on a held rifle uses the hand slot with attachment placement. The slot determines where to look for an item. A socket or skin determines where the model appears.
+- A filter such as `<EquipmentFamily slot="hand">AK</EquipmentFamily>` must match the slot declared by that family. Mapping a slot does not make an item legal to equip there.
+
+Sources: [inventory definitions and pocket tables](Tactical/Item%20Types.h) and [renderer slot parsing and equipment selection](TileEngine/GltfSoldier.cpp).
 
 A **mesh** identifies geometry. A **family** associates a visual with an inventory slot and optionally an animation set. A **rule** or **assignment** maps game items to that family. The game still owns item stats. Many item IDs can share the same family and rendered sprites.
 

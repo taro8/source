@@ -4,6 +4,8 @@
 
 class SOLDIERTYPE;
 
+// Per-frame delay for opted-in linear transitions, in milliseconds.
+INT16 GltfAnimationDelay(const SOLDIERTYPE& soldier, INT16 fallback);
 void RestartGltfFireAnimation(UINT16 slot);
 // Game-thread inventory mutations. A null owner invalidates all appearances.
 void NotifyGltfEquipmentChanged(const SOLDIERTYPE* soldier);

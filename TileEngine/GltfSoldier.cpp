@@ -448,6 +448,7 @@ struct Clip
     float samplesPerSecond = 0;
     double speed = 1.0;
     bool loop = true;
+    bool syncDuration = false;
     bool perShot = false;
     std::optional<float> startTime;
     float forward = 0, right = 0;
@@ -746,6 +747,8 @@ struct AnimationXml
             else if (std::strcmp(loop, "true") != 0)
                 return;
         }
+        clip.syncDuration = clip.playback == Playback::Independent && !clip.loop &&
+                            std::strcmp(attribute("syncDuration"), "true") == 0;
         if (const char* perShot = attribute("perShot"); *perShot)
         {
             clip.perShot = std::strcmp(perShot, "true") == 0;
@@ -2158,6 +2161,17 @@ struct Config : RenderSettings, ModelCache
                 watch.seen = SettingsWatch::Capture();
         }
         LoadAnimationMappings(clips, sets, overrides, yaw, directionStep, elevation);
+        const auto indexTiming = [&](const ClipMap& map) {
+            for (const auto& row : map)
+            {
+                const auto state = row.first >> 16;
+                if (row.second.syncDuration && state < timedStates.size())
+                    timedStates[state] = true;
+            }
+        };
+        indexTiming(clips);
+        for (const auto& set : sets)
+            indexTiming(set.second.clips);
         std::set<std::string> preserved;
         LoadMeshMappings(bodies, equipment, families, materialTextures, filters, preserved);
         ConfigureTextures(*this, preserved);
@@ -2406,6 +2420,8 @@ struct Config : RenderSettings, ModelCache
         }
         return result;
     }
+
+    std::array<bool, MAX_ANIMATIONS> timedStates{};
 
     bool HasState(unsigned state) const
     {
@@ -7226,6 +7242,43 @@ FrameSpan PlaybackFrames(UINT16 state, UINT16 surface, const Clip& clip)
         return {first, frames - first, stance && initial > first};
     return {0, count ? count : frames};
 }
+}
+
+INT16 GltfAnimationDelay(const SOLDIERTYPE& soldier, INT16 fallback)
+{
+    const auto state = soldier.usAnimState;
+    const auto surface = soldier.usAnimSurface;
+    auto& config = SoldierConfig();
+    if (state >= config.timedStates.size() || !config.timedStates[state] ||
+        surface >= NUMANIMATIONSURFACETYPES || !config.bodies.count(soldier.ubBodyType))
+        return fallback;
+
+    auto& renderer = SoldierRenderer();
+    auto& appearance = renderer.AppearanceFor(soldier);
+    const auto* clip = renderer.ClipFor(appearance, soldier, state, surface);
+    if (!clip || !clip->syncDuration)
+        return fallback;
+    const auto* key = renderer.KeyFor(appearance, *clip, soldier.ubDirection);
+    if (!key)
+        return fallback;
+
+    // Count timed instructions in a linear transition, including repeated frames.
+    // The animation surface may also contain aiming, firing and lowering frames.
+    unsigned frames = 0;
+    for (const auto code : gusAnimInst[state])
+    {
+        if (!code || code == 999 || (code >= 600 && code < 700))
+            break;
+        if (code < 399)
+            ++frames;
+    }
+    if (!frames)
+        return fallback;
+    const auto range = config.Range(*key->animation);
+    const double ms = 1000.0 * (range.last - clip->startTime.value_or(range.first)) / clip->speed / frames;
+    if (!(ms > 0 && ms <= (std::numeric_limits<INT16>::max)()))
+        return fallback;
+    return static_cast<INT16>((std::max)(1L, std::lround(ms)));
 }
 
 // Full equipped cycles are needed both on entry and after a gear change.

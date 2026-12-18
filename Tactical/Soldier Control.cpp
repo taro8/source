@@ -9085,6 +9085,10 @@ void SetSoldierAniSpeed( SOLDIERTYPE *pSoldier )
 		CalculateSoldierAniSpeed( pSoldier, pStatsSoldier );
 	}
 
+	// Keep network timing independent of locally installed character packs.
+	if ( !is_networked )
+		pSoldier->sAniDelay = GltfAnimationDelay( *pSoldier, pSoldier->sAniDelay );
+
 	AdjustAniSpeed( pSoldier );
 
 	// SANDRO - make the spin kick animation a bit faster 
