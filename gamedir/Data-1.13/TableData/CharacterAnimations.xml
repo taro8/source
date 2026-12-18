@@ -100,6 +100,12 @@
 			file="ANIMS\Gltf\Animations\stand rifle aim.glb"
 			fps="24" />
 			
+	<Animation state="END_RIFLE_STAND" surface="RGMSTANDAIM" syncDuration="true"
+			playback="independent" speed="1.3" loop="false"
+			action="Standing - Rifle - Ready" forward="-2.2" right="0"
+			file="ANIMS\Gltf\Animations\stand rifle aim to idle.glb"
+			fps="24" />
+			
     <!-- Optional main-hand billboard. Frames are inclusive, starting at 1
          at clip start. Set fps to the authored rate. Speed scales the effect
          with the pose. Reuse this plane on other firing rows as needed. -->
