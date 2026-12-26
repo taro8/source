@@ -71,7 +71,7 @@
     <Particle file="ANIMS\Gltf\Effects\head_pop_blood_squirt.glb" gore="true"
               startFrame="1" endFrame="49" timeline="fit" mode="model" />
     <GroundEffect file="ANIMS\Gltf\Effects\head pop blood pool.glb"
-                  startFrame="40" endFrame="58" fps="24" hold="true" persist="true"
+                  startFrame="40" endFrame="64" fps="24" hold="true" persist="true"
                   opacity="1" scale="1" lighting="false" outline="false" />
     <Corpse file="ANIMS\Gltf\Animations\corpse head pop.glb" startFrame="49" />
   </Animation>
