@@ -9,7 +9,7 @@
        Negative values move backward and left respectively. Both default to zero.
        start optionally overrides the first GLB key in seconds.
        playback="legacy" (default) samples the JA2 frame number at the required fps.
-       playback="normalized" follows JA2 frame advances, ignoring fps. speed defaults to 1.
+       playback="normalized" follows JA2 frame advances. fps converts effect cues to action time. speed defaults to 1.
        At speed="0.8" four visual strides span five JA2 cycles. Movement and events are unchanged.
        playback="independent" uses game time. speed defaults to 1 and fps to 24 for sprite caching.
        Both new modes default to loop="true" for clips with a repeated closing pose.
@@ -21,6 +21,61 @@
        Example override inside an AnimationSet:
        <Animation state="STANDING" surface="RGMSTANDING" playback="independent"
                   action="Alternate Idle" file="ANIMS\Gltf\Animations\alternate-idle.glb" fps="24" /> -->
+  <!-- Death effects and legacy particle attributes.
+       Pivot and offset are glTF Y-up model units. Fixed captures the initial
+       socket position. Follow also tracks its rotation, without bone scale.
+       particleSpeed is independent of character speed. 0.5 takes twice as long.
+       particleScale changes droplet size and spread around particleOrigin.
+       particleDelay is in game seconds, once before the first cycle.
+       particleLoop repeats only while the animation state remains active.
+       Without frame cues, particleSync="true" maps one effect cycle to one character cycle.
+       It follows the sampled pose, ignoring particleSpeed, particleLoop and
+       particleDelay. Use loop="true" on the character for continuous effects.
+       Default false keeps independent timing.
+
+       Particle meshes use the same material palette rules as the body.
+       particleShadows and particleLighting override the GLB flags when present.
+       particleOutline defaults to true and uses the global outline settings.
+       False removes the effect from the outline mask. Shadows control casting.
+       For per-system overrides use zero-based export order, for example
+       <Animation state="JFK_HITDEATH" ... particleOutline="false">
+         <ParticleSystem index="0" shadows="false" lighting="true" />
+         <ParticleSystem index="1" outline="true" />
+       </Animation>
+       Omitted properties inherit the parent settings, then the GLB defaults.
+
+       Each Particle child adds a separate GLB. Drop the particle prefix and
+       lowercase the first letter (particleSpeed becomes speed). ParticleSystem
+       overrides go inside the corresponding Particle. Legacy attributes still
+       work alone or alongside children. Model mode preserves baked coordinates
+       without a bone transform. The neck effect includes its own empty frames. -->
+	<!-- REGMALE SMERC_JFK uses the first sample of corpseFile, without gear
+       or effects. For a multi-action file specify corpseClip="Action name".
+       A missing pose leaves the original JA2 corpse in place. -->
+  <Animation state="JFK_HITDEATH" surface="RGMDIE_JFK"
+    playback="normalized" speed="1.5" loop="false"
+    action="Standing - Death - head pop"
+    file="ANIMS\Gltf\Animations\death stand head pop.glb"
+    fps="10" timeline="fit">
+
+    <!-- Frames use the body fps, starting at 1. Two cues fit the whole effect
+         between them. The range takes priority over speed, delay, sync and loop.
+         Optional child fps controls sampling within the range. With only a
+         startFrame, baked particles use their own fps or the child override.
+         timeline="local" keeps independent timing and an inclusive cutoff.
+         timeline="absolute" with sync preserves leading frames in a baked track.
+         Ground hold keeps the final pose. persist carries it onto the corpse. -->
+    <Particle file="ANIMS\Gltf\Effects\head_pop_test.glb" gore="true"
+              startFrame="1" endFrame="10" fps="24" scale="1.5"
+              mode="fixed" bone="DEF-spine.006" origin="0 1.91 0"  offset="0 0.13 0" lighting="false"/>
+    <Particle file="ANIMS\Gltf\Effects\head_pop_blood_squirt.glb" gore="true"
+              startFrame="1" endFrame="48" timeline="absolute" mode="model" sync="true" />
+    <GroundEffect file="ANIMS\Gltf\Effects\head pop blood pool.glb"
+                  startFrame="40" endFrame="58" fps="24" hold="true" persist="true"
+                  opacity="1" scale="1" lighting="false" outline="false" />
+    <Corpse file="ANIMS\Gltf\Animations\corpse head pop.glb" startFrame="49" />
+  </Animation>
+
   <AnimationSet id="rifle-standard">
     <!-- Each stance transition plays its own clip forward once. -->
     <Animation state="KNEEL_DOWN" surface="RGMCROUCHING"

@@ -11,6 +11,9 @@ void RestartGltfFireAnimation(UINT16 slot);
 void NotifyGltfEquipmentChanged(const SOLDIERTYPE* soldier);
 void NotifyGltfShot(UINT16 slot, UINT32 owner);
 
+#ifdef _DEBUG
+const wchar_t* DebugGltfPreview(SOLDIERTYPE* soldier, const wchar_t* name);
+#endif
 void PreloadGltfMovement(const char* source);
 
 // Collect completed jobs and attempt one dispatch before tactical simulation.
@@ -33,3 +36,17 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
                      int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,
                      UINT32 pitch, UINT16 z, bool testZ, bool writeZ, bool obscured,
                      bool measureOnly, SGPRect& bounds, int zStripIndex);
+
+struct TAG_HVOBJECT;
+bool DrawGltfCorpse(UINT32 index, TAG_HVOBJECT* object, UINT16 frame,
+    int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth, UINT32 pitch, UINT16 z,
+    bool testZ, bool writeZ, bool obscured, bool measureOnly, SGPRect& bounds, int zStripIndex);
+
+// Snapshot before TacticalRemoveSoldier can recycle the source slot.
+struct GltfGroundProgress
+{
+    double seconds = 0;
+    bool ended = false;
+};
+GltfGroundProgress CaptureGltfGround(const SOLDIERTYPE& source);
+void GltfCorpseChanged(UINT32 index, bool created, GltfGroundProgress progress = {});

@@ -49,6 +49,7 @@
 #include "LogicalBodyTypes/EnumeratorDB.h"
 #include "Soldier Control.h"
 #include "Overhead.h"
+#include "Rotting Corpses.h"
 #include "Soldier Find.h"
 #include "strategicmap.h"
 #include "Isometric Utils.h"
@@ -437,12 +438,46 @@ struct Asset
 
 enum class Playback { Legacy, Normalized, Independent };
 
+struct ParticleStyle
+{
+    std::optional<bool> shadows, lit, outline;
+};
+
+struct ParticleBinding
+{
+    ParticleStyle particleStyle;
+    std::map<unsigned, ParticleStyle> particleSystems;
+    std::string particleFile, particleBone;
+    XMFLOAT3 particleOrigin{}, particleOffset{};
+    bool particleFollow = false, particleGore = false;
+    double particleDelay = 0, particleSpeed = 1;
+    float particleScale = 1.f;
+    bool particleLoop = false, particleSync = false;
+    unsigned startFrame = 0, endFrame = 0;
+    double effectFps = 0;
+    std::optional<double> fitSeconds;
+    bool absolute = false, hold = false, persist = false;
+
+    bool Timed() const { return startFrame || endFrame || absolute; }
+    double Start(float fps) const { return startFrame ? (startFrame-1) / double(fps) : 0; }
+    bool Active(double pose, float fps) const
+    {
+        return pose >= Start(fps) && (!endFrame || (fitSeconds && hold) || pose < endFrame / double(fps));
+    }
+};
+
 struct Clip
 {
+    std::vector<ParticleBinding> particles;
     std::string path;
     std::string name;
     std::string action;
     std::string flashFile;
+    std::string corpseFile, corpseClip;
+    bool fitRanges = false;
+    unsigned corpseFrame = 0;
+    ParticleBinding ground;
+    float groundOpacity = 1.f;
     unsigned flashStart = 0, flashEnd = 0;
     Playback playback = Playback::Legacy;
     float samplesPerSecond = 0;
@@ -469,6 +504,255 @@ struct Clip
             shiftX[d] = static_cast<int>(std::lround(forward * sine - right * cosine));
             shiftY[d] = static_cast<int>(std::lround((forward * cosine + right * sine) * tilt));
         }
+    }
+};
+
+
+// v1 stores one stream inline. v2 shares the timeline across a systems array.
+// Each stream references a static mesh and contiguous 3x4 affine transforms.
+// The VFS-owned GLB outlives every render job using these views.
+struct ParticleEffect
+{
+    const cgltf_data* asset = nullptr;
+    const ParticleBinding* clip = nullptr;
+    struct Stream
+    {
+        int mesh = -1, view = -1;
+        const unsigned char* records = nullptr;
+        std::vector<size_t> offsets{0};
+        bool shadows = false, lit = true, outline = true;
+
+        void Apply(const ParticleStyle& style)
+        {
+            shadows = style.shadows.value_or(shadows);
+            lit = style.lit.value_or(lit);
+            outline = style.outline.value_or(outline);
+        }
+    };
+    std::vector<Stream> streams;
+    std::vector<bool> occupied;
+    float anchorTime = 0;
+    double duration = 0, rate = 0;
+
+    // A standard glTF weights channel drives one rigid ground mesh.
+    // Keep only the weight samples. Geometry is transient until rasterized.
+    const cgltf_node* morphNode = nullptr;
+    std::vector<float> morphWeights;
+
+    bool ReadMorph(const cgltf_data& data, const ParticleBinding& binding)
+    {
+        if (data.animations_count != 1 || data.animations->channels_count != 1) return false;
+        const auto& channel = data.animations->channels[0];
+        const auto* node = channel.target_node;
+        const auto* sampler = channel.sampler;
+        if (channel.target_path != cgltf_animation_path_type_weights || !node || !node->mesh ||
+            node->skin || !node->mesh->primitives_count || !sampler || !sampler->input || !sampler->output ||
+            (sampler->interpolation != cgltf_interpolation_type_linear &&
+             sampler->interpolation != cgltf_interpolation_type_step)) return false;
+        const size_t targets = node->mesh->primitives->targets_count;
+        const size_t keys = sampler->input->count;
+        if (!targets || targets > 256 || !keys || keys > 65536 ||
+            sampler->input->type != cgltf_type_scalar || sampler->output->type != cgltf_type_scalar ||
+            sampler->output->count != keys * targets) return false;
+        for (size_t i = 0; i < node->mesh->primitives_count; ++i)
+            if (node->mesh->primitives[i].targets_count != targets) return false;
+        std::vector<float> times(keys), values(keys * targets);
+        if (cgltf_accessor_unpack_floats(sampler->input, times.data(), keys) != keys ||
+            cgltf_accessor_unpack_floats(sampler->output, values.data(), values.size()) != values.size()) return false;
+        for (size_t i = 0; i < keys; ++i)
+            if (!std::isfinite(times[i]) || times[i] < 0 || (i && times[i] <= times[i-1])) return false;
+        for (float v : values) if (!std::isfinite(v)) return false;
+
+        duration = binding.fitSeconds.value_or(times.back());
+        if (duration > 600) return false;
+        rate = binding.effectFps ? binding.effectFps : 24;
+        const size_t frames = static_cast<size_t>(std::ceil(duration * rate)) + 1;
+        occupied.assign(frames, true);
+        morphWeights.resize(frames * targets);
+        size_t a = 0;
+        for (size_t f = 0; f < frames; ++f)
+        {
+            const float t = f + 1 == frames ? times.back() : static_cast<float>((f / rate) / duration * times.back());
+            while (a + 1 < keys && times[a+1] <= t) ++a;
+            const size_t b = a + 1 < keys ? a + 1 : a;
+            const float blend = b != a && t > times[a] && sampler->interpolation == cgltf_interpolation_type_linear
+                ? (t - times[a]) / (times[b] - times[a]) : 0.f;
+            for (size_t k = 0; k < targets; ++k)
+                morphWeights[f*targets+k] = values[a*targets+k]*(1-blend) + values[b*targets+k]*blend;
+        }
+        asset = &data;
+        clip = &binding;
+        morphNode = node;
+        return true;
+    }
+
+    bool Read(const cgltf_data& data, const ParticleBinding& binding, float first)
+    {
+        if (!data.meshes_count || data.nodes_count != data.meshes_count || data.animations_count)
+            return false;
+        std::vector<bool> prototypes(data.meshes_count);
+        for (size_t i = 0; i < data.nodes_count; ++i)
+        {
+            const auto& node = data.nodes[i];
+            if (!node.mesh || node.skin || prototypes[node.mesh - data.meshes]) return false;
+            prototypes[node.mesh - data.meshes] = true;
+        }
+        const char* json = nullptr;
+        for (size_t i = 0; i < data.data_extensions_count; ++i)
+            if (!std::strcmp(data.data_extensions[i].name, "JA2_particle_animation"))
+                json = data.data_extensions[i].data;
+        if (!json) return false;
+        jsmn_parser parser;
+        jsmn_init(&parser);
+        const size_t length = std::strlen(json);
+        const int n = jsmn_parse(&parser, json, length, nullptr, 0);
+        if (n <= 0 || n > 65536) return false;
+        std::vector<jsmntok_t> tokens(n);
+        jsmn_init(&parser);
+        if (jsmn_parse(&parser, json, length, tokens.data(), n) != n || tokens[0].type != JSMN_OBJECT)
+            return false;
+        const auto text = [&](int i) { return std::string(json + tokens[i].start, tokens[i].end - tokens[i].start); };
+        const auto number = [&](int i, auto& value) {
+            std::istringstream input(text(i));
+            return tokens[i].type == JSMN_PRIMITIVE && (input >> value) && input.eof();
+        };
+        int version = -1, step = 0;
+        std::optional<int> begin, last;
+        double fps = 0;
+        // Parse stream fields identically for inline and array storage.
+        const auto readField = [&](Stream& stream, const std::string& field, int& i) {
+            if (i >= n) return false;
+            const int v = i++;
+            if (field == "counts")
+            {
+                auto& offsets = stream.offsets;
+                if (tokens[v].type != JSMN_ARRAY || tokens[v].size > n-i || offsets.size() != 1) return false;
+                for (int k = 0; k < tokens[v].size; ++k)
+                {
+                    int count;
+                    if (!number(i++, count) || count < 0 || count > 65536 ||
+                        offsets.back() > (std::numeric_limits<size_t>::max)() / 48 - count) return false;
+                    offsets.push_back(offsets.back() + count);
+                }
+            }
+            else if (field == "castShadows" || field == "receiveLighting")
+            {
+                if (tokens[v].type != JSMN_PRIMITIVE || (text(v) != "true" && text(v) != "false")) return false;
+                (field == "castShadows" ? stream.shadows : stream.lit) = text(v) == "true";
+            }
+            else if (field == "mesh") return number(v, stream.mesh);
+            else if (field == "bufferView") return number(v, stream.view);
+            else return false;
+            return true;
+        };
+        Stream legacy;
+        bool inlineFields = false;
+        for (int i = 1; i < n;)
+        {
+            if (tokens[i].type != JSMN_STRING || i+1 >= n) return false;
+            const auto field = text(i++);
+            if (field == "systems")
+            {
+                if (!streams.empty() || tokens[i].type != JSMN_ARRAY || !tokens[i].size) return false;
+                const int num = tokens[i++].size;
+                for (int k = 0; k < num; ++k)
+                {
+                    if (i >= n || tokens[i].type != JSMN_OBJECT) return false;
+                    const int end = tokens[i++].end;
+                    auto& stream = streams.emplace_back();
+                    while (i < n && tokens[i].start < end)
+                    {
+                        if (tokens[i].type != JSMN_STRING) return false;
+                        const auto name = text(i++);
+                        if (!readField(stream, name, i)) return false;
+                    }
+                }
+            }
+            else if (field == "fps") { if (!number(i++, fps)) return false; }
+            else if (field == "firstFrame" || field == "lastFrame" || field == "version" || field == "frameStep")
+            {
+                int value;
+                if (!number(i++, value)) return false;
+                if (field == "version") version = value;
+                else if (field == "frameStep") step = value;
+                else if (field == "firstFrame") begin = value;
+                else last = value;
+            }
+            else
+            {
+                inlineFields = true;
+                if (!readField(legacy, field, i)) return false;
+            }
+        }
+        if (version == 1 && streams.empty() && data.meshes_count == 1)
+            streams.push_back(std::move(legacy));
+        else if (version != 2 || inlineFields || streams.empty()) return false;
+        if (!begin || !last || *last < *begin || !(fps > 0 && fps <= 10000) || step <= 0) return false;
+        const auto samples = (int64_t(*last) - *begin) / step + 1;
+        if (samples > n) return false;
+        occupied.assign(size_t(samples), false);
+        for (auto& stream : streams)
+        {
+            if (stream.mesh < 0 || size_t(stream.mesh) >= data.meshes_count ||
+                stream.view < 0 || size_t(stream.view) >= data.buffer_views_count ||
+                stream.offsets.size() != size_t(samples)+1) return false;
+            const auto& buffer = data.buffer_views[stream.view];
+            if (!buffer.buffer || !buffer.buffer->data || buffer.stride || buffer.size != stream.offsets.back()*48 ||
+                buffer.offset > buffer.buffer->size || buffer.size > buffer.buffer->size - buffer.offset) return false;
+            stream.records = static_cast<const unsigned char*>(buffer.buffer->data) + buffer.offset;
+            for (size_t f = 0; f < occupied.size(); ++f)
+                if (stream.offsets[f+1] != stream.offsets[f]) occupied[f] = true;
+        }
+        for (size_t i = 0; i < streams.size(); ++i)
+        {
+            streams[i].Apply(binding.particleStyle);
+            const auto overrides = binding.particleSystems.find(static_cast<unsigned>(i));
+            if (overrides != binding.particleSystems.end()) streams[i].Apply(overrides->second);
+        }
+        anchorTime = first;
+        const double playbackFps = binding.effectFps && !binding.fitSeconds ? binding.effectFps : fps;
+        duration = (double(*last) - *begin + 1) / playbackFps;
+        rate = playbackFps / step;
+        clip = &binding;
+        asset = &data;
+        return std::isfinite(duration) && duration > 0;
+    }
+
+    // Elapsed game seconds, independent of the skeletal speed and loop.
+    // The delay applies only once. The last sample may be a partial step.
+    size_t Sample(double seconds, double* wait = nullptr) const
+    {
+        if (wait) *wait = std::numeric_limits<double>::infinity();
+        // A fitted range pins both endpoints. FPS quantizes intermediate poses
+        // in action seconds without moving the finish or changing the body clock.
+        if (clip->fitSeconds)
+        {
+            if (seconds < 0) return 0;
+            const double span = *clip->fitSeconds;
+            if (seconds >= span) return occupied.back() ? occupied.size() : 0;
+            // Morph weights were interpolated directly at the fitted rate.
+            if (morphNode) return (std::min)(occupied.size(), size_t(seconds * rate + 1e-9) + 1);
+            if (clip->effectFps) seconds = std::floor(seconds * clip->effectFps) / clip->effectFps;
+            const auto i = size_t(std::round((seconds / span) * (occupied.size()-1)));
+            return occupied[i] ? i+1 : 0;
+        }
+        const double elapsed = seconds - clip->particleDelay;
+        if (elapsed < 0)
+        {
+            if (wait) *wait = -elapsed;
+            return 0;
+        }
+        double phase = elapsed * clip->particleSpeed;
+        if (duration <= 0) return occupied.back() ? occupied.size() : 0;
+        if (clip->particleLoop) phase = std::fmod(phase, duration);
+        if (duration - phase <= 1e-10)
+        {
+            if (!clip->particleLoop) return clip->hold && occupied.back() ? occupied.size() : 0;
+            phase = 0;
+        }
+        const auto i = size_t(phase * rate + 1e-9);
+        if (wait) *wait = ((std::min)(duration, (i+1) / rate) - phase) / clip->particleSpeed;
+        return i < occupied.size() && occupied[i] ? i+1 : 0;
     }
 };
 
@@ -526,12 +810,99 @@ float SampleTime(const Clip& clip, ClipRange range, unsigned frame, unsigned cou
     return IndependentSample(start, sample, clip.samplesPerSecond);
 }
 
+// Drive the entire effect from the sampled pose, so identical poses always
+// reuse the same particle sample in preload, prediction and visible draws.
+size_t SyncedParticle(const ParticleEffect& effect, const Clip& clip, ClipRange range, unsigned count, float time)
+{
+    const double start = clip.startTime.value_or(range.first);
+    double span = double(range.last) - start;
+    if (clip.playback == Playback::Legacy)
+    {
+        const unsigned steps = count && !clip.loop ? count - 1 : count;
+        span = steps / double(clip.samplesPerSecond);
+    }
+    const double phase = span > 0 ? std::clamp((double(time) - start) / span, 0.0, 1.0) : 0.0;
+    // Snap float noise at sample boundaries. A non-looping final pose holds
+    // the last sample, including an empty one. Frame steps can end mid-step.
+    const auto index = (std::min)(effect.occupied.size() - 1,
+        size_t(phase * effect.duration * effect.rate + 1e-5));
+    return effect.occupied[index] ? index + 1 : 0;
+}
+
+// XML frames are one-based relative to the selected action. Snap only float noise.
+double TimelinePose(const Clip& clip, ClipRange range, float time)
+{
+    return (std::max)(0.0, double(time) - clip.startTime.value_or(range.first)) + 1e-6;
+}
+
+// Independent tracks start when the pose crosses their cue, even when normalized
+// playback skips a frame. Keep these clocks per soldier, never on a shared GLB.
+struct TrackClock
+{
+    std::optional<double> started;
+    double Seconds(const ParticleBinding& track, double pose, float fps, double now)
+    {
+        const double start = track.Start(fps);
+        if (!started) started = start ? now : 0;
+        return track.particleSync ? pose - (track.absolute ? 0 : start)
+            : now - *started + (track.absolute ? start : 0);
+    }
+};
+
+// All layers share a character pose but each GLB has its own sample clock.
+using ParticleSamples = std::vector<size_t>;
+struct ParticleGroup
+{
+    std::vector<ParticleEffect> layers;
+    bool independent = false;
+
+    void Sample(ParticleSamples& result, const Clip& clip, ClipRange range,
+                unsigned count, float time, double seconds, std::vector<TrackClock>* clocks = nullptr) const
+    {
+        if (clocks && independent) clocks->resize(layers.size());
+        const double pose = TimelinePose(clip, range, time);
+        result.resize(layers.size());
+        for (size_t i = 0; i < layers.size(); ++i)
+        {
+            const auto& fx = layers[i];
+            const auto& track = *fx.clip;
+            if (track.Timed())
+            {
+                if (!track.Active(pose, clip.samplesPerSecond)) { result[i] = 0; continue; }
+                TrackClock estimate;
+                auto& clock = clocks && !track.particleSync ? (*clocks)[i] : estimate;
+                result[i] = fx.Sample(clock.Seconds(track, pose, clip.samplesPerSecond, seconds));
+                continue;
+            }
+            result[i] = fx.clip->particleSync ? SyncedParticle(fx, clip, range, count, time) : fx.Sample(seconds);
+        }
+    }
+};
+
 struct PlaybackClock
 {
     const Clip* active = nullptr;
     UINT32 owner = 0;
     UINT32 previous = 0;
     UINT32 elapsed = 0;
+
+    std::vector<TrackClock> tracks;
+    TrackClock ground;
+    std::optional<double> poolSeconds;
+    double lastPose = 0;
+
+    void AdvanceTimeline(const Clip& clip, double pose)
+    {
+        if (pose < lastPose && clip.loop)
+        {
+            tracks.clear();
+            ground = {};
+        }
+        lastPose = pose;
+        poolSeconds.reset();
+        if (clip.ground.Timed() && clip.ground.Active(pose, clip.samplesPerSecond))
+            poolSeconds = ground.Seconds(clip.ground, pose, clip.samplesPerSecond, elapsed * 0.001);
+    }
 
     unsigned previousFrame = 0;
     unsigned previousCount = 0;
@@ -587,6 +958,10 @@ struct PlaybackClock
         shotPending = false;
         if (startShot || clip != active || owner != id || now < previous)
         {
+            tracks.clear();
+            ground = {};
+            poolSeconds.reset();
+            lastPose = 0;
             shotActive = startShot;
             elapsed = 0;
             previousCount = 0;
@@ -600,6 +975,8 @@ struct PlaybackClock
         return elapsed;
     }
 };
+
+static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
 
 using ClipMap = std::unordered_map<UINT32, Clip>;
 
@@ -644,6 +1021,107 @@ using AnimationSets = std::unordered_map<std::string, AnimationSet>;
 // NO_PROFILE and item zero are wildcards in override keys.
 using AnimationOverrides = std::map<std::pair<unsigned, unsigned>, std::string>;
 
+// System indices follow the order in the exported GLB, starting at zero.
+bool ReadParticleStyle(ParticleStyle& style, const XML_Char** attributes, bool child)
+{
+    const auto flag = [](const char* value, std::optional<bool>& option) {
+        if (!*value) return true;
+        if (std::strcmp(value, "true") && std::strcmp(value, "false")) return false;
+        option = !std::strcmp(value, "true");
+        return true;
+    };
+    return flag(XmlAttribute(attributes, child ? "shadows" : "particleShadows"), style.shadows) &&
+           flag(XmlAttribute(attributes, child ? "lighting" : "particleLighting"), style.lit) &&
+           flag(XmlAttribute(attributes, child ? "outline" : "particleOutline"), style.outline);
+}
+
+bool TimelineFrame(const char* text, unsigned& frame)
+{
+    if (!*text) return true;
+    std::istringstream input(text);
+    return *text >= '0' && *text <= '9' && (input >> frame) && frame && (input >> std::ws).eof();
+}
+
+bool ReadParticle(ParticleBinding& clip, const XML_Char** attributes, bool child, const Clip* parent = nullptr)
+{
+    const auto attribute = [&](const char* key) {
+        if (!child) return XmlAttribute(attributes, key);
+        std::string shortName(key + 8); // particleFile -> file
+        shortName[0] += 'a' - 'A';
+        return XmlAttribute(attributes, shortName.c_str());
+    };
+    const auto readNumber = [](const char* value, auto& result) {
+        std::istringstream input(value);
+        return (input >> result) && std::isfinite(result) && (input >> std::ws).eof();
+    };
+    clip.particleFile = attribute("particleFile");
+    if (!clip.particleFile.empty())
+    {
+        ParticleStyle style;
+        if (ReadParticleStyle(style, attributes, child)) clip.particleStyle = style;
+        clip.particleBone = attribute("particleBone");
+        const auto follow = attribute("particleMode");
+        clip.particleFollow = std::strcmp(follow, "follow") == 0;
+        if (!std::strcmp(follow, "model")) clip.particleBone.clear();
+        else if ((*follow && !clip.particleFollow && std::strcmp(follow, "fixed")) ||
+            (clip.particleFollow && clip.particleBone.empty())) return false;
+        const auto vector = [&](const char* name, XMFLOAT3& point) {
+            if (!*attribute(name)) return true;
+            std::istringstream input(attribute(name));
+            return (input >> point.x >> point.y >> point.z) && (input >> std::ws).eof() &&
+                std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
+        };
+        if (!vector("particleOrigin", clip.particleOrigin) || !vector("particleOffset", clip.particleOffset)) return false;
+        if (!TimelineFrame(attribute("particleStartFrame"), clip.startFrame) ||
+            !TimelineFrame(attribute("particleEndFrame"), clip.endFrame) ||
+            (clip.endFrame && clip.endFrame < clip.startFrame)) return false;
+        const auto timeline = attribute("particleTimeline");
+        clip.absolute = !std::strcmp(timeline, "absolute");
+        const bool fit = !std::strcmp(timeline, "fit") ||
+            (!*timeline && parent && parent->fitRanges && clip.startFrame && clip.endFrame);
+        if (*timeline && !fit && !clip.absolute && std::strcmp(timeline, "local")) return false;
+        if (fit)
+        {
+            if (!parent || !clip.startFrame || !clip.endFrame) return false;
+            clip.fitSeconds = (clip.endFrame - clip.startFrame) / double(parent->samplesPerSecond);
+        }
+        if (*attribute("particleFps") && (!readNumber(attribute("particleFps"), clip.effectFps) ||
+            clip.effectFps <= 0 || clip.effectFps > 240)) return false;
+        const auto flag = [](const char* value, bool& result) {
+            if (!*value) return true;
+            result = !std::strcmp(value, "true");
+            return result || !std::strcmp(value, "false");
+        };
+        if (!flag(attribute("particleHold"), clip.hold) || !flag(attribute("particlePersist"), clip.persist))
+            return false;
+        if (*attribute("particleDelay") && (!readNumber(attribute("particleDelay"), clip.particleDelay) ||
+            clip.particleDelay < 0)) return false;
+        if (*attribute("particleSpeed") && (!readNumber(attribute("particleSpeed"), clip.particleSpeed) ||
+            clip.particleSpeed <= 0 || clip.particleSpeed > (std::numeric_limits<float>::max)())) return false;
+        if (*attribute("particleScale") && (!readNumber(attribute("particleScale"), clip.particleScale) ||
+            clip.particleScale <= 0)) return false;
+        if (const char* sync = attribute("particleSync"); *sync)
+        {
+            clip.particleSync = std::strcmp(sync, "true") == 0;
+            if (!clip.particleSync && std::strcmp(sync, "false")) return false;
+        }
+        if (const char* loop = attribute("particleLoop"); *loop)
+        {
+            clip.particleLoop = std::strcmp(loop, "true") == 0;
+            if (!clip.particleLoop && std::strcmp(loop, "false")) return false;
+        }
+    }
+    if (clip.fitSeconds)
+    {
+        clip.particleSync = true;
+        clip.particleLoop = false;
+        clip.particleDelay = 0;
+        clip.particleSpeed = 1;
+    }
+    clip.particleGore = std::strcmp(attribute("particleGore"), "true") == 0;
+    return !clip.particleFile.empty();
+}
+
 struct AnimationXml
 {
     ClipMap clips;
@@ -651,6 +1129,9 @@ struct AnimationXml
     AnimationSets sets;
     AnimationOverrides overrides;
     AnimationSet* current = nullptr;
+    Clip* currentClip = nullptr;
+    bool inParticle = false;
+    bool legacyParticle = false;
     unsigned depth = 0;
     bool validRoot = false;
 
@@ -687,6 +1168,61 @@ struct AnimationXml
             }
             return;
         }
+        const unsigned childDepth = table.current ? 4u : 3u;
+        if (table.currentClip && table.depth == childDepth && !std::strcmp(name, "Corpse"))
+        {
+            const char* file = XmlAttribute(attributes, "file");
+            unsigned frame = 0;
+            if (!*file || !TimelineFrame(XmlAttribute(attributes, "startFrame"), frame)) return;
+            table.currentClip->corpseFile = file;
+            table.currentClip->corpseClip = XmlAttribute(attributes, "clip");
+            table.currentClip->corpseFrame = frame;
+            return;
+        }
+        if (table.currentClip && table.depth == childDepth && !std::strcmp(name, "GroundEffect"))
+        {
+            ParticleBinding ground;
+            ground.hold = ground.persist = true;
+            ground.particleStyle.lit = false;
+            ground.particleStyle.outline = false;
+            if (!ReadParticle(ground, attributes, true, table.currentClip)) return;
+            ground.particleBone.clear();
+            if (!ground.Timed())
+            {
+                ground.particleLoop = ground.particleSync = false;
+                ground.hold = ground.persist = true;
+            }
+            ground.particleStyle.shadows = false;
+            float opacity = 1.f;
+            if (const auto* value = XmlAttribute(attributes, "opacity"); *value)
+            {
+                std::istringstream input(value);
+                if (!(input >> opacity) || !(input >> std::ws).eof() || !(opacity >= 0 && opacity <= 1)) return;
+            }
+            table.currentClip->groundOpacity = opacity;
+            table.currentClip->ground = std::move(ground);
+            return;
+        }
+        if (table.currentClip && table.depth == childDepth && !std::strcmp(name, "Particle"))
+        {
+            ParticleBinding layer;
+            table.inParticle = ReadParticle(layer, attributes, true, table.currentClip);
+            if (table.inParticle) table.currentClip->particles.push_back(std::move(layer));
+            return;
+        }
+        if (table.currentClip && !std::strcmp(name, "ParticleSystem") &&
+            ((table.depth == childDepth && table.legacyParticle) ||
+             (table.depth == childDepth+1 && table.inParticle)))
+        {
+            auto& layers = table.currentClip->particles;
+            auto& layer = table.inParticle ? layers.back() : layers.front();
+            unsigned index;
+            std::istringstream input(XmlAttribute(attributes, "index"));
+            ParticleStyle style;
+            if ((input >> index) && (input >> std::ws).eof() && ReadParticleStyle(style, attributes, true))
+                layer.particleSystems[index] = style;
+            return;
+        }
         if (table.depth != (table.current ? 3u : 2u) || std::strcmp(name, "Animation") != 0)
             return;
 
@@ -703,6 +1239,9 @@ struct AnimationXml
         clip.path = attribute("file");
         clip.name = attribute("clip");
         clip.action = attribute("action");
+        clip.fitRanges = !std::strcmp(attribute("timeline"), "fit");
+        clip.corpseFile = attribute("corpseFile");
+        clip.corpseClip = attribute("corpseClip");
         const char* surfaceName = attribute("surface");
         if (*surfaceName)
         {
@@ -770,16 +1309,24 @@ struct AnimationXml
             const auto* text = attribute(axis);
             return *text && readNumber(text, value) && std::abs(value) <= imageOrigin ? value : 0.f;
         };
+
+        if (*attribute("particleFile") && !ReadParticle(clip.particles.emplace_back(), attributes, false, &clip))
+            return;
         clip.forward = readOffset("forward");
         clip.right = readOffset("right");
         clip.ProjectOffsets(table.yaw, table.directionStep, table.elevation);
         auto& mappings = table.current ? table.current->clips : table.clips;
-        mappings[ClipKey(state, clip.surface)] = std::move(clip);
+        auto& stored = mappings[ClipKey(state, clip.surface)];
+        stored = std::move(clip);
+        table.currentClip = &stored;
+        table.legacyParticle = !stored.particles.empty();
     }
 
     static void XMLCALL End(void* data, const XML_Char*)
     {
         auto& table = *static_cast<AnimationXml*>(data);
+        if (table.depth == (table.current ? 4u : 3u)) table.inParticle = false;
+        if (table.depth == (table.current ? 3u : 2u)) table.currentClip = nullptr;
         if (table.depth == 2)
             table.current = nullptr;
         --table.depth;
@@ -1848,7 +2395,7 @@ struct SettingsWatch
 struct ModelCache
 {
     std::unordered_map<std::string, std::string> materialTextures;
-    bool sectorPending = false;
+    bool sectorPending = false, corpseRedrawPending = false;
     unsigned assetRevision = 0;
 
 private:
@@ -2800,6 +3347,8 @@ const cgltf_node* FindNode(const PoseNodes& named, const char* name)
 struct Pixel
 {
     float depth;
+    // Bit 16 suppresses outline only until the final sprite is packed.
+    static constexpr UINT32 noOutline = 0x10000u;
     // Recolorable body pixels use bits 17..19 for the palette slot (1..4),
     // 20..21 for outline coverage and 22..30 for light in units of 1/64.
     // The low word retains the authored tint if the merc has no palette.
@@ -2908,10 +3457,15 @@ struct SpriteKey
     const HandModels* handDefaults = nullptr;
     bool base = false;
     bool needsAnchor = false;
+    const ParticleGroup* effect = nullptr;
+
+    ParticleSamples particle;
+
+    ClipRange Range(Config& config) const { return config.Range(*animation); }
 
     SpriteKey Base() const
     {
-        return {model, animation, direction, time, {}, handDefaults, true, needsAnchor};
+        return {model, animation, direction, time, {}, handDefaults, true, needsAnchor, effect, particle};
     }
 
     bool operator==(const SpriteKey& other) const
@@ -2921,12 +3475,12 @@ struct SpriteKey
 
     bool SamePose(const SpriteKey& other) const
     {
-        return time == other.time && SameAppearance(other);
+        return time == other.time && particle == other.particle && SameAppearance(other);
     }
 
     bool SameAppearance(const SpriteKey& other) const
     {
-        return needsAnchor == other.needsAnchor && base == other.base && model == other.model && animation == other.animation &&
+        return effect == other.effect && needsAnchor == other.needsAnchor && base == other.base && model == other.model && animation == other.animation &&
                handDefaults == other.handDefaults && equipment == other.equipment;
     }
 };
@@ -2939,6 +3493,7 @@ struct SpriteHash
         const auto mix = [&hash](auto value) {
             hash ^= std::hash<decltype(value)>{}(value) + 0x9e3779b9u + (hash << 6) + (hash >> 2);
         };
+        if (key.effect) { mix(key.effect); for (auto sample : key.particle) mix(sample); }
         mix(key.needsAnchor);
         mix(key.base);
         mix(key.handDefaults);
@@ -3090,15 +3645,17 @@ struct RenderedSprite
     size_t SavedBytes() const { return body.SavedBytes() + shadow.SavedBytes(); }
     CroppedLayer<UINT32> body;
     CroppedLayer<UINT8> shadow;
+    std::shared_ptr<const CroppedLayer<UINT32>> ground;
 
     RenderedSprite() = default;
     RenderedSprite(const Image& image, const ShadowMask& mask)
-        : body(image, [](const Pixel& p) { return std::isfinite(p.depth) ? p.color : transparent; }),
+        : body(image, [](const Pixel& p) { return std::isfinite(p.depth) ? (p.color & ~Pixel::noOutline) : transparent; }),
           shadow(mask, [](UINT8 value) { return value; }) {}
 
     size_t Bytes() const
     {
-        return body.pixels.capacity() * sizeof(UINT32) + shadow.pixels.capacity();
+        return body.pixels.capacity() * sizeof(UINT32) + shadow.pixels.capacity() +
+            (ground ? sizeof(*ground) + ground->pixels.capacity()*sizeof(UINT32) : 0);
     }
 };
 
@@ -3128,6 +3685,8 @@ class SpriteCache
                 return std::less<const cgltf_data*>{}(a->model, b->model);
             if (a->direction != b->direction)
                 return a->direction < b->direction;
+            if (a->effect != b->effect)
+                return std::less<const ParticleGroup*>{}(a->effect, b->effect);
             if (a->needsAnchor != b->needsAnchor)
                 return a->needsAnchor < b->needsAnchor;
             if (a->handDefaults != b->handDefaults)
@@ -3135,7 +3694,8 @@ class SpriteCache
             if (a->equipment != b->equipment)
                 return std::lexicographical_compare(a->equipment.begin(), a->equipment.end(),
                     b->equipment.begin(), b->equipment.end(), std::less<const Gear*>{});
-            return a->time < b->time;
+            if (a->time != b->time) return a->time < b->time;
+            return a->particle < b->particle;
         }
     };
     using Timeline = std::set<const SpriteKey*, PoseOrder>;
@@ -3518,7 +4078,7 @@ void ApplyOutline(Image& image, int width, const std::array<UINT8, 256>& fullRam
         {
             const auto& pixel = image.pixels[(image.top + y) * imageSize + image.left + x];
             const int index = (y + 1) * stride + x + 1;
-            if (std::isfinite(pixel.depth))
+            if (std::isfinite(pixel.depth) && !(pixel.color & Pixel::noOutline))
                 distance[index] = 1 + (std::min)(distance[index - 1], distance[index - stride]);
         }
 
@@ -3683,7 +4243,7 @@ struct TriangleLight
 
 void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                     const XMFLOAT3& c, UINT16 color, const Rgb* colors, const size_t* indices,
-                    const TriangleTexture* texture, const TriangleLight* lighting, bool equipment, unsigned slot)
+                    const TriangleTexture* texture, const TriangleLight* lighting, bool equipment, unsigned slot, bool outline)
 {
     VisitTrianglePixels(a, b, c, [&](int x, int y, float wa, float wb, float wc) {
             const float z = a.z * wa + b.z * wb + c.z * wc;
@@ -3693,6 +4253,7 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
             UINT32 shaded = color;
             if (slot)
             {
+                if (texture && !texture->Covers(texture->Sample(wa, wb, wc), wa, wb, wc)) return;
                 const float light = lighting ? lighting->Sample(wa, wb, wc).y : 1.f;
                 const auto level = static_cast<UINT32>(std::lround(std::clamp(light * 64.f, 0.f, 511.f)));
                 shaded |= (slot << 17) | (level << 22);
@@ -3719,7 +4280,7 @@ void RasterTriangle(Image& image, const XMFLOAT3& a, const XMFLOAT3& b,
                 }
                 shaded = PackColor(interpolated);
             }
-            pixel = {z, shaded, equipment};
+            pixel = {z, outline ? shaded : shaded | Pixel::noOutline, equipment};
             image.left = (std::min)(image.left, x);
             image.top = (std::min)(image.top, y);
             image.right = (std::max)(image.right, x + 1);
@@ -3859,6 +4420,7 @@ struct PosedPart
     UINT16 color = 0;
     unsigned slot = 0;
     bool equipment = false;
+    bool castShadow = true, outline = true;
 };
 
 struct PosedMesh
@@ -4120,7 +4682,8 @@ struct SharedPreparation
 template<class Sources>
 bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* meshNodes,
                  const PoseNodes* bodyJoints, const XMMATRIX* socket,
-                 Sources& config, bool body, bool forceRigid = false, const cgltf_node* bindPose = nullptr)
+                 Sources& config, bool body, bool forceRigid = false, const cgltf_node* bindPose = nullptr,
+                 const cgltf_node* morphNode = nullptr, const float* morphWeights = nullptr)
 {
     bool hasMesh = false;
     // Body parts often share the same skin. Resolve each weighted joint once per pose.
@@ -4130,6 +4693,7 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
     for (size_t meshIndex = 0; meshIndex < asset.nodes_count; ++meshIndex)
     {
         const auto& node = meshNodes[meshIndex];
+        if (morphNode && morphNode != &node) continue;
         if (!node.mesh)
             continue;
         const bool skinned = node.skin && !forceRigid;
@@ -4173,7 +4737,7 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
             if (primitive.type == cgltf_primitive_type_points)
                 continue;
             if (primitive.type != cgltf_primitive_type_triangles || !positions ||
-                (skinned && (!jointIndices || !weights)) || primitive.targets_count ||
+                (skinned && (!jointIndices || !weights)) || (primitive.targets_count && !morphWeights) ||
                 positions->count > 65536)
                 return false;
             auto& part = frame.parts.emplace_back();
@@ -4184,6 +4748,26 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
             const auto* normals = config.lights.empty() ? nullptr : Attribute(primitive, cgltf_attribute_type_normal);
             if (normals)
                 part.normals.resize(vertices.size());
+            // glTF deltas are in mesh space. Unpack sparse accessors before blending.
+            std::vector<float> dp, dn, delta;
+            for (size_t k = 0; k < primitive.targets_count; ++k)
+            {
+                if (!morphWeights[k]) continue;
+                const auto& target = primitive.targets[k];
+                for (size_t j = 0; j < target.attributes_count; ++j)
+                {
+                    const auto& attr = target.attributes[j];
+                    const bool pos = attr.type == cgltf_attribute_type_position;
+                    if (!pos && (!normals || attr.type != cgltf_attribute_type_normal)) continue;
+                    if (!attr.data || attr.data->type != cgltf_type_vec3 || attr.data->count != vertices.size())
+                        return false;
+                    delta.resize(vertices.size()*3);
+                    if (cgltf_accessor_unpack_floats(attr.data, delta.data(), delta.size()) != delta.size()) return false;
+                    auto& sum = pos ? dp : dn;
+                    sum.resize(delta.size());
+                    for (size_t n = 0; n < delta.size(); ++n) sum[n] += morphWeights[k]*delta[n];
+                }
+            }
             // Decode once per primitive. Store compact joint indices into the
             // body skeleton, including for independently exported equipment.
             std::vector<int> remap;
@@ -4198,6 +4782,7 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
                 cgltf_uint joint[4];
                 if (!cgltf_accessor_read_float(positions, v, position, 3))
                     return false;
+                if (!dp.empty()) for (int c = 0; c < 3; ++c) position[c] += dp[3*v+c];
                 const auto point = XMVectorSet(position[0], position[1], position[2], 1.f);
                 auto result = skinned ? XMVectorZero() : XMVector3TransformCoord(point, rigidTransform);
                 XMVECTOR normal = XMVectorZero();
@@ -4208,6 +4793,7 @@ bool PrepareMesh(PosedMesh& frame, const cgltf_data& asset, const cgltf_node* me
                     if (!cgltf_accessor_read_float(normals, v, &sourceNormal.x, 3))
                         return false;
                     normal = XMLoadFloat3(&sourceNormal);
+                    if (!dn.empty()) normal = XMVectorAdd(normal, XMVectorSet(dn[3*v], dn[3*v+1], dn[3*v+2], 0));
                     if (!skinned)
                         skinnedNormal = XMVector3TransformNormal(normal, rigidNormal);
                 }
@@ -4431,11 +5017,14 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
             const float z = p.z*sunView._33 + p.y*sunView._23 + p.x*sunView._13;
             if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
                 return false;
-            if (x < origin.x) origin.x = x;
-            if (y < origin.y) origin.y = y;
-            if (z < origin.z) origin.z = z;
-            if (x > maxX) maxX = x;
-            if (y > maxY) maxY = y;
+            if (part.castShadow)
+            {
+                if (x < origin.x) origin.x = x;
+                if (y < origin.y) origin.y = y;
+                if (z < origin.z) origin.z = z;
+                if (x > maxX) maxX = x;
+                if (y > maxY) maxY = y;
+            }
             out->x = x;
             out->y = y;
             out->z = z;
@@ -4460,6 +5049,7 @@ bool BuildSunDepth(SunDepth& map, const PosedFrame& frame, FXMVECTOR towardSun, 
     for (const auto* posedPart : frame.parts)
     {
         const auto& part = *posedPart;
+        if (!part.castShadow) { points += part.positions.size(); continue; }
         const bool masked = part.texture && part.alphaCutoff > 0;
         auto texture = masked ? MapTexture(part) : TriangleTexture{};
         if (masked && !texture.image) return false;
@@ -4508,7 +5098,7 @@ void GradeSprite(Image& image, const RenderSettings& config)
             if (!settings.grade)
                 continue;
             if (!(pixel.color >> 17))
-                pixel.color = GradeColor(static_cast<UINT16>(pixel.color), settings);
+                pixel.color = (pixel.color & Pixel::noOutline) | GradeColor(static_cast<UINT16>(pixel.color), settings);
         }
 }
 
@@ -4622,8 +5212,8 @@ bool DrawFacing(Image& image, ShadowMask* shadow, const PosedFrame& frame,
             const TriangleLight light{settings, sunDepth, projected, contributions, triangle};
             RasterTriangle(image, vertices[triangle[0]], vertices[triangle[1]], vertices[triangle[2]],
                            part.color, colors, triangle,
-                           texture ? &mapped : nullptr, contributions ? &light : nullptr, equipment, part.slot);
-            if (projectShadow)
+                           texture ? &mapped : nullptr, contributions ? &light : nullptr, equipment, part.slot, part.outline);
+            if (projectShadow && part.castShadow)
                 RasterShadow(*shadow, shadowVertices[triangle[0]], shadowVertices[triangle[1]],
                              shadowVertices[triangle[2]], texture ? &mapped : nullptr);
         }
@@ -4804,6 +5394,128 @@ FlashAnchor WeaponAnchor(const MuzzleTip* tip, const BodyBindings& bindings, con
     return anchor;
 }
 
+
+// The exporter writes Blender world space converted to glTF Y-up. Rebase
+// around the authored pivot before applying either a frozen or live socket.
+template<class Sources>
+bool AppendParticles(Sources& config, PosedFrame& frame, const SpriteKey& key,
+                     const ParticleEffect& fx, size_t& remaining, size_t sampleIndex, const PoseNodes& named, SharedPreparation& shared,
+                     PoseProfile::Sample& profile)
+{
+    const auto& clip = *fx.clip;
+    XMMATRIX placement = XMMatrixTranslation(-clip.particleOrigin.x, -clip.particleOrigin.y, -clip.particleOrigin.z);
+    const float scale = clip.particleScale;
+    placement = placement * XMMatrixScaling(scale, scale, scale);
+    std::shared_ptr<const SkeletonPose> initial;
+    if (!clip.particleBone.empty())
+    {
+        const cgltf_node* bone = nullptr;
+        if (clip.particleFollow)
+            bone = FindNode(named, clip.particleBone.c_str());
+        else
+        {
+            auto first = key;
+            first.time = fx.anchorTime;
+            const SharedPreparation::PoseKey frozen{reinterpret_cast<uintptr_t>(key.model),
+                reinterpret_cast<uintptr_t>(key.animation), first.time};
+            initial = shared.poses.Get(frozen, profile, [&](SkeletonPose& result) {
+                return shared.Evaluate(profile, first, result);
+            });
+            if (!initial) return false;
+            bone = FindNode(PoseNodes{initial->bindings->names, initial->nodes.data()}, clip.particleBone.c_str());
+        }
+        if (!bone) return false;
+        const auto world = WorldMatrix(*bone);
+        // A burst inherits only the initial position. A live socket also
+        // inherits orientation, never bone scale (including a hidden head).
+        XMMATRIX socket = XMMatrixIdentity();
+        if (clip.particleFollow)
+            for (int row = 0; row < 3; ++row)
+                socket.r[row] = XMVector3Normalize(world.r[row]);
+        socket.r[3] = world.r[3];
+        placement = placement * socket;
+    }
+    placement = placement * XMMatrixTranslation(clip.particleOffset.x, clip.particleOffset.y, clip.particleOffset.z);
+    if (fx.morphNode)
+    {
+        if (!sampleIndex || sampleIndex > fx.occupied.size()) return false;
+        const size_t targets = fx.morphNode->mesh->primitives->targets_count;
+        auto posed = std::make_shared<PosedMesh>();
+        if (!PrepareMesh(*posed, *fx.asset, fx.asset->nodes, nullptr, &placement, config, true, true,
+                         nullptr, fx.morphNode, fx.morphWeights.data() + (sampleIndex-1)*targets)) return false;
+        for (auto& part : posed->parts)
+        {
+            part.castShadow = false;
+            part.outline = clip.particleStyle.outline.value_or(false);
+            part.equipment = !part.slot;
+            if (!clip.particleStyle.lit.value_or(false)) part.normals.clear();
+            if (!part.indices.empty()) frame.parts.push_back(&part);
+        }
+        frame.meshes.push_back(std::move(posed));
+        return true;
+    }
+    const SharedPreparation::MeshKey prototypeKey{{0, 0, 0.f}, reinterpret_cast<uintptr_t>(fx.asset), 0, false};
+    const auto prototype = shared.geometry.Get(prototypeKey, profile, [&](PosedMesh& result) {
+        const auto identity = XMMatrixIdentity();
+        return PrepareMesh(result, *fx.asset, fx.asset->nodes, nullptr, &identity, config, true, true);
+    });
+    if (!prototype) return false;
+    auto mesh = std::make_shared<PosedMesh>();
+    for (const auto& stream : fx.streams)
+    {
+        const size_t begin = stream.offsets[sampleIndex-1], count = stream.offsets[sampleIndex] - begin;
+        if (!count) continue;
+        for (const auto& src : prototype->parts)
+        {
+            if (fx.asset->nodes[src.nodeIndex].mesh != &fx.asset->meshes[stream.mesh]) continue;
+            const auto cost = src.positions.size() + src.indices.size();
+            if (!cost || cost > remaining / count) return false;
+            remaining -= count * cost;
+            auto& dst = mesh->parts.emplace_back();
+            dst.texture = src.texture;
+            dst.sampler = src.sampler;
+            dst.alphaCutoff = src.alphaCutoff;
+            dst.color = src.color;
+            dst.slot = src.slot;
+            dst.equipment = !dst.slot;
+            dst.outline = stream.outline;
+            dst.castShadow = stream.shadows;
+            dst.positions.reserve(count * src.positions.size());
+            dst.indices.reserve(count * src.indices.size());
+            if (stream.lit) dst.normals.reserve(count * src.normals.size());
+            dst.uvs.reserve(count * src.uvs.size());
+            dst.alphas.reserve(count * src.alphas.size());
+            dst.colors.reserve(count * src.colors.size());
+            for (size_t i = begin; i < begin + count; ++i)
+            {
+                float m[12];
+                std::memcpy(m, stream.records + i*48, sizeof(m));
+                for (float v : m) if (!std::isfinite(v)) return false;
+                const auto transform = XMMatrixSet(m[0],m[4],m[8],0, m[1],m[5],m[9],0,
+                    m[2],m[6],m[10],0, m[3],m[7],m[11],1) * placement;
+                if (stream.lit && !src.normals.empty() && XMVectorGetX(XMMatrixDeterminant(transform)) == 0.f)
+                    continue;
+                const size_t base = dst.positions.size();
+                for (const auto& p : src.positions)
+                    XMStoreFloat3(&dst.positions.emplace_back(), XMVector3TransformCoord(XMLoadFloat3(&p), transform));
+                if (stream.lit && !src.normals.empty())
+                {
+                    const auto normal = XMMatrixTranspose(XMMatrixInverse(nullptr, transform));
+                    for (const auto& n : src.normals)
+                        XMStoreFloat3(&dst.normals.emplace_back(), XMVector3Normalize(XMVector3TransformNormal(XMLoadFloat3(&n), normal)));
+                }
+                for (auto index : src.indices) dst.indices.push_back(base + index);
+                dst.uvs.insert(dst.uvs.end(), src.uvs.begin(), src.uvs.end());
+                dst.alphas.insert(dst.alphas.end(), src.alphas.begin(), src.alphas.end());
+                dst.colors.insert(dst.colors.end(), src.colors.begin(), src.colors.end());
+            }
+        }
+    }
+    for (const auto& part : mesh->parts) if (!part.indices.empty()) frame.parts.push_back(&part);
+    frame.meshes.push_back(std::move(mesh));
+    return true;
+}
+
 template<class Sources>
 bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, SharedPreparation& shared, bool allowSkinning = true)
 {
@@ -4819,7 +5531,10 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     const PoseNodes named{bindings.names, pose.data()};
     // The attachment identity distinguishes skinned, socket and sling transforms.
     // The base and a replacement can use the same file with different bindings.
-    const auto* bindPose = allowSkinning && config.useGpu && config.gpuSkinning ? pose.data() : nullptr;
+    // Dynamic particles share the existing unskinned GPU draw or CPU raster path.
+    const bool particleSample = key.effect && std::any_of(key.particle.begin(), key.particle.end(),
+        [](size_t sample) { return sample != 0; });
+    const auto* bindPose = !particleSample && allowSkinning && config.useGpu && config.gpuSkinning ? pose.data() : nullptr;
     const auto meshKey = [&](const cgltf_data* asset, const Gear* gear, bool base) {
         auto binding = poseKey;
         if (bindPose)
@@ -4945,6 +5660,13 @@ bool PrepareFrame(Sources& config, const SpriteKey& key, PosedFrame& frame, Shar
     if (frame.parts.empty()) return false;
     // Preserve the original body-first depth tie order on CPU and GPU.
     std::rotate(frame.parts.begin(), frame.parts.begin() + bodyStart, frame.parts.end());
+    if (particleSample)
+    {
+        size_t remaining = 1000000; // aggregate geometry budget across all GLBs
+        for (size_t i = 0; i < key.particle.size(); ++i)
+            if (key.particle[i] && !AppendParticles(config, frame, key, key.effect->layers[i],
+                    remaining, key.particle[i], named, shared, profile)) return false;
+    }
     if (bindPose)
     {
         PoseProfile::Scope matrices(profile, PoseProfile::Palette);
@@ -4999,6 +5721,7 @@ struct WarmSources : RenderSettings
             }
         };
         capture(*key.model);
+        if (key.effect) for (const auto& layer : key.effect->layers) capture(*layer.asset);
         const auto capturePath = [&](const std::string& path) {
             if (const auto* asset = config.Load(path))
                 if (models.emplace(path, asset).second)
@@ -5245,6 +5968,8 @@ class FacingRenderer
     std::array<Appearance, TOTAL_SOLDIERS> appearances;
     Appearance untracked;
     std::unordered_map<const Clip*, const cgltf_animation*> animations;
+    std::unordered_map<const Clip*, ParticleGroup> effects;
+    std::unordered_map<const Clip*, ParticleGroup> pools;
     unsigned animationRevision = 0, lastNotifications = 0, servicedNotifications = 0;
     // A settings reload starts a fresh generation. Old workers only retain
     // their own generation and cannot publish old material data into the new one.
@@ -5277,6 +6002,12 @@ class FacingRenderer
             }
             else
                 result.time = SampleTime(*clip, range, next, count, 0);
+            if (result.effect)
+            {
+                const double elapsed = clip->playback == Playback::Independent
+                    ? (double(result.time) - clip->startTime.value_or(range.first)) / clip->speed : 0;
+                result.effect->Sample(result.particle, *clip, range, count, result.time, elapsed);
+            }
             return result;
         }
     };
@@ -5503,7 +6234,7 @@ class FacingRenderer
         // partial coverage so the regular scheduler can fill its gaps.
         // Single-facing cycles use the prediction layout. Complete eight-view
         // sheets need the compact canvas. Never batch a partial turn mask.
-        if (partner && (!turns || (mask == 255 && sources->spriteResolution == 128)) &&
+        if (!key.effect && partner && (!turns || (mask == 255 && sources->spriteResolution == 128)) &&
             sources->useGpu && sources->gpuSkinning &&
             sources->gpuMeshBytes && sources->gpuPoseLimit >= 2 && gpu.CanSkin())
         {
@@ -5534,7 +6265,7 @@ class FacingRenderer
             }
             else worker.predictions.clear();
         }
-        if (forecast && sources->useGpu && sources->gpuSkinning && sources->gpuMeshBytes &&
+        if (!key.effect && forecast && sources->useGpu && sources->gpuSkinning && sources->gpuMeshBytes &&
             sources->gpuPoseLimit > 1 && gpu.CanSkin())
         {
             // Only take existing predictions for this actor. Never wait for
@@ -5815,7 +6546,72 @@ class FacingRenderer
         float time;
         Clock::time_point due;
         bool queued = false;
+        ParticleSamples particle;
     };
+
+    // A held pose can have many particle samples, and a single particle
+    // sample can span several poses. Predict the next change of either clock.
+    static unsigned ForecastEffect(std::array<Forecast, 8>& samples, unsigned limit,
+        const SpriteKey& key, const Clip& clip, ClipRange range, unsigned pose, unsigned count,
+        UINT32 elapsed, int remaining, int delay, Clock::time_point now, std::vector<TrackClock> tracks)
+    {
+        tracks.resize(key.effect->layers.size());
+        double currentPose = TimelinePose(clip, range, key.time);
+        const double duration = double(range.last) - clip.startTime.value_or(range.first);
+        const double infinity = std::numeric_limits<double>::infinity();
+        double nextFrame = (std::max)(remaining, 1);
+        double ms = 0;
+        unsigned n = 0;
+        for (unsigned attempt = 0; attempt < limit * 2 && n < limit; ++attempt)
+        {
+            const double seconds = (elapsed + ms) * 0.001;
+            double wait = infinity;
+            for (size_t i = 0; i < key.effect->layers.size(); ++i)
+            {
+                const auto& layer = key.effect->layers[i];
+                const auto& track = *layer.clip;
+                if (track.particleSync || !track.Active(currentPose, clip.samplesPerSecond)) continue;
+                double nextChange;
+                layer.Sample(track.Timed() ? tracks[i].Seconds(track, currentPose, clip.samplesPerSecond, seconds)
+                                           : seconds, &nextChange);
+                wait = (std::min)(wait, nextChange);
+            }
+            if (clip.playback == Playback::Independent)
+            {
+                double position = seconds * clip.speed;
+                nextFrame = infinity;
+                if (duration > 0 && (clip.loop || position < duration))
+                {
+                    if (clip.loop) position = std::fmod(position, duration);
+                    const double boundary = (std::floor(position * clip.samplesPerSecond) + 1) / clip.samplesPerSecond;
+                    nextFrame = ms + ((std::min)(duration, boundary) - position) * 1000 / clip.speed;
+                }
+            }
+            const double next = (std::min)(nextFrame, ms + wait * 1000);
+            if (next > 60000) break;
+            ms = (std::max)(ms + 1, std::ceil(next - 1e-7));
+            if (clip.playback != Playback::Independent && ms >= nextFrame)
+            {
+                nextFrame += (std::max)(1, delay);
+                ++pose;
+                if (clip.playback == Playback::Legacy || clip.speed == 1.0)
+                    pose = clip.loop ? pose % count : (std::min)(pose, count - 1);
+            }
+            const auto future = elapsed + static_cast<UINT32>(ms);
+            const auto time = SampleTime(clip, range, pose, count, future);
+            ParticleSamples particle;
+            const double nextPose = TimelinePose(clip, range, time);
+            if (clip.loop && nextPose < currentPose) tracks.clear();
+            currentPose = nextPose;
+            key.effect->Sample(particle, clip, range, count, time, future * 0.001, &tracks);
+            if ((time == key.time && particle == key.particle) ||
+                std::any_of(samples.begin(), samples.begin()+n, [&](const Forecast& f) {
+                    return f.time == time && f.particle == particle;
+                })) continue;
+            samples[n++] = {time, now + std::chrono::milliseconds(static_cast<int>(ms)), false, particle};
+        }
+        return n;
+    }
 
     // Deadlines are scheduling estimates only. Never advance the soldier's clock.
     static unsigned ForecastSamples(std::array<Forecast, 8>& samples, unsigned limit,
@@ -5879,8 +6675,14 @@ class FacingRenderer
         const auto now = Clock::now();
         std::array<Forecast, 8> samples{};
         const unsigned n = soldier.flags.fPauseAllAnimation ? 0 :
+            key.effect && key.effect->independent && count ? ForecastEffect(samples, config.predictFrames, key, clip, range, pose, count,
+                elapsed, soldier.timeCounters.UpdateCounter, soldier.sAniDelay, now,
+                owner < clocks.size() ? clocks[owner].tracks : std::vector<TrackClock>{}) :
             ForecastSamples(samples, config.predictFrames, clip, range, pose, count, key.time,
                             elapsed, soldier.timeCounters.UpdateCounter, soldier.sAniDelay, now);
+        if (key.effect && !key.effect->independent)
+            for (unsigned i = 0; i < n; ++i)
+                key.effect->Sample(samples[i].particle, clip, range, count, samples[i].time, 0);
         // Keep overlapping samples in place across draws. A turn, outfit change
         // or interruption removes obsolete requests before dispatch.
         for (auto it = upcoming.begin(); it != upcoming.end();)
@@ -5888,7 +6690,7 @@ class FacingRenderer
             if (it->owner != owner) { ++it; continue; }
             const auto end = samples.begin() + n;
             const auto found = std::find_if(samples.begin(), end,
-                [&](const Forecast& f) { return f.time == it->key.time; });
+                [&](const Forecast& f) { return f.time == it->key.time && f.particle == it->key.particle; });
             if (found != end && it->key.direction == key.direction && it->key.SameAppearance(key))
             {
                 found->queued = true;
@@ -5912,6 +6714,7 @@ class FacingRenderer
                 initialized = true;
             }
             forecastKey.time = samples[i].time;
+            forecastKey.particle = samples[i].particle;
             if (!cache.Contains(forecastKey) && !InFlight(forecastKey, false))
                 upcoming.push_back({owner, forecastKey, false, false, now, 0, samples[i].due});
         }
@@ -5989,6 +6792,79 @@ public:
         if (result && fillDirections)
             QueueDirections(std::move(key), std::move(frame));
         return result;
+    }
+
+    const ParticleEffect* GroundEffect(const Clip& binding)
+    {
+        if (binding.ground.particleFile.empty() || !binding.groundOpacity) return nullptr;
+        auto found = pools.find(&binding);
+        if (found == pools.end())
+        {
+            const auto* asset = config.Load(binding.ground.particleFile);
+            if (!asset)
+            {
+                if (config.AvailableOrPending(binding.ground.particleFile)) config.corpseRedrawPending = true;
+                return nullptr;
+            }
+            auto& group = pools[&binding];
+            ParticleEffect layer;
+            if (layer.ReadMorph(*asset, binding.ground) || layer.Read(*asset, binding.ground, 0))
+                group.layers.push_back(std::move(layer));
+            found = pools.find(&binding);
+        }
+        return found->second.layers.empty() ? nullptr : &found->second.layers.front();
+    }
+
+    using GroundLayer = std::shared_ptr<const CroppedLayer<UINT32>>;
+    GroundLayer RenderGround(const SpriteKey& combined, const Clip& binding, size_t sample)
+    {
+        PosedFrame ground;
+        size_t remaining = 1000000;
+        PoseProfile::Sample profile(nullptr);
+        const NodeIndex empty;
+        const auto& layer = pools.at(&binding).layers.front();
+        if (!AppendParticles(config, ground, combined, layer, remaining, sample,
+                PoseNodes{empty, nullptr}, *preparation, profile)) return {};
+        if (auto pool = raster.Draw(config, combined, ground))
+        {
+            if (config.compressSprites) pool->body.Compress();
+            return std::make_shared<CroppedLayer<UINT32>>(std::move(pool->body));
+        }
+        return {};
+    }
+
+    // Repeated bounds and draw passes share the same small ground layer.
+    GroundLayer liveGround;
+    const Clip* liveBinding = nullptr;
+    unsigned liveDirection = 0;
+    size_t liveSample = 0;
+    GroundLayer LiveGround(const SpriteKey& key, const Clip& binding, size_t sample)
+    {
+        if (!sample) return {};
+        if (liveBinding != &binding || liveDirection != key.direction || liveSample != sample)
+        {
+            liveBinding = &binding;
+            liveDirection = key.direction;
+            liveSample = sample;
+            liveGround = RenderGround(key, binding, sample);
+        }
+        return liveGround;
+    }
+
+    // Only the ground geometry changes. Reuse the already shaded corpse and
+    // store the completed pair under one cache key, retaining terrain blending.
+    const RenderedSprite* CorpseSprite(SpriteKey key, const Clip& binding, size_t sample)
+    {
+        if (!sample) return Demand(key, true);
+        auto combined = key;
+        combined.effect = &pools.at(&binding);
+        combined.particle = {sample};
+        if (const auto* hit = cache.Find(combined)) return hit;
+        const auto* body = Demand(key, true);
+        if (!body) return nullptr;
+        RenderedSprite result = *body;
+        result.ground = RenderGround(combined, binding, sample);
+        return cache.Store(combined, std::move(result));
     }
 
     using BodyTables = std::array<ColorTable*, 4>;
@@ -6124,6 +7000,36 @@ public:
         a.key.direction = direction;
         a.key.time = 0.f;
         a.key.handDefaults = a.defaults;
+        a.key.effect = nullptr;
+        a.key.particle.clear();
+        if (!clip.particles.empty())
+        {
+            if (!gGameSettings.fOptions[TOPTION_BLOOD_N_GORE] &&
+                std::any_of(clip.particles.begin(), clip.particles.end(),
+                    [](const ParticleBinding& layer) { return layer.particleGore; })) return nullptr;
+            const auto range = config.Range(*animation);
+            auto found = effects.find(&clip);
+            if (found == effects.end())
+            {
+                ParticleGroup group;
+                for (const auto& layer : clip.particles)
+                {
+                    const auto* asset = config.Load(layer.particleFile);
+                    if (!asset) return nullptr;
+                    const auto delayMs = static_cast<UINT32>((std::min)(layer.particleDelay * 1000.0,
+                        double((std::numeric_limits<UINT32>::max)())));
+                    const float anchor = layer.startFrame
+                        ? static_cast<float>((std::min)(double(range.last), clip.startTime.value_or(range.first)
+                            + layer.Start(clip.samplesPerSecond)))
+                        : SampleTime(clip, range, 0, 1, layer.particleSync ? 0 : delayMs);
+                    if (!group.layers.emplace_back().Read(*asset, layer, anchor)) return nullptr;
+                    group.independent |= !layer.particleSync;
+                }
+                found = effects.emplace(&clip, std::move(group)).first;
+            }
+            a.key.effect = &found->second;
+            a.key.effect->Sample(a.key.particle, clip, range, 1, clip.startTime.value_or(range.first), 0);
+        }
         a.key.needsAnchor = !clip.flashFile.empty();
         return &a.key;
     }
@@ -6152,12 +7058,13 @@ public:
         knownGeneration = paletteGeneration;
     }
 
-    BodyTables ColorsFor(const SOLDIERTYPE& soldier, DrawProfile* profile)
+    template<class Subject>
+    BodyTables ColorsFor(const Subject& soldier, DrawProfile* profile, unsigned slot, UINT32 owner)
     {
         if (knownGeneration != paletteGeneration) ClearPalettes();
-        auto* cached = soldier.ubID < TOTAL_SOLDIERS ? &paletteRefs[soldier.ubID] : nullptr;
+        auto* cached = slot < TOTAL_SOLDIERS ? &paletteRefs[slot] : nullptr;
         const char* ids[] = {soldier.PantsPal, soldier.VestPal, soldier.SkinPal, soldier.HeadPal};
-        if (cached && cached->valid && cached->owner == soldier.uiUniqueSoldierIdValue)
+        if (cached && cached->valid && cached->owner == owner)
         {
             unsigned i = 0;
             while (i < 4 && !std::memcmp(cached->ids[i], ids[i], sizeof(PaletteRepID))) ++i;
@@ -6188,7 +7095,7 @@ public:
             for (unsigned i = 0; i < 4; ++i)
                 std::memcpy(cached->ids[i], ids[i], sizeof(PaletteRepID));
             cached->tables = result;
-            cached->owner = soldier.uiUniqueSoldierIdValue;
+            cached->owner = owner;
             cached->valid = true;
         }
         return result;
@@ -6547,6 +7454,8 @@ public:
     void ResetSector()
     {
         RuntimeTick(true);
+        liveBinding = nullptr;
+        liveGround.reset();
         forecastKey = {};
         for (auto& a : appearances) a = {};
         animations.clear();
@@ -6592,7 +7501,7 @@ public:
             count = 1;
         if (!basePlans.emplace(key.model, &clip, key.handDefaults, count, all ? 8u : key.direction).second)
             return;
-        PreloadJob job{key.Base(), &clip, config.Range(*key.animation), count, all, 0,
+        PreloadJob job{key.Base(), &clip, key.Range(config), count, all, 0,
                        MAX_NUM_SOLDIERS, 0, movementClip};
         sharedPoses.push_back(std::move(job));
     }
@@ -6617,7 +7526,7 @@ public:
     {
         if (!config.spriteCacheBytes)
             return;
-        const auto range = config.Range(*key.animation);
+        const auto range = key.Range(config);
         count = SampleCount(clip, range, count);
         QueueBase(key, clip, count, fillDirections, fullCycle);
         if (count)
@@ -6715,7 +7624,7 @@ public:
                        const SpriteKey* key, unsigned count, bool turns)
     {
         if (key && clip)
-            count = SampleCount(*clip, config.Range(*key->animation), count);
+            count = SampleCount(*clip, key->Range(config), count);
         if (key) cache.outfits[owner] = key->equipment;
         const auto id = std::make_pair(owner, state);
         const auto previous = planned.find(id);
@@ -6738,7 +7647,7 @@ public:
         preload.remove_if([&](const PreloadJob& job) {
             return job.owner == owner && (job.clip == clip || job.key.handDefaults != key->handDefaults || job.key.equipment != key->equipment);
         });
-        auto& job = planned.emplace(id, PreloadJob{*key, clip, config.Range(*key->animation),
+        auto& job = planned.emplace(id, PreloadJob{*key, clip, key->Range(config),
                                                    count, all, 0, owner, state, true}).first->second;
         movement.push_back(job);
     }
@@ -7274,7 +8183,7 @@ INT16 GltfAnimationDelay(const SOLDIERTYPE& soldier, INT16 fallback)
     }
     if (!frames)
         return fallback;
-    const auto range = config.Range(*key->animation);
+    const auto range = key->Range(config);
     const double ms = 1000.0 * (range.last - clip->startTime.value_or(range.first)) / clip->speed / frames;
     if (!(ms > 0 && ms <= (std::numeric_limits<INT16>::max)()))
         return fallback;
@@ -7352,6 +8261,118 @@ static void PlanSector(Config& config, FacingRenderer& renderer)
     }
 }
 
+// Only deaths witnessed in this session animate. Sector reloads and saved
+// corpses have no transient clock and immediately use the final sample.
+namespace {
+struct PoolClock
+{
+    UINT32 started;
+    double offset = 0;
+    bool suppressed = false;
+    const ParticleEffect* effect = nullptr;
+    size_t sample = 0;
+};
+std::map<UINT32, PoolClock> growingPools;
+size_t PoolSample(const ParticleEffect& effect, UINT32 elapsed, bool& finished, double offset = 0)
+{
+    // Finish the active loop once after handoff so the corpse can become static.
+    const double delay = effect.clip->particleDelay;
+    if (effect.clip->particleLoop && effect.duration > 0 && offset > delay)
+        offset = delay + std::fmod(offset - delay, effect.duration / effect.clip->particleSpeed);
+    const double seconds = elapsed * 0.001 + offset;
+    finished = seconds >= effect.clip->fitSeconds.value_or(delay + effect.duration / effect.clip->particleSpeed);
+    if (finished) return effect.clip->hold && effect.occupied.back()
+        ? effect.occupied.size() : 0;
+    return effect.Sample(seconds);
+}
+}
+
+GltfGroundProgress CaptureGltfGround(const SOLDIERTYPE& source)
+{
+    const UINT16 slot = source.ubID;
+    if (slot >= clocks.size()) return {};
+    const auto& clock = clocks[slot];
+    if (clock.owner != source.uiUniqueSoldierIdValue || !clock.active) return {};
+    const auto& track = clock.active->ground;
+    if (!track.Timed()) return {};
+    const bool ended = track.endFrame && !track.Active(clock.lastPose, clock.active->samplesPerSecond) &&
+        clock.lastPose >= track.Start(clock.active->samplesPerSecond);
+    return {clock.poolSeconds.value_or(0), ended};
+}
+
+void GltfCorpseChanged(UINT32 index, bool created, GltfGroundProgress progress)
+{
+    growingPools.erase(index);
+    if (created && index < gRottingCorpse.size() && gRottingCorpse[index].def.ubType == SMERC_JFK &&
+        gRottingCorpse[index].def.ubBodyType == REGMALE)
+    {
+        growingPools.emplace(index, PoolClock{GetJA2Clock(), progress.seconds, progress.ended});
+    }
+}
+
+#ifdef _DEBUG
+// Visual override only. Never run tactical instructions or create a real corpse.
+struct AnimationPreview
+{
+    const Clip* clip = nullptr;
+    UINT16 slot = 0;
+    UINT32 owner = 0, requested = 0;
+    std::optional<UINT32> started;
+    double finish = 0;
+    PlaybackClock clock;
+    bool Matches(const SOLDIERTYPE& soldier) const
+    {
+        return clip && slot == soldier.ubID && owner == soldier.uiUniqueSoldierIdValue;
+    }
+};
+static AnimationPreview preview;
+
+const wchar_t* DebugGltfPreview(SOLDIERTYPE* soldier, const wchar_t* name)
+{
+    static int previous = -1;
+    std::string text;
+    for (; *name; ++name)
+    {
+        if (*name == L' ' || *name == L'\t') continue;
+        if (*name > 127) return L"Use an animation state from CharacterAnimations.xml.";
+        text += char(*name >= 'a' && *name <= 'z' ? *name - 'a' + 'A' : *name);
+    }
+    if (text == "STOP")
+    {
+        preview = {};
+        SetRenderFlags(RENDER_FLAG_FULL);
+        return L"Animation preview stopped.";
+    }
+    if (!soldier || !soldier->bActive || !soldier->bInSector)
+        return L"Select a merc in this sector first.";
+    auto& config = SoldierConfig();
+    if (!config.bodies.count(soldier->ubBodyType)) return L"No 3D model for this merc.";
+    int state = previous;
+    if (!text.empty() && !LogicalBodyTypes::EnumeratorDB::Instance().GetEnumeratorByStr("AnimationStates", text.c_str(), state))
+        return L"Unknown animation state. Try JFK_HITDEATH.";
+    if (state < 0 || state >= NUMANIMATIONSTATES) return L"Enter an animation state first.";
+    const auto surface = DetermineSoldierAnimationSurface(soldier, static_cast<UINT16>(state));
+    auto& appearance = SoldierRenderer().AppearanceFor(*soldier);
+    const auto* clip = config.FindClip(*soldier, state, surface, appearance.worn);
+    if (!clip) return L"No 3D animation for this state and loadout.";
+    if (!gGameSettings.fOptions[TOPTION_BLOOD_N_GORE])
+        for (const auto& layer : clip->particles)
+            if (layer.particleGore) return L"This preview requires blood and gore enabled.";
+    previous = state;
+    preview = {};
+    preview.clip = clip;
+    preview.slot = soldier->ubID;
+    preview.owner = soldier->uiUniqueSoldierIdValue;
+    preview.requested = GetJA2Clock();
+    config.Load(clip->path);
+    for (const auto& layer : clip->particles) config.Load(layer.particleFile);
+    if (!clip->ground.particleFile.empty()) config.Load(clip->ground.particleFile);
+    if (!clip->corpseFile.empty()) config.Load(clip->corpseFile);
+    SetRenderFlags(RENDER_FLAG_FULL);
+    return L"3D preview. Ctrl+Alt+Shift+J replays.";
+}
+#endif
+
 void PreloadGltfMovement(const char* source)
 {
     const auto start = std::chrono::steady_clock::now();
@@ -7361,6 +8382,22 @@ void PreloadGltfMovement(const char* source)
     renderer.SetLoading(true);
     const auto before = renderer.CachedSprites();
     config.sectorPending = false;
+    config.corpseRedrawPending = false;
+    growingPools.clear();
+#ifdef _DEBUG
+    preview = {};
+#endif
+    for (auto& clock : clocks) clock = {};
+    // Corpses are cached in the static world. Queue their GLBs before the
+    // first world pass, even for saves with no living regular male soldiers.
+    const auto corpse = config.clips.find(ClipKey(JFK_HITDEATH, RGMDIE_JFK));
+    const auto body = config.bodies.find(REGMALE);
+    if (corpse != config.clips.end() && !corpse->second.corpseFile.empty() && body != config.bodies.end())
+    {
+        config.Load(body->second);
+        config.Load(corpse->second.corpseFile);
+        if (!corpse->second.ground.particleFile.empty()) config.Load(corpse->second.ground.particleFile);
+    }
     // Start asset I/O first so it can overlap device initialization. Device
     // setup is independent of sprite preloading and the optional cache.
     if (!config.bodies.empty() && config.spriteCacheBytes)
@@ -7417,6 +8454,15 @@ void ServiceGltfEarly()
 
 void CollectGltfBeforeDraw()
 {
+#ifdef _DEBUG
+    if (preview.clip)
+    {
+        const auto now = GetJA2Clock();
+        if (preview.started ? (now - *preview.started) * 0.001 >= preview.finish : now - preview.requested > 10000)
+            preview = {};
+        SetRenderFlags(RENDER_FLAG_FULL);
+    }
+#endif
     if (activeRenderer)
         activeRenderer->BackgroundStep(SpriteService::BeforeDraw);
 }
@@ -7446,6 +8492,25 @@ void ServiceGltfWarmup()
     activeRenderer->RuntimeTick();
     // Poll only between frames so bounds and draw always see the same assets.
     config.PumpAssets();
+    for (auto it = growingPools.begin(); it != growingPools.end();)
+    {
+        auto& clock = it->second;
+        if (!clock.effect) { ++it; continue; }
+        bool done;
+        const size_t sample = PoolSample(*clock.effect, GetJA2Clock() - clock.started, done, clock.offset);
+        if (sample != clock.sample)
+        {
+            clock.sample = sample;
+            SetRenderFlags(RENDER_FLAG_FULL);
+        }
+        if (done) it = growingPools.erase(it);
+        else ++it;
+    }
+    if (config.corpseRedrawPending && !config.Busy())
+    {
+        config.corpseRedrawPending = false;
+        SetRenderFlags(RENDER_FLAG_FULL);
+    }
     if (!config.spriteCacheBytes || config.bodies.empty())
         return;
     if (config.sectorPending && !config.Busy())
@@ -7483,7 +8548,7 @@ void ServiceGltfWarmup()
     activeRenderer->BackgroundStep(SpriteService::Background);
 }
 
-static std::array<PlaybackClock, MAX_NUM_SOLDIERS> clocks{};
+
 
 void NotifyGltfShot(UINT16 slot, UINT32 owner)
 {
@@ -7689,72 +8754,18 @@ struct FlashBillboard
     }
 };
 
-bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
-                     int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,
-                     UINT32 pitch, UINT16 z, bool testZ, bool writeZ, bool obscured,
-                     bool measureOnly, SGPRect& bounds, int zStripIndex)
+// Living and dead characters must use the same clipping, palette, shadow
+// and STI depth-strip rules. No soldier object is synthesized for a corpse.
+static bool BlitGltfPose(const SOLDIERTYPE* soldier, const ROTTING_CORPSE_DEFINITION* corpse,
+    const RenderedSprite* sprite, const CroppedLayer<UINT32>* ground, const Clip* clipConfig, unsigned direction, int levelIndex,
+    unsigned slot, float flashTime, UINT32 cycle, DrawSample& sample, HVOBJECT object, UINT16 frame,
+    int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth, UINT32 pitch, UINT16 z,
+    bool testZ, bool writeZ, bool obscured, bool measureOnly, SGPRect& bounds, int zStripIndex)
 {
     auto& config = SoldierConfig();
-    if (!config.bodies.count(soldier.ubBodyType))
-        return false;
-    // A first draw can precede sector preload. Register the frame service
-    // before queuing assets, even when no sprite is ready on this draw.
     auto& renderer = SoldierRenderer();
-    auto* profile = renderer.ActiveProfile();
-    DrawSample sample{profile, measureOnly};
-    auto& appearance = renderer.AppearanceFor(soldier);
-    sample.Finish(&DrawProfile::equipment);
-    const auto* clipConfig = renderer.ClipFor(appearance, soldier, soldier.usAnimState, surface);
-    sample.Finish(&DrawProfile::clip);
-    // Bounds measurement and drawing must see the same clock, even across a timer tick.
-    static UINT32 cycle = guiGameCycleCounter;
-    static UINT32 now = GetJA2Clock();
-    if (cycle != guiGameCycleCounter)
-    {
-        cycle = guiGameCycleCounter;
-        now = GetJA2Clock();
-    }
-    UINT32 elapsed = 0;
-    const UINT16 slot = soldier.ubID;
-    if (slot < clocks.size())
-        elapsed = clocks[slot].Update(clipConfig, soldier.uiUniqueSoldierIdValue, now,
-                                              soldier.flags.fPauseAllAnimation != 0);
-    const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
-    if (!clipConfig || !framesPerDirection)
-    {
-        if (!measureOnly)
-        {
-            if (profile) renderer.RecordUnmapped(soldier.usAnimState);
-            renderer.Unavailable(slot, false);
-        }
-        return false;
-    }
-    sample.Begin();
-    auto* key = renderer.KeyFor(appearance, *clipConfig, soldier.ubDirection);
-    sample.Finish(&DrawProfile::key);
-    if (!key)
-    {
-        if (!measureOnly) renderer.Unavailable(slot, true);
-        return false;
-    }
+    auto* profile = sample.profile;
     const bool shadowsEnabled = config.shadowDarkness > 0 && config.shadowOpacity > 0;
-    const auto span = PlaybackFrames(soldier.usAnimState, surface, *clipConfig);
-    const unsigned sheetFrame = frame % framesPerDirection;
-    unsigned poseFrame = span.Pose(sheetFrame);
-    if (slot < clocks.size() && clipConfig->playback == Playback::Normalized && clipConfig->speed != 1.0)
-        poseFrame = clocks[slot].PoseFrame(poseFrame, span.count);
-    const unsigned direction = soldier.ubDirection;
-    if (direction >= clipConfig->shiftX.size())
-        return false;
-    const auto range = config.Range(*key->animation);
-    key->time = SampleTime(*clipConfig, range, poseFrame, span.count, elapsed);
-    const float flashTime = key->time - clipConfig->startTime.value_or(range.first);
-    const float requestedTime = key->time;
-    const auto* sprite = renderer.RequestDraw(soldier, elapsed, *key,
-        gAnimSurfaceDatabase[surface].uiNumDirections == 8, measureOnly, *clipConfig, range, poseFrame, span.count, sample);
-    if (!measureOnly) renderer.RecordCharacter(soldier, now, poseFrame, requestedTime, sprite);
-    if (!sprite)
-        return false;
     const auto& bodyLayer = sprite->body;
     const auto& shadowLayer = sprite->shadow;
     // Position both cached layers before computing clipping and dirty bounds.
@@ -7765,7 +8776,15 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
               (std::min)(x + bodyLayer.right, static_cast<int>(clip.iRight)),
               (std::min)(y + bodyLayer.bottom, static_cast<int>(clip.iBottom))};
     const SGPRect bodyBounds = bounds;
-    const bool drawGroundShadow = shadowsEnabled && soldier.pathing.bLevel == 0 && shadowLayer.left < shadowLayer.right;
+    if (ground)
+    {
+        const auto& pool = *ground;
+        bounds.iLeft = (std::min)(int(bounds.iLeft), x + pool.left);
+        bounds.iRight = (std::max)(int(bounds.iRight), x + pool.right);
+        bounds.iTop = (std::min)(int(bounds.iTop), y + pool.top);
+        bounds.iBottom = (std::max)(int(bounds.iBottom), y + pool.bottom);
+    }
+    const bool drawGroundShadow = shadowsEnabled && levelIndex == 0 && shadowLayer.left < shadowLayer.right;
     SGPRect shadowBounds{};
     if (drawGroundShadow)
     {
@@ -7781,7 +8800,12 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     }
     FlashBillboard flash;
     if (slot < clocks.size() && !clipConfig->flashFile.empty() && sprite->flash.scale &&
-        clocks[slot].ShowFlash(*clipConfig, flashTime, cycle, measureOnly))
+#ifdef _DEBUG
+        (soldier && preview.Matches(*soldier) ? preview.clock : clocks[slot]).
+#else
+        clocks[slot].
+#endif
+        ShowFlash(*clipConfig, flashTime, cycle, measureOnly))
         flash.Setup(config, *clipConfig, sprite->flash, direction, x, y, bounds);
     bounds.iLeft = (std::max)(bounds.iLeft, clip.iLeft);
     bounds.iTop = (std::max)(bounds.iTop, clip.iTop);
@@ -7799,7 +8823,6 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     // Multi-tile soldiers use the vanilla direction's depth strips. Anchor
     // them to the STI frame origin even when the GLB has different bounds.
     std::array<UINT16, imageSize> columnZ;
-    const auto* object = gAnimSurfaceDatabase[surface].hVideoObject;
     const auto* strips = zStripIndex >= 0 && object && object->ppZStripInfo &&
                          zStripIndex < object->usNumberOfObjects && frame < object->usNumberOfObjects
                        ? object->ppZStripInfo[zStripIndex] : nullptr;
@@ -7824,6 +8847,29 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
     const auto depthAt = [&](int px) { return strips ? columnZ[px - x] : z; };
     const auto stride = pitch / sizeof(UINT16);
     sample.Finish(&DrawProfile::depth);
+    const auto colors = soldier ? renderer.ColorsFor(*soldier, profile, slot, soldier->uiUniqueSoldierIdValue)
+                                : renderer.ColorsFor(*corpse, nullptr, TOTAL_SOLDIERS, 0);
+    sample.Finish(&DrawProfile::palettes);
+    if (ground)
+    {
+        const auto& pool = *ground;
+        const int left = (std::max)(int(bounds.iLeft), x + pool.left);
+        const int right = (std::min)(int(bounds.iRight), x + pool.right);
+        const int top = (std::max)(int(bounds.iTop), y + pool.top);
+        const int bottom = (std::min)(int(bounds.iBottom), y + pool.bottom);
+        if (left < right && top < bottom)
+            pool.Visit(x, y, left, top, right, bottom, [&](int px, int py, UINT32 pixel) {
+                const auto at = py * stride + px;
+                if (testZ && depth[at] > depthAt(px)) return;
+                if (pixel >> 17) pixel = renderer.ResolveColor(pixel, colors, nullptr);
+                const auto opacity = clipConfig->groundOpacity;
+                if (opacity >= 1.f) { color[at] = static_cast<UINT16>(pixel); return; }
+                const auto old = GetRGBColor(color[at]), tint = GetRGBColor(static_cast<UINT16>(pixel));
+                const auto mix = [opacity](int a, int b) { return int(a + opacity * (b-a) + .5f); };
+                color[at] = Get16BPPColor(FROMRGB(mix(SGPGetRValue(old), SGPGetRValue(tint)),
+                    mix(SGPGetGValue(old), SGPGetGValue(tint)), mix(SGPGetBValue(old), SGPGetBValue(tint))));
+            });
+    }
     if (drawGroundShadow)
     {
         const bool stock = config.shadowDarkness == 1.f && config.shadowOpacity == 1.f;
@@ -7837,8 +8883,6 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             });
         sample.Finish(&DrawProfile::shadow);
     }
-    const auto colors = renderer.ColorsFor(soldier, profile);
-    sample.Finish(&DrawProfile::palettes);
     if (bodyBounds.iLeft < bodyBounds.iRight && bodyBounds.iTop < bodyBounds.iBottom &&
         !bodyLayer.pixels.empty())
     {
@@ -7895,4 +8939,201 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
             }
     if (flash.texture) sample.Finish(&DrawProfile::flash);
     return true;
+}
+
+static const cgltf_animation* CorpseAnimation(const cgltf_data* asset, const Clip& binding)
+{
+    if (!asset) return nullptr;
+    const cgltf_animation* animation = nullptr;
+    if (binding.corpseClip.empty() && asset->animations_count == 1)
+        animation = asset->animations;
+    else if (!binding.corpseClip.empty())
+        for (size_t i = 0; i < asset->animations_count; ++i)
+        {
+            const auto& candidate = asset->animations[i];
+            if (candidate.name && binding.corpseClip == candidate.name)
+            {
+                if (animation) return nullptr;
+                animation = &candidate;
+            }
+        }
+    return animation;
+}
+
+bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
+                     int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth,
+                     UINT32 pitch, UINT16 z, bool testZ, bool writeZ, bool obscured,
+                     bool measureOnly, SGPRect& bounds, int zStripIndex)
+{
+    auto& config = SoldierConfig();
+    if (!config.bodies.count(soldier.ubBodyType))
+        return false;
+    // A first draw can precede sector preload. Register the frame service
+    // before queuing assets, even when no sprite is ready on this draw.
+    auto& renderer = SoldierRenderer();
+    auto* profile = renderer.ActiveProfile();
+    DrawSample sample{profile, measureOnly};
+    auto& appearance = renderer.AppearanceFor(soldier);
+    sample.Finish(&DrawProfile::equipment);
+    const auto* clipConfig = renderer.ClipFor(appearance, soldier, soldier.usAnimState, surface);
+#ifdef _DEBUG
+    const bool playing = preview.Matches(soldier);
+    if (playing) clipConfig = preview.clip;
+#endif
+    sample.Finish(&DrawProfile::clip);
+    // Bounds measurement and drawing must see the same clock, even across a timer tick.
+    static UINT32 cycle = guiGameCycleCounter;
+    static UINT32 now = GetJA2Clock();
+    if (cycle != guiGameCycleCounter)
+    {
+        cycle = guiGameCycleCounter;
+        now = GetJA2Clock();
+    }
+    UINT32 elapsed = 0;
+    const UINT16 slot = soldier.ubID;
+#ifdef _DEBUG
+    if (!playing)
+#endif
+    if (slot < clocks.size())
+        elapsed = clocks[slot].Update(clipConfig, soldier.uiUniqueSoldierIdValue, now,
+                                              soldier.flags.fPauseAllAnimation != 0);
+    const auto framesPerDirection = gAnimSurfaceDatabase[surface].uiNumFramesPerDir;
+    if (!clipConfig || !framesPerDirection)
+    {
+        if (!measureOnly)
+        {
+            if (profile) renderer.RecordUnmapped(soldier.usAnimState);
+            renderer.Unavailable(slot, false);
+        }
+        return false;
+    }
+    sample.Begin();
+    auto* key = renderer.KeyFor(appearance, *clipConfig, soldier.ubDirection);
+    sample.Finish(&DrawProfile::key);
+    if (!key)
+    {
+        if (!measureOnly) renderer.Unavailable(slot, true);
+        return false;
+    }
+    auto span = PlaybackFrames(soldier.usAnimState, surface, *clipConfig);
+    const unsigned sheetFrame = frame % framesPerDirection;
+    unsigned poseFrame = span.Pose(sheetFrame);
+#ifdef _DEBUG
+    if (!playing)
+#endif
+    if (slot < clocks.size() && clipConfig->playback == Playback::Normalized && clipConfig->speed != 1.0)
+        poseFrame = clocks[slot].PoseFrame(poseFrame, span.count);
+    const unsigned direction = soldier.ubDirection;
+    if (direction >= clipConfig->shiftX.size())
+        return false;
+    const auto range = key->Range(config);
+    key->time = SampleTime(*clipConfig, range, poseFrame, span.count, elapsed);
+    auto* clock = slot < clocks.size() ? &clocks[slot] : nullptr;
+#ifdef _DEBUG
+    if (playing)
+    {
+        const float start = clipConfig->startTime.value_or(range.first);
+        const double duration = (std::max)(0.0, double(range.last) - start);
+        const double fps = clipConfig->samplesPerSecond;
+        if (!preview.started)
+        {
+            preview.started = now;
+            preview.finish = duration / clipConfig->speed + 1.5;
+            preview.clock.shotActive = true;
+        }
+        elapsed = now - *preview.started;
+        clock = &preview.clock;
+        clock->elapsed = elapsed;
+        const double seconds = elapsed * .001 * clipConfig->speed;
+        span.count = 1 + static_cast<unsigned>(std::round(duration * fps));
+        key->time = seconds >= duration ? range.last : IndependentSample(start, std::floor(seconds * fps), fps);
+    }
+#endif
+    const double pose = TimelinePose(*clipConfig, range, key->time);
+    if (clock && (key->effect || clipConfig->ground.Timed())) clock->AdvanceTimeline(*clipConfig, pose);
+    if (key->effect)
+        key->effect->Sample(key->particle, *clipConfig, range, span.count, key->time, elapsed * 0.001,
+                            clock ? &clock->tracks : nullptr);
+    FacingRenderer::GroundLayer ground;
+    if (clock && clock->poolSeconds &&
+        (!clipConfig->ground.particleGore || gGameSettings.fOptions[TOPTION_BLOOD_N_GORE]))
+        if (const auto* effect = renderer.GroundEffect(*clipConfig))
+            ground = renderer.LiveGround(*key, *clipConfig, effect->Sample(*clock->poolSeconds));
+    const float flashTime = key->time - clipConfig->startTime.value_or(range.first);
+    const float requestedTime = key->time;
+    // Only switch the displayed pose. JA2 still owns death, inventory and corpse creation.
+    const RenderedSprite* sprite = nullptr;
+    if (clipConfig->corpseFrame && pose * clipConfig->samplesPerSecond >= clipConfig->corpseFrame - 1)
+        if (const auto* dead = CorpseAnimation(config.Load(clipConfig->corpseFile), *clipConfig))
+            sprite = renderer.Demand(SpriteKey{key->model, dead, direction, config.Range(*dead).first}, true);
+#ifdef _DEBUG
+    if (!sprite && playing) sprite = renderer.Demand(*key, false);
+    else
+#endif
+    if (!sprite)
+        sprite = renderer.RequestDraw(soldier, elapsed, *key, gAnimSurfaceDatabase[surface].uiNumDirections == 8,
+            measureOnly, *clipConfig, range, poseFrame, span.count, sample);
+    if (!measureOnly) renderer.RecordCharacter(soldier, now, poseFrame, requestedTime, sprite);
+    if (!sprite)
+        return false;
+    return BlitGltfPose(&soldier, nullptr, sprite, ground.get(), clipConfig, direction, soldier.pathing.bLevel,
+        slot, flashTime, cycle, sample, gAnimSurfaceDatabase[surface].hVideoObject, frame,
+        x, y, clip, color, depth, pitch, z, testZ, writeZ, obscured, measureOnly, bounds, zStripIndex);
+}
+
+bool DrawGltfCorpse(UINT32 index, HVOBJECT object, UINT16 frame,
+    int x, int y, const SGPRect& clip, UINT16* color, UINT16* depth, UINT32 pitch, UINT16 z,
+    bool testZ, bool writeZ, bool obscured, bool measureOnly, SGPRect& bounds, int zStripIndex)
+{
+    if (index >= gRottingCorpse.size() || !gRottingCorpse[index].fActivated) return false;
+    const auto& def = gRottingCorpse[index].def;
+    if (def.ubType != SMERC_JFK || def.ubBodyType != REGMALE || def.ubDirection >= 8 ||
+        !gGameSettings.fOptions[TOPTION_BLOOD_N_GORE]) return false;
+
+    auto& config = SoldierConfig();
+    const auto body = config.bodies.find(def.ubBodyType);
+    const auto row = config.clips.find(ClipKey(JFK_HITDEATH, RGMDIE_JFK));
+    if (body == config.bodies.end() || row == config.clips.end() || row->second.corpseFile.empty())
+        return false;
+    const auto& binding = row->second;
+    auto& renderer = SoldierRenderer();
+    const auto* model = config.Load(body->second);
+    const auto* asset = config.Load(binding.corpseFile);
+    if (!model || !asset)
+    {
+        // Only a pending load warrants repainting. Missing or invalid files
+        // must never trigger a permanent full-screen redraw loop.
+        if (config.AvailableOrPending(body->second) && config.AvailableOrPending(binding.corpseFile))
+            config.corpseRedrawPending = true;
+        return false;
+    }
+    const auto* animation = CorpseAnimation(asset, binding);
+    if (!animation) return false;
+    // A corpse has palette IDs and a direction, but no live outfit or clock.
+    SpriteKey key{model, animation, def.ubDirection, config.Range(*animation).first};
+    size_t poolSample = 0;
+    const auto it = growingPools.find(index);
+    if (const auto* effect = binding.ground.persist && (it == growingPools.end() || !it->second.suppressed)
+        ? renderer.GroundEffect(binding) : nullptr)
+    {
+        if (it == growingPools.end())
+            poolSample = binding.ground.hold && effect->occupied.back() ? effect->occupied.size() : 0;
+        else
+        {
+            auto& clock = it->second;
+            if (!clock.effect)
+            {
+                clock.effect = effect;
+                bool done;
+                clock.sample = PoolSample(*effect, GetJA2Clock() - clock.started, done, clock.offset);
+            }
+            poolSample = clock.sample;
+        }
+    }
+    const auto* sprite = renderer.CorpseSprite(key, binding, poolSample);
+    if (!sprite) return false;
+    DrawSample sample{nullptr, measureOnly};
+    return BlitGltfPose(nullptr, &def, sprite, sprite->ground.get(), &binding, def.ubDirection, def.bLevel,
+        TOTAL_SOLDIERS, 0, 0, sample, object, frame, x, y, clip, color, depth, pitch, z,
+        testZ, writeZ, obscured, measureOnly, bounds, zStripIndex);
 }

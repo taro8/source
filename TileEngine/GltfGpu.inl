@@ -451,6 +451,7 @@ class GltfGpu
         for (const auto* posedPart : frame.parts)
         {
             const auto& part = *posedPart;
+            if (!part.castShadow) continue;
             const auto* points = part.positions.data();
             const auto count = part.positions.size();
             for (size_t i = 0; i < count; ++i)
@@ -820,7 +821,7 @@ class GltfGpu
                 const UINT flags = (part.texture ? 1u : 0u) | (!part.normals.empty() ? 2u : 0u) |
                     (part.equipment && cfg.separateEquipment ? 4u : 0u) |
                     (!part.colors.empty() ? 8u : 0u) |
-                    (part.texture && part.texture->preserve ? 16u : 0u);
+                    (part.texture && part.texture->preserve ? 16u : 0u) | (part.outline ? 0u : 32u);
                 const UINT cell = frame.cells.empty() ? 0 : frame.cells[primitive];
                 // Keep projection identical to a standalone view. Move the
                 // viewport once per pose to place it in the shared sheet.
@@ -842,7 +843,8 @@ class GltfGpu
                 context->PSSetShaderResources(0, 1, &texture);
                 if (!resident.empty())
                     context->IASetIndexBuffer(resident[primitive++]->indices.Get(), DXGI_FORMAT_R32_UINT, 0);
-                context->DrawIndexedInstanced(static_cast<UINT>(part.indices.size()), frame.cells.empty() ? count : frame.viewsPerPose, resident.empty() ? start : 0, base, 0);
+                if (pass == 2 || part.castShadow)
+                    context->DrawIndexedInstanced(static_cast<UINT>(part.indices.size()), frame.cells.empty() ? count : frame.viewsPerPose, resident.empty() ? start : 0, base, 0);
                 start += static_cast<UINT>(part.indices.size());
                 base += static_cast<INT>(part.positions.size());
             }
@@ -892,6 +894,8 @@ class GltfGpu
                     color = value & 65535;
                 else
                     color = Get16BPPColor(FROMRGB(value & 255, (value >> 8) & 255, (value >> 16) & 255));
+                // Palette words already carry the outline opt-out in bit 16.
+                if (!(value & 0x20000000u) && (value & 0x10000000u)) color |= Pixel::noOutline;
                 image.pixels[index] = Pixel(0, color, (value & 0x40000000u) != 0);
                 if (x < image.left) image.left = x;
                 if (x >= image.right) image.right = x+1;

@@ -22,6 +22,7 @@
 #include "Music Control.h"
 #include "ai.h"
 #include "renderworld.h"
+#include "GltfSoldier.h"
 #include "Font Control.h"
 #include "worldman.h"
 #include "Handle UI Plan.h"
@@ -1668,6 +1669,21 @@ void MercCreationCallBack(UINT8 ubResult)
 	memset(gszMsgBoxInputString, 0, sizeof(gszMsgBoxInputString));
 }
 
+#ifdef _DEBUG
+static void PreviewSelectedAnimation(const wchar_t* name)
+{
+    SOLDIERTYPE* selected = nullptr;
+    GetSoldier(&selected, gusSelectedSoldier);
+    ScreenMsg(FONT_MCOLOR_LTYELLOW, MSG_UI_FEEDBACK, L"%s", DebugGltfPreview(selected, name));
+}
+
+static void AnimationPreviewCallback(UINT8 result)
+{
+    if (result == MSG_BOX_RETURN_OK) PreviewSelectedAnimation(gszMsgBoxInputString);
+    gszMsgBoxInputString[0] = 0;
+}
+#endif
+
 void ItemCreationCallBack( UINT8 ubResult )
 {
 	if (ubResult == MSG_BOX_RETURN_OK && wcscmp(gszMsgBoxInputString,L"") > 0)
@@ -2368,6 +2384,19 @@ void GetKeyboardInput( UINT32 *puiNewEvent )
 			fAlt = InputEvent.usKeyState & ALT_DOWN ? TRUE : FALSE;
 			fCtrl = InputEvent.usKeyState & CTRL_DOWN ? TRUE : FALSE;
 			fShift = InputEvent.usKeyState & SHIFT_DOWN ? TRUE : FALSE;
+#ifdef _DEBUG
+            if (fCtrl && fAlt && (InputEvent.usParam == 'j' || InputEvent.usParam == 'J'))
+            {
+                if (fShift) PreviewSelectedAnimation(L"");
+                else
+                {
+                    gszMsgBoxInputString[0] = 0;
+                    DoMessageBox(MSG_BOX_BASIC_SMALL_BUTTONS, L"3D animation state (e.g. JFK_HITDEATH), blank to replay, STOP to cancel",
+                        GAME_SCREEN, MSG_BOX_FLAG_INPUTBOX, AnimationPreviewCallback, NULL);
+                }
+                continue;
+            }
+#endif
 			switch( InputEvent.usParam )
 			{
 			case SPACE:

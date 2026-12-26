@@ -8,6 +8,7 @@
 	#include "worlddef.h"
 	#include "worldman.h"
 	#include "Rotting Corpses.h"
+	#include "GltfSoldier.h"
 	#include "Tile Cache.h"
 	#include "Isometric Utils.h"
 	#include "Animation Control.h"
@@ -707,6 +708,7 @@ void RemoveCorpses( )
 void RemoveCorpse( INT32 iCorpseID )
 {
 	// Remove!
+	GltfCorpseChanged(iCorpseID, false);
 	gRottingCorpse[ iCorpseID ].fActivated = FALSE;
 
 	DeleteAniTile( gRottingCorpse[ iCorpseID ].pAniTile );
@@ -1082,6 +1084,8 @@ BOOLEAN TurnSoldierIntoCorpse( SOLDIERTYPE *pSoldier, BOOLEAN fRemoveMerc, BOOLE
 		ReduceAttackBusyCount( );
 	}
 
+	const auto groundProgress = CaptureGltfGround(*pSoldier);
+
 	//if we are to call TacticalRemoveSoldier after adding the corpse
 	if( fRemoveMerc )
 	{
@@ -1114,6 +1118,7 @@ BOOLEAN TurnSoldierIntoCorpse( SOLDIERTYPE *pSoldier, BOOLEAN fRemoveMerc, BOOLE
 	//if ( pSoldier->bTeam == gbPlayerNum )
 	if ( iCorpseID != -1 )
 	{
+		GltfCorpseChanged(iCorpseID, true, groundProgress);
 		MakeCorpseVisible( pSoldier, &( gRottingCorpse[ iCorpseID ] ) );
 	}
 

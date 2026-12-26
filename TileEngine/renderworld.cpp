@@ -2225,7 +2225,14 @@ static void RenderTiles(UINT32 uiFlags, INT32 iStartPointX_M, INT32 iStartPointY
 								}
 
 								SGPRect gltfBounds{};
-								const bool gltfDrawn = !fTileInvisible &&
+								const bool gltfCorpse = !fTileInvisible && (uiLevelNodeFlags & LEVELNODE_ROTTINGCORPSE) &&
+                                    !(uiLevelNodeFlags & LEVELNODE_ERASEZ) && pNode->pAniTile &&
+                                    DrawGltfCorpse(pNode->pAniTile->uiUserData, hVObject, usImageIndex,
+                                        sXPos, sYPos, gClippingRect, reinterpret_cast<UINT16*>(pDestBuf),
+                                        gpZBuffer, uiDestPitchBYTES, sZLevel, fZBlitter, fZWrite, fObscuredBlitter,
+                                        (uiFlags & TILES_DIRTY) != 0, gltfBounds, sMultiTransShadowZBlitterIndex);
+                                const bool gltfDrawn = gltfCorpse || (!fTileInvisible &&
+                                    !(uiLevelNodeFlags & LEVELNODE_ROTTINGCORPSE) &&
 									(uiRowFlags == TILES_DYNAMIC_MERCS || uiRowFlags == TILES_DYNAMIC_HIGHMERCS ||
 									 (uiRowFlags == TILES_DYNAMIC_STRUCT_MERCS && fMultiTransShadowZBlitter)) &&
 									!(uiLevelNodeFlags & (LEVELNODE_DISPLAY_AP | LEVELNODE_ERASEZ | LEVELNODE_LASTDYNAMIC)) &&
@@ -2233,7 +2240,7 @@ static void RenderTiles(UINT32 uiFlags, INT32 iStartPointX_M, INT32 iStartPointY
 										gClippingRect, reinterpret_cast<UINT16*>(pDestBuf), gpZBuffer,
 										uiDestPitchBYTES, sZLevel, fZBlitter, fZWrite || fMultiTransShadowZBlitter, fObscuredBlitter,
 										(uiFlags & TILES_DIRTY) != 0, gltfBounds,
-										fMultiTransShadowZBlitter ? sMultiTransShadowZBlitterIndex : -1);
+										fMultiTransShadowZBlitter ? sMultiTransShadowZBlitterIndex : -1));
 
 								using namespace LogicalBodyTypes;
 								static BodyTypeDB * bodyTypeDB = &BodyTypeDB::Instance();

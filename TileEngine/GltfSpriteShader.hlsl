@@ -212,6 +212,10 @@ uint PS(Output v) : SV_Target {
         float4 ramp = curve[(uint)(saturate(1-1/(1+direct+v.light.y))*1024+0.5)];
         light = gear ? ramp.zw : ramp.xy;
     }
+    // RGB occupies bits 0..23. Palette words use 20..28 for lighting,
+    // leaving bit 16 free between tint and palette index.
+    if (flags & 32) tag |= slot ? 0x10000u : 0x10000000u;
+    if (slot && cutoff > 0) sampleColor(v);
     if (slot)
         return tag | 0x20000000u | tint | (slot<<17) | ((uint)min(511,light.y*64+0.5)<<20);
     if (!(flags & 8)) return tag | 0x08000000u | tint;
@@ -284,6 +288,9 @@ uint3 unpackRGB(uint c) {
     return ((bits>>max(shifts.xyz,0))<<max(-shifts.xyz,0)) & 255;
 }
 // Manhattan distance to transparency, including the cell boundary.
+bool outlined(uint raw) {
+    return raw != 0 && !(raw & ((raw & 0x20000000u) ? 0x10000u : 0x10000000u));
+}
 uint edgeType(uint cell, int2 p, bool grid) {
     uint radius=style.x+style.y;
     if (!radius) return 0;
@@ -292,7 +299,7 @@ uint edgeType(uint cell, int2 p, bool grid) {
     [loop] for (int d=1;d<=int(radius);++d) {
         [loop] for (int x=-d;x<d;++x) {
             int y=d-abs(x);
-            if (!sampleBody(cell,p+int2(x,y),grid) || !sampleBody(cell,p-int2(x,y),grid))
+            if (!outlined(sampleBody(cell,p+int2(x,y),grid)) || !outlined(sampleBody(cell,p-int2(x,y),grid)))
                 return d<=int(style.x) ? 1 : 2;
         }
     }
@@ -301,9 +308,9 @@ uint edgeType(uint cell, int2 p, bool grid) {
 uint finishPixel(uint cell, uint2 p, bool grid) {
     uint raw=sampleBody(cell,p,grid);
     if (!raw) return 0x10000u;
-    uint edge=edgeType(cell,p,grid);
+    uint edge=outlined(raw) ? edgeType(cell,p,grid) : 0;
     if (raw & 0x20000000u)
-        return (raw & 0xfffffu) | (((raw>>20)&511u)<<22) | (edge<<20);
+        return (raw & 0xeffffu) | (((raw>>20)&511u)<<22) | (edge<<20);
     uint c=(raw&0x08000000u) ? raw&65535 : packRGB(uint3(raw,raw>>8,raw>>16)&255);
     uint gear=(raw>>30)&1;
     if (style[2+gear]) {

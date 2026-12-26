@@ -1,6 +1,6 @@
 # JA2 1.13 tactical 3D characters • engineering handoff
 
-Snapshot updated 17 December 2026 after the 21:03 A9 run. Branch **`taro-3d-characters`**, implementation through **`0b2b65cf6`**. This document consolidates the earlier asset and animation guide with the later performance work. The snapshot is specific to the author's Windows checkout.
+Performance snapshot recorded 17 December 2026 after the 21:03 A9 run. Branch **`taro-3d-characters`**, implementation through **`0b2b65cf6`**. This document consolidates the earlier asset and animation guide with the later performance work. The snapshot is specific to the author's Windows checkout.
 
 **Current position.** The instrumented x86 Debug build averaged **0.139 ms per game loop** for character drawing and bounds at 3.83 characters reaching drawing on average. The latest A9 preload produced 5,472 sprites in 641 ms. No tracked missing sprites, late predictions or missed equipment notifications were recorded in that run. Fourteen animation states from the latest run still need diagnosis, ten owner-supplied GLBs are absent, and large-battle, eviction-pressure and full-game Release results remain open.
 
@@ -65,7 +65,7 @@ The active `gamedir/Ja2.ini` selected `vfs_config.JA2113.ini`. Data paths below 
 
 | Resource | Purpose |
 |---|---|
-| [GltfSoldierGuide.md](GltfSoldierGuide.md) | Existing artist and modder guide. Predates some sling, transition and fallback changes. Check live code for differences. |
+| [GltfSoldierGuide.md](GltfSoldierGuide.md) | Updated 18 December. Start with the [player walkthrough](GltfSoldierGuide.md#just-want-to-play) or [performance and preload](GltfSoldierGuide.md#10-performance-and-preload). The modder sections cover export checks, palette preservation, equipment recovery, muzzle flashes and inventory slots. |
 | [Interactive state and surface browser](AnimationStateSurfaceReference.html) and [text reference](AnimationStateSurfaceReference.md) | Look up JA2 state/surface combinations. A base table entry is a candidate before item, water and other substitutions. |
 | [MercenaryAnimationCoverage.md](MercenaryAnimationCoverage.md) | Production checklist and Photobooth candidates. Historical coverage estimates are not a live list of implemented clips. |
 | [CharacterModels.xml](gamedir/Data-1.13/TableData/CharacterModels.xml) | Bodies, materials, gear, model families, selection rules, defaults, filters and variants. Supersedes the old separate mesh and equipment tables. |
@@ -98,6 +98,26 @@ Two-handed defaults try class rules first. RIFLECLASS and MGCLASS use GenericRif
 **Next useful validation.** Test the current Debug executable in a real save. Verify Shadow's corrected AK, vest and helmet, then test a missing or invalid specific model with an isolated in-memory test fixture. Avoid damaging the author's GLBs. Try a broken class default as well. Validate the returned parts or pixels, since a cached key by itself cannot prove all attachments rendered. Add a repeatable regression test if continuing this work.
 
 Prior temporary C++ checks sampled three times in each of 13 actions. They exercised missing assets, removed skinning, malformed indices after partial preparation, preserved vest/helmet, distinct shared defaults and one/two-hand socket attachment using an in-memory substitute. All 39 pose cases passed. Earlier sling testing exercised 312 combinations of four models, 13 actions, three times and two offsets. These were temporary harnesses with test doubles, not a committed suite or an in-game visual pass. The Debug build linked successfully after the recovery changes. The owner has tested earlier GPU movement and gear changes. Do not claim full gameplay validation of the latest recovery or one-handed art.
+
+### Inventory and XML reference (20 December 2026)
+
+The [modder guide, section 7](GltfSoldierGuide.md#inventory-slot-reference) lists all 55 soldier slots, engine constants, XML values, pocket owners, local indices and classic inventory availability. This documentation update adds no gameplay measurements or renderer changes.
+
+| IDs | Meaning | Accepted XML names in ID order |
+|---|---|---|
+| 0-2 | Helmet, body armour, leg armour | `helmet`, `vest`, `legs` |
+| 3-4 | Face gear | Numeric only |
+| 5-6 | Main and secondary hands | `hand`, `offhand` |
+| 7-9 | Load-bearing vest and thigh rigs | `lbevest`, `leftholster`, `rightholster` |
+| 10-12 | Combat pack, backpack and slung gun | `combatpack`, `backpack`, `sling` |
+| 13 | Knife | Numeric only |
+| 14-20, 21-24, 25-54 | Big, medium and small pocket contents respectively | Numeric only |
+
+[Item Types.h](Tactical/Item%20Types.h) defines `INVENTORY_SLOT`. Use `icLBE` for the carrier, `icPocket` for its zero-based pocket index and `oldInv` for the 19 classic positions (0-6, 14-17 and 25-32). For example, slot 11 selects the backpack itself and slot 17 selects its first big pocket in the new inventory system.
+
+In [GltfSoldier.cpp](TileEngine/GltfSoldier.cpp), `EquipmentFilters::ParseSlot` accepts 11 aliases and unsigned numeric IDs. Equipment lookup skips out-of-range slots and skips the sling in classic mode for both equipped items and attachments. A slot on an `EquipmentFamily` filter must agree with the family definition. `placement="equipped"` checks the slot item by default, `attachment` searches its attachments and `both` checks both. The socket or skin determines where the model appears.
+
+**Optional follow-up.** `face1`, `face2` and `knife` were suggested as aliases. They remain unimplemented. Use `slot="3"`, `slot="4"` and `slot="13"` today. If adding aliases, check numeric equivalence in family definitions and filters, then update both guides.
 
 ## 4. Runtime map
 
