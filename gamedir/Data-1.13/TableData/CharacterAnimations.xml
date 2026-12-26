@@ -56,7 +56,7 @@
     playback="normalized" speed="1.5" loop="false"
     action="Standing - Death - head pop"
     file="ANIMS\Gltf\Animations\death stand head pop.glb"
-    fps="10" timeline="fit">
+    fps="24" timeline="fit">
 
     <!-- Frames use the body fps, starting at 1. Two cues fit the whole effect
          between them. The range takes priority over speed, delay, sync and loop.
@@ -69,7 +69,7 @@
               startFrame="1" endFrame="10" fps="24" scale="1.5"
               mode="fixed" bone="DEF-spine.006" origin="0 1.91 0"  offset="0 0.13 0" lighting="false"/>
     <Particle file="ANIMS\Gltf\Effects\head_pop_blood_squirt.glb" gore="true"
-              startFrame="1" endFrame="48" timeline="absolute" mode="model" sync="true" />
+              startFrame="1" endFrame="49" timeline="fit" mode="model" />
     <GroundEffect file="ANIMS\Gltf\Effects\head pop blood pool.glb"
                   startFrame="40" endFrame="58" fps="24" hold="true" persist="true"
                   opacity="1" scale="1" lighting="false" outline="false" />

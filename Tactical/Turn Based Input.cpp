@@ -2391,7 +2391,7 @@ void GetKeyboardInput( UINT32 *puiNewEvent )
                 else
                 {
                     gszMsgBoxInputString[0] = 0;
-                    DoMessageBox(MSG_BOX_BASIC_SMALL_BUTTONS, L"3D animation state (e.g. JFK_HITDEATH), blank to replay, STOP to cancel",
+                    DoMessageBox(MSG_BOX_BASIC_SMALL_BUTTONS, L"Animation and optional FPS (JFK_HITDEATH 10), blank to replay, STOP to cancel",
                         GAME_SCREEN, MSG_BOX_FLAG_INPUTBOX, AnimationPreviewCallback, NULL);
                 }
                 continue;

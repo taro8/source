@@ -8318,7 +8318,7 @@ struct AnimationPreview
     UINT16 slot = 0;
     UINT32 owner = 0, requested = 0;
     std::optional<UINT32> started;
-    double finish = 0;
+    double finish = 0, fps = 0;
     PlaybackClock clock;
     bool Matches(const SOLDIERTYPE& soldier) const
     {
@@ -8330,13 +8330,20 @@ static AnimationPreview preview;
 const wchar_t* DebugGltfPreview(SOLDIERTYPE* soldier, const wchar_t* name)
 {
     static int previous = -1;
-    std::string text;
+    static double previousFps = 0;
+    std::string command;
     for (; *name; ++name)
     {
-        if (*name == L' ' || *name == L'\t') continue;
         if (*name > 127) return L"Use an animation state from CharacterAnimations.xml.";
-        text += char(*name >= 'a' && *name <= 'z' ? *name - 'a' + 'A' : *name);
+        command += char(*name >= 'a' && *name <= 'z' ? *name - 'a' + 'A' : *name);
     }
+    std::istringstream input(command);
+    std::string text;
+    input >> text;
+    double fps = text.empty() ? previousFps : 0;
+    if (!(input >> std::ws).eof() &&
+        (!(input >> fps) || !std::isfinite(fps) || fps < 1 || fps > 240 || !(input >> std::ws).eof()))
+        return L"Use an animation name and optional FPS from 1 to 240.";
     if (text == "STOP")
     {
         preview = {};
@@ -8359,7 +8366,9 @@ const wchar_t* DebugGltfPreview(SOLDIERTYPE* soldier, const wchar_t* name)
         for (const auto& layer : clip->particles)
             if (layer.particleGore) return L"This preview requires blood and gore enabled.";
     previous = state;
+    previousFps = fps;
     preview = {};
+    preview.fps = fps ? fps : clip->samplesPerSecond;
     preview.clip = clip;
     preview.slot = soldier->ubID;
     preview.owner = soldier->uiUniqueSoldierIdValue;
@@ -9038,15 +9047,17 @@ bool DrawGltfSoldier(const SOLDIERTYPE& soldier, UINT16 surface, UINT16 frame,
         if (!preview.started)
         {
             preview.started = now;
-            preview.finish = duration / clipConfig->speed + 1.5;
+            // Preview the authored frames independently of tactical playback speed.
+            preview.finish = duration * fps / preview.fps + 1.5;
             preview.clock.shotActive = true;
         }
         elapsed = now - *preview.started;
         clock = &preview.clock;
         clock->elapsed = elapsed;
-        const double seconds = elapsed * .001 * clipConfig->speed;
+        const double framePosition = elapsed * preview.fps / 1000.0;
         span.count = 1 + static_cast<unsigned>(std::round(duration * fps));
-        key->time = seconds >= duration ? range.last : IndependentSample(start, std::floor(seconds * fps), fps);
+        key->time = framePosition >= duration * fps ? range.last
+            : IndependentSample(start, std::floor(framePosition), clipConfig->samplesPerSecond);
     }
 #endif
     const double pose = TimelinePose(*clipConfig, range, key->time);
