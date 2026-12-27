@@ -1054,7 +1054,7 @@ static UINT8 GetCurrentSuitabilityForItem( INT8 bArmsDealer, UINT16 usItemIndex,
 	if (ubItemCoolness > ubMaxCoolness)
 	{
 		// Only the progression gate may admit rare used stock. Preserve earlier exclusions.
-		if (bArmsDealer == bobbyRaysID && fUsed && ubItemCoolness <= 10 &&
+		if (!is_networked && bArmsDealer == bobbyRaysID && fUsed && ubItemCoolness <= 10 &&
 			(brUsedStock.maxItems >= 0 || (gGameExternalOptions.ubBRUsedRareChance &&
 			 ubItemCoolness - ubMaxCoolness <= gGameExternalOptions.ubBRUsedExtraLevels)))
 			levelsAhead = (UINT8)(ubItemCoolness - ubMaxCoolness);
@@ -1088,6 +1088,8 @@ int BRUsedLevelsAhead(UINT16 item)
 
 UINT8 RollBRUsedCondition()
 {
+	if (is_networked)
+		return 20 + (UINT8)Random(60);
 	const auto& options = gGameExternalOptions;
 	const int low = options.ubBRUsedMinCondition;
 	const int high = options.ubBRUsedMaxCondition;
@@ -1096,6 +1098,8 @@ UINT8 RollBRUsedCondition()
 
 UINT8 RollBRUsedSellerPercent()
 {
+	if (is_networked)
+		return 0; // No seller roll or extra random draw in multiplayer.
 	const auto& options = gGameExternalOptions;
 	const int low = options.ubBRUsedSellerMin;
 	const int high = options.ubBRUsedSellerMax;
@@ -1104,6 +1108,9 @@ UINT8 RollBRUsedSellerPercent()
 
 UINT16 BRUsedPrice(UINT16 item, UINT8 condition, UINT8 sellerPercent)
 {
+	if (is_networked)
+		return (UINT16)(Item[item].usPrice * (.5 + .5 * condition / 100) + .5);
+
 	const auto& options = gGameExternalOptions;
 	UINT8 levelsAhead = 0;
 	if ((brUsedStock.maxItems >= 0 || options.ubBRUsedRareChance) && options.ubBRUsedPremium)
@@ -1116,7 +1123,7 @@ UINT16 BRUsedPrice(UINT16 item, UINT8 condition, UINT8 sellerPercent)
 	const UINT32 percent = sellerPercent ? sellerPercent : 100;
 	const UINT64 scaled = (UINT64)Item[item].usPrice * rate * percent;
 	const UINT32 price = (UINT32)((scaled + 500000) / 1000000);
-	if (!price && sellerPercent && sellerPercent < 100 && Item[item].usPrice)
+	if (!price && Item[item].usPrice)
 		return 1;
 	return (UINT16)(price > 65535 ? 65535 : price);
 }

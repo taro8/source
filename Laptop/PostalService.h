@@ -98,6 +98,7 @@ typedef struct
 	UINT16	usItemIndex;
 	UINT8	ubNumber;
 	INT8	bItemQuality;
+	UINT16	usUnitPrice; // Zero for legacy packages without a checkout price.
 } ShipmentPackageStruct;
 typedef ShipmentPackageStruct& RefToShipmentPackageStruct;
 typedef ShipmentPackageStruct* PShipmentPackageStruct;
@@ -199,7 +200,7 @@ class CPostalService
 public:
 	// Shipment management
 	UINT16 CreateNewShipment(UINT16 usDestinationID, UINT8  ubDeliveryMethodIndex, INT16 sSenderID);
-	BOOLEAN AddPackageToShipment(UINT16 usShipmentID, UINT16 usItemIndex, UINT8 ubNumber, INT8 bItemQuality); 
+	BOOLEAN AddPackageToShipment(UINT16 usShipmentID, UINT16 usItemIndex, UINT8 ubNumber, INT8 bItemQuality, UINT16 usUnitPrice = 0);
 	BOOLEAN SendShipment(UINT16 usShipmentID);
 	BOOLEAN DeliverShipment(UINT16 usShipmentID);
 	BOOLEAN DeliverShipmentForMultiplayer(UINT16 usShipmentID);

@@ -299,37 +299,13 @@ void RenderBobbyRShipments()
 
 	if(giBobbyRShipmentSelectedShipment != -1) 
 	{
-		ShipmentPackageListIterator spli = gShipmentTable[giBobbyRShipmentSelectedShipment]->ShipmentPackages.begin();
-		int j;
-		for(unsigned i = 0; i < gShipmentTable[giBobbyRShipmentSelectedShipment]->ShipmentPackages.size(); i++, spli++)
+		const auto& packages = gShipmentTable[giBobbyRShipmentSelectedShipment]->ShipmentPackages;
+		for (size_t i = 0; i < packages.size() && i < 100; ++i)
 		{
-			brps[i].bItemQuality = ((ShipmentPackageStruct)*spli).bItemQuality;
-			brps[i].ubNumberPurchased = ((ShipmentPackageStruct)*spli).ubNumber;
-			brps[i].usItemIndex = ((ShipmentPackageStruct)*spli).usItemIndex;
-			brps[i].fUsed = (((ShipmentPackageStruct)*spli).bItemQuality < 100);
-
-			if(brps[i].fUsed)
-			{
-				for(j=0; j < MAXITEMS; j++)
-				{
-					if(LaptopSaveInfo.BobbyRayUsedInventory[j].usItemIndex == brps[i].usItemIndex)
-					{
-						break;
-					}
-				}
-				brps[i].usBobbyItemIndex = j;
-			}
-			else
-			{
-				for(j=0; j < MAXITEMS; j++)
-				{
-					if(LaptopSaveInfo.BobbyRayInventory[j].usItemIndex == brps[i].usItemIndex)
-					{
-						break;
-					}
-				}
-				brps[i].usBobbyItemIndex = j;
-			}
+			brps[i].bItemQuality = packages[i].bItemQuality;
+			brps[i].ubNumberPurchased = packages[i].ubNumber;
+			brps[i].usItemIndex = packages[i].usItemIndex;
+			brps[i].fUsed = packages[i].bItemQuality < 100;
 		}
 	}
 	

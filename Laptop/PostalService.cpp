@@ -2,6 +2,7 @@
 #include "Structure Wrap.h"
 #include "Tactical Save.h"
 #include "PostalService.h"
+#include <cstddef>
 #include "strategic.h"
 #include "strategicmap.h"
 #include "random.h"
@@ -177,7 +178,7 @@ UINT16 CPostalService::CreateNewShipment(UINT16 usDestinationID, UINT8  ubDelive
 	return usNewID;
 }
 
-BOOLEAN CPostalService::AddPackageToShipment(UINT16 usShipmentID, UINT16 usItemIndex, UINT8 ubNumber, INT8 bItemQuality)
+BOOLEAN CPostalService::AddPackageToShipment(UINT16 usShipmentID, UINT16 usItemIndex, UINT8 ubNumber, INT8 bItemQuality, UINT16 usUnitPrice)
 {
 	if(	usShipmentID > _UsedShipmentIDList.size() ||
 		!_UsedShipmentIDList[usShipmentID])
@@ -203,6 +204,7 @@ BOOLEAN CPostalService::AddPackageToShipment(UINT16 usShipmentID, UINT16 usItemI
 	sps.usItemIndex = usItemIndex;
 	sps.ubNumber = ubNumber;
 	sps.bItemQuality = bItemQuality;
+	sps.usUnitPrice = usUnitPrice;
 
 	SHIPMENT(sli).ShipmentPackages.push_back(sps);
 
@@ -812,6 +814,10 @@ BOOLEAN CPostalService::RegisterDeliveryCallback(INT16 sSenderID, PtrToDeliveryC
 	return TRUE;
 }
 
+// Old saves contain the first four bytes only. The package size is in the list header.
+static constexpr UINT32 legacyPackageSize = offsetof(ShipmentPackageStruct, usUnitPrice);
+static_assert(legacyPackageSize == 4 && sizeof(ShipmentPackageStruct) == 6, "Unexpected shipment layout");
+
 BOOLEAN CPostalService::LoadShipmentListFromSaveGame(CHAR8** ppBuffer)
 {
 	ShipmentListSaveFileDataHeaderStruct sls;
@@ -828,6 +834,10 @@ BOOLEAN CPostalService::LoadShipmentListFromSaveGame(CHAR8** ppBuffer)
 	}
 
 	ShipmentPackageStruct		sps;
+
+	if (sls.uiNumberOfShipments && sls.uiPackageDataSize != legacyPackageSize &&
+		sls.uiPackageDataSize != sizeof(ShipmentPackageStruct))
+		return FALSE;
 
 	for ( int i = 0; i < (int)sls.uiNumberOfShipments; i++ )
 	{
@@ -860,7 +870,7 @@ BOOLEAN CPostalService::LoadShipmentListFromSaveGame(CHAR8** ppBuffer)
 		for ( int j = 0; j < (int)sfs.uiNumberOfPackages; j++ )
 		{
 			memset(&sps, 0, sizeof(ShipmentPackageStruct));
-			if ( !LoadDataFromBuffer(&sps, *ppBuffer, sizeof(ShipmentPackageStruct), "Postal Shipment Package") )
+			if ( !LoadDataFromBuffer(&sps, *ppBuffer, sls.uiPackageDataSize, "Postal Shipment Package") )
 			{
 				return(FALSE);
 			}
@@ -877,7 +887,11 @@ BOOLEAN CPostalService::SaveShipmentListToSaveGameFile(HWFILE hFile)
 	ShipmentListSaveFileDataHeaderStruct sls;
 
 	sls.uiNumberOfShipments = _Shipments.size();
-	sls.uiPackageDataSize	= sizeof(ShipmentPackageStruct);
+	sls.uiPackageDataSize = legacyPackageSize;
+	for (const auto& shipment : _Shipments)
+		for (const auto& package : shipment.ShipmentPackages)
+			if (package.usUnitPrice)
+				sls.uiPackageDataSize = sizeof(ShipmentPackageStruct);
 	sls.uiShipmentDataSize	= sizeof(ShipmentSaveFileDataStruct);
 
 	UINT32 uiBytesWritten=0;
@@ -894,7 +908,6 @@ BOOLEAN CPostalService::SaveShipmentListToSaveGameFile(HWFILE hFile)
 
 	ShipmentListIterator	sli = _Shipments.begin();
 	ShipmentSaveFileDataStruct	sfs;
-	ShipmentPackageStruct		sps;
 
 	while(sli != _Shipments.end() )
 	{
@@ -918,14 +931,10 @@ BOOLEAN CPostalService::SaveShipmentListToSaveGameFile(HWFILE hFile)
 
 		for(int i = 0; i < (int)SHIPMENT(sli).ShipmentPackages.size(); i++)
 		{
-			memset(&sps, 0, sizeof(ShipmentPackageStruct));
+			auto& package = SHIPMENT(sli).ShipmentPackages[i];
 			uiBytesWritten = 0;
-
-			sps.bItemQuality	= SHIPMENT(sli).ShipmentPackages[i].bItemQuality;
-			sps.ubNumber		= SHIPMENT(sli).ShipmentPackages[i].ubNumber;
-			sps.usItemIndex		= SHIPMENT(sli).ShipmentPackages[i].usItemIndex;
-			FileWrite(hFile, &sps, sizeof(ShipmentPackageStruct), &uiBytesWritten);
-			if(uiBytesWritten != sizeof(ShipmentPackageStruct))
+			FileWrite(hFile, &package, sls.uiPackageDataSize, &uiBytesWritten);
+			if(uiBytesWritten != sls.uiPackageDataSize)
 			{
 				return FALSE;
 			}

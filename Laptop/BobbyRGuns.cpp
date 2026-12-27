@@ -247,7 +247,7 @@ UINT32		guiGunBackground;
 UINT32		guiGunsGrid;
 UINT32		guiBrTitle;
 UINT16		gusCurWeaponIndex;
-UINT8			gubCurPage;
+UINT16			gubCurPage;
 UINT8			ubCatalogueButtonValues[] = {
 							LAPTOP_MODE_BOBBY_R_GUNS,
 							LAPTOP_MODE_BOBBY_R_AMMO,
@@ -258,7 +258,7 @@ UINT8			ubCatalogueButtonValues[] = {
 UINT16		gusLastItemIndex=0;
 UINT16		gusFirstItemIndex=0;
 UINT8			gubNumItemsOnScreen;
-UINT8			gubNumPages;
+UINT16			gubNumPages;
 UINT8			gubNumPagesMod;
 
 
@@ -2682,7 +2682,7 @@ void SetFirstLastPagesForNew( UINT32 uiClassMask, INT32 iFilter, INT32 iSubFilte
 
 	gusFirstItemIndex = (UINT16)sFirst;
 	gusLastItemIndex = (UINT16)sLast;
-	gubNumPages = (UINT8)( ubNumItems / (FLOAT)BOBBYR_NUM_WEAPONS_ON_PAGE );
+	gubNumPages = ubNumItems / BOBBYR_NUM_WEAPONS_ON_PAGE;
 	gubNumPagesMod = ubNumItems % BOBBYR_NUM_WEAPONS_ON_PAGE;
 	if( gubNumPagesMod != 0 )
 		gubNumPages += 1;
@@ -2782,7 +2782,7 @@ void SetFirstLastPagesForUsed(INT32 iFilter)
 
 	gusFirstItemIndex = (UINT16)sFirst;
 	gusLastItemIndex = (UINT16)sLast;
-	gubNumPages = (UINT8)( ubNumItems / (FLOAT)BOBBYR_NUM_WEAPONS_ON_PAGE );
+	gubNumPages = ubNumItems / BOBBYR_NUM_WEAPONS_ON_PAGE;
 	gubNumPagesMod = ubNumItems % BOBBYR_NUM_WEAPONS_ON_PAGE;
 	if( gubNumPagesMod != 0 )
 		gubNumPages += 1;

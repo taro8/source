@@ -1019,7 +1019,6 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 	CHAR16	sBack[400];
 	CHAR16	sTemp[20];
 	UINT16	usPosY, usPosX, usHeight;
-	UINT32	uiStartLoc=0;
 	UINT32	uiTotal;
 	UINT16	usStringLength;
 	UINT16	usPixLength;
@@ -1071,6 +1070,22 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 		return;
 	}
 
+	const auto unitPrice = [&](UINT16 index) -> UINT16
+	{
+		const auto& purchase = pBobbyRayPurchase[index];
+		if (!purchase.ubNumberPurchased)
+			return 0;
+		if (fCalledFromOrderPage)
+			return CalcBobbyRayCost(purchase.usItemIndex, purchase.usBobbyItemIndex, purchase.fUsed);
+
+		const auto& package = gShipmentTable[iOrderNum]->ShipmentPackages[index];
+		if (package.usUnitPrice)
+			return package.usUnitPrice;
+		// Old saves lack the paid price. Estimate from shipped condition, never live inventory.
+		const UINT16 base = Item[package.usItemIndex].usPrice;
+		return purchase.fUsed ? (UINT16)(base * (.5 + .5 * package.bItemQuality / 100) + .5) : base;
+	};
+
 	//loop through the array of purchases to display only the items that are purchased
 	usPosY = usGridY+BOBBYR_GRID_FIRST_COLUMN_Y + 4;
 	for(i=gubPurchaseAtTopOfList; i<gubPurchaseAtTopOfList + BOBBYR_NUM_DISPLAYED_ITEMS ; i++)
@@ -1090,17 +1105,6 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 			//weight
 			swprintf( sTemp, L"%3.1f", GetWeightBasedOnMetricOption( Item[ pBobbyRayPurchase[i].usItemIndex ].ubWeight ) / (FLOAT)( 10.0 ) * pBobbyRayPurchase[i].ubNumberPurchased );
 			DrawTextToScreen(sTemp, (UINT16)(usGridX+BOBBYR_GRID_SECOND_COLUMN_X-2), usPosY, BOBBYR_GRID_SECOND_COLUMN_WIDTH, BOBBYR_ORDER_DYNAMIC_TEXT_FONT, BOBBYR_ORDER_DYNAMIC_TEXT_COLOR, FONT_MCOLOR_BLACK, FALSE, RIGHT_JUSTIFIED);
-
-			//Display Items Name
-			if( pBobbyRayPurchase[i].fUsed )
-			{
-				uiStartLoc = BOBBYR_ITEM_DESC_FILE_SIZE * LaptopSaveInfo.BobbyRayUsedInventory[ pBobbyRayPurchase[i].usBobbyItemIndex ].usItemIndex;
-			}
-			else
-			{
-				uiStartLoc = BOBBYR_ITEM_DESC_FILE_SIZE * LaptopSaveInfo.BobbyRayInventory[ pBobbyRayPurchase[i].usBobbyItemIndex ].usItemIndex;
-			}
-
 
 			if( pBobbyRayPurchase[i].fUsed )
 			{
@@ -1128,10 +1132,10 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 
 			DrawTextToScreen(sText, (UINT16)(usGridX+BOBBYR_GRID_THIRD_COLUMN_X+2), usPosY, BOBBYR_GRID_THIRD_COLUMN_WIDTH, BOBBYR_ORDER_DYNAMIC_TEXT_FONT, BOBBYR_ORDER_DYNAMIC_TEXT_COLOR, FONT_MCOLOR_BLACK, FALSE, LEFT_JUSTIFIED);
 
-			//unit price
-			DrawTextToScreen(FormatMoney(CalcBobbyRayCost(pBobbyRayPurchase[i].usItemIndex, pBobbyRayPurchase[i].usBobbyItemIndex, pBobbyRayPurchase[i].fUsed)).data(), (UINT16)(usGridX+BOBBYR_GRID_FOURTH_COLUMN_X-2), usPosY, BOBBYR_GRID_FOURTH_COLUMN_WIDTH, BOBBYR_ORDER_DYNAMIC_TEXT_FONT, BOBBYR_ORDER_DYNAMIC_TEXT_COLOR, FONT_MCOLOR_BLACK, FALSE, RIGHT_JUSTIFIED);
+			const UINT16 price = unitPrice(i);
+			DrawTextToScreen(FormatMoney(price).data(), (UINT16)(usGridX+BOBBYR_GRID_FOURTH_COLUMN_X-2), usPosY, BOBBYR_GRID_FOURTH_COLUMN_WIDTH, BOBBYR_ORDER_DYNAMIC_TEXT_FONT, BOBBYR_ORDER_DYNAMIC_TEXT_COLOR, FONT_MCOLOR_BLACK, FALSE, RIGHT_JUSTIFIED);
 
-			uiTotal += CalcBobbyRayCost( pBobbyRayPurchase[i].usItemIndex, pBobbyRayPurchase[i].usBobbyItemIndex, pBobbyRayPurchase[i].fUsed ) * pBobbyRayPurchase[i].ubNumberPurchased;
+			uiTotal = price * pBobbyRayPurchase[i].ubNumberPurchased;
 
 			DrawTextToScreen(FormatMoney(uiTotal).data(), (UINT16)(usGridX+BOBBYR_GRID_FIFTH_COLUMN_X-2), usPosY, BOBBYR_GRID_FIFTH_COLUMN_WIDTH, BOBBYR_ORDER_DYNAMIC_TEXT_FONT, BOBBYR_ORDER_DYNAMIC_TEXT_COLOR, FONT_MCOLOR_BLACK, FALSE, RIGHT_JUSTIFIED);
 
@@ -1145,7 +1149,7 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 		{
 			guidivisor++;
 		}
-		uiTotal = CalcBobbyRayCost( pBobbyRayPurchase[i].usItemIndex, pBobbyRayPurchase[i].usBobbyItemIndex, pBobbyRayPurchase[i].fUsed ) * pBobbyRayPurchase[i].ubNumberPurchased;
+		uiTotal = unitPrice(i) * pBobbyRayPurchase[i].ubNumberPurchased;
 			//add the current item total to the sub total
 			if( fCalledFromOrderPage )
 			{
@@ -2952,7 +2956,10 @@ BOOLEAN AddNewBobbyRShipment( BobbyRayPurchaseStruct *pPurchaseStruct, UINT16 us
 
 	for(int i=0; i < gGameExternalOptions.ubBobbyRayMaxPurchaseAmount && pPurchaseStruct[i].usItemIndex > 0; i++)
 	{
-		gPostalService.AddPackageToShipment(usID, pPurchaseStruct[i].usItemIndex, pPurchaseStruct[i].ubNumberPurchased, pPurchaseStruct[i].bItemQuality);
+		const auto& line = pPurchaseStruct[i];
+		const UINT16 price = fPurchasedFromBobbyR && line.fUsed && !is_networked
+			? CalcBobbyRayCost(line.usItemIndex, line.usBobbyItemIndex, TRUE) : 0;
+		gPostalService.AddPackageToShipment(usID, line.usItemIndex, line.ubNumberPurchased, line.bItemQuality, price);
 	}
 
 	gPostalService.SendShipment(usID);
