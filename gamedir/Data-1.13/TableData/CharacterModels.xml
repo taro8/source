@@ -39,6 +39,7 @@
   <Mesh id="MP5" file="ANIMS\Gltf\Meshes\weapon MP5.glb" />
 
   <Body type="REGMALE" mesh="regular-male" />
+  <Body type="STOCKYMALE" mesh="regular-male" />
 
   <!-- SHOULDER SLING (new inventory, slot 12)
     Export an Empty named "Shoulder weapon position" parented to the spine

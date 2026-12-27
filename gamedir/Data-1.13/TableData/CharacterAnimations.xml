@@ -49,7 +49,7 @@
        overrides go inside the corresponding Particle. Legacy attributes still
        work alone or alongside children. Model mode preserves baked coordinates
        without a bone transform. The neck effect includes its own empty frames. -->
-	<!-- REGMALE SMERC_JFK uses the first sample of corpseFile, without gear
+	<!-- REGMALE and STOCKYMALE share SMERC_JFK. Each uses the first sample of corpseFile, without gear
        or effects. For a multi-action file specify corpseClip="Action name".
        A missing pose leaves the original JA2 corpse in place. -->
   <Animation state="JFK_HITDEATH" surface="RGMDIE_JFK"
@@ -67,11 +67,11 @@
          Ground hold keeps the final pose. persist carries it onto the corpse. -->
     <Particle file="ANIMS\Gltf\Effects\head_pop_test.glb" gore="true"
               startFrame="1" endFrame="10" fps="24" scale="1.5"
-              mode="fixed" bone="DEF-spine.006" origin="0 1.91 0"  offset="0 0.13 0" lighting="false"/>
+              mode="fixed" bone="DEF-spine.006" origin="0 1.91 0"  offset="0 0.13 0" lighting="false" outline="false" />
     <Particle file="ANIMS\Gltf\Effects\head_pop_blood_squirt.glb" gore="true"
-              startFrame="1" endFrame="49" timeline="fit" mode="model" />
+              startFrame="1" endFrame="49" timeline="fit" mode="model" lighting="false" outline="false" />
     <GroundEffect file="ANIMS\Gltf\Effects\head pop blood pool.glb"
-                  startFrame="40" endFrame="64" fps="24" hold="true" persist="true"
+                  startFrame="44" endFrame="49" fps="24" hold="true" persist="true"
                   opacity="1" scale="1" lighting="false" outline="false" />
     <Corpse file="ANIMS\Gltf\Animations\corpse head pop.glb" startFrame="49" />
   </Animation>

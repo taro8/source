@@ -1674,7 +1674,8 @@ static void PreviewSelectedAnimation(const wchar_t* name)
 {
     SOLDIERTYPE* selected = nullptr;
     GetSoldier(&selected, gusSelectedSoldier);
-    ScreenMsg(FONT_MCOLOR_LTYELLOW, MSG_UI_FEEDBACK, L"%s", DebugGltfPreview(selected, name));
+    if (const auto* message = DebugGltfPreview(selected, name))
+        ScreenMsg(FONT_MCOLOR_LTYELLOW, MSG_UI_FEEDBACK, L"%s", message);
 }
 
 static void AnimationPreviewCallback(UINT8 result)

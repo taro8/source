@@ -8303,8 +8303,7 @@ GltfGroundProgress CaptureGltfGround(const SOLDIERTYPE& source)
 void GltfCorpseChanged(UINT32 index, bool created, GltfGroundProgress progress)
 {
     growingPools.erase(index);
-    if (created && index < gRottingCorpse.size() && gRottingCorpse[index].def.ubType == SMERC_JFK &&
-        gRottingCorpse[index].def.ubBodyType == REGMALE)
+    if (created && index < gRottingCorpse.size() && gRottingCorpse[index].def.ubType == SMERC_JFK)
     {
         growingPools.emplace(index, PoolClock{GetJA2Clock(), progress.seconds, progress.ended});
     }
@@ -8378,7 +8377,7 @@ const wchar_t* DebugGltfPreview(SOLDIERTYPE* soldier, const wchar_t* name)
     if (!clip->ground.particleFile.empty()) config.Load(clip->ground.particleFile);
     if (!clip->corpseFile.empty()) config.Load(clip->corpseFile);
     SetRenderFlags(RENDER_FLAG_FULL);
-    return L"3D preview. Ctrl+Alt+Shift+J replays.";
+    return nullptr;
 }
 #endif
 
@@ -8398,12 +8397,15 @@ void PreloadGltfMovement(const char* source)
 #endif
     for (auto& clock : clocks) clock = {};
     // Corpses are cached in the static world. Queue their GLBs before the
-    // first world pass, even for saves with no living regular male soldiers.
+    // first world pass, even if the sector contains only corpses.
     const auto corpse = config.clips.find(ClipKey(JFK_HITDEATH, RGMDIE_JFK));
-    const auto body = config.bodies.find(REGMALE);
-    if (corpse != config.clips.end() && !corpse->second.corpseFile.empty() && body != config.bodies.end())
+    if (corpse != config.clips.end() && !corpse->second.corpseFile.empty() &&
+        (config.bodies.count(REGMALE) || config.bodies.count(STOCKYMALE)))
     {
-        config.Load(body->second);
+        // Both body types use SMERC_JFK, but may have different model files.
+        for (const auto type : {REGMALE, STOCKYMALE})
+            if (const auto body = config.bodies.find(type); body != config.bodies.end())
+                config.Load(body->second);
         config.Load(corpse->second.corpseFile);
         if (!corpse->second.ground.particleFile.empty()) config.Load(corpse->second.ground.particleFile);
     }
@@ -9098,7 +9100,7 @@ bool DrawGltfCorpse(UINT32 index, HVOBJECT object, UINT16 frame,
 {
     if (index >= gRottingCorpse.size() || !gRottingCorpse[index].fActivated) return false;
     const auto& def = gRottingCorpse[index].def;
-    if (def.ubType != SMERC_JFK || def.ubBodyType != REGMALE || def.ubDirection >= 8 ||
+    if (def.ubType != SMERC_JFK || def.ubDirection >= 8 ||
         !gGameSettings.fOptions[TOPTION_BLOOD_N_GORE]) return false;
 
     auto& config = SoldierConfig();
