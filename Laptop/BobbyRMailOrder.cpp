@@ -1070,6 +1070,9 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 		return;
 	}
 
+	// A saved shipment can be larger than the current cart limit.
+	const UINT16 lineCount = fCalledFromOrderPage ? gGameExternalOptions.ubBobbyRayMaxPurchaseAmount
+		: (UINT16)min((size_t)100, gShipmentTable[iOrderNum]->ShipmentPackages.size());
 	const auto unitPrice = [&](UINT16 index) -> UINT16
 	{
 		const auto& purchase = pBobbyRayPurchase[index];
@@ -1088,7 +1091,7 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 
 	//loop through the array of purchases to display only the items that are purchased
 	usPosY = usGridY+BOBBYR_GRID_FIRST_COLUMN_Y + 4;
-	for(i=gubPurchaseAtTopOfList; i<gubPurchaseAtTopOfList + BOBBYR_NUM_DISPLAYED_ITEMS ; i++)
+	for (i = gubPurchaseAtTopOfList; i < lineCount && i < gubPurchaseAtTopOfList + BOBBYR_NUM_DISPLAYED_ITEMS; ++i)
 	{
 		//if the item was purchased
 //		if( BobbyRayPurchases[ i ].ubNumberPurchased )
@@ -1143,22 +1146,16 @@ void DisplayPurchasedItems( BOOLEAN fCalledFromOrderPage, UINT16 usGridX, UINT16
 		}
 	}
 	guidivisor = 0;
-	for (i=0;i<gGameExternalOptions.ubBobbyRayMaxPurchaseAmount; i++)
+	for (i = 0; i < lineCount; ++i)
 	{
-		if( pBobbyRayPurchase[i].ubNumberPurchased )
-		{
-			guidivisor++;
-		}
+		if (!pBobbyRayPurchase[i].ubNumberPurchased)
+			continue;
+		++guidivisor;
 		uiTotal = unitPrice(i) * pBobbyRayPurchase[i].ubNumberPurchased;
-			//add the current item total to the sub total
-			if( fCalledFromOrderPage )
-			{
-				guiSubTotal += uiTotal;
-			}
-			else
-			{
-				iSubTotal += uiTotal;
-			}
+		if (fCalledFromOrderPage)
+			guiSubTotal += uiTotal;
+		else
+			iSubTotal += uiTotal;
 	}
 	if (guidivisor != 0)
 	{
@@ -2954,9 +2951,11 @@ BOOLEAN AddNewBobbyRShipment( BobbyRayPurchaseStruct *pPurchaseStruct, UINT16 us
 	else
 		usID = gPostalService.CreateNewShipment(usDeliveryLoc, 2, JOHN_KULBA_SENDER_ID);
 
-	for(int i=0; i < gGameExternalOptions.ubBobbyRayMaxPurchaseAmount && pPurchaseStruct[i].usItemIndex > 0; i++)
+	for (int i = 0; i < gGameExternalOptions.ubBobbyRayMaxPurchaseAmount; ++i)
 	{
 		const auto& line = pPurchaseStruct[i];
+		if (!line.ubNumberPurchased || !line.usItemIndex)
+			continue;
 		const UINT16 price = fPurchasedFromBobbyR && line.fUsed && !is_networked
 			? CalcBobbyRayCost(line.usItemIndex, line.usBobbyItemIndex, TRUE) : 0;
 		gPostalService.AddPackageToShipment(usID, line.usItemIndex, line.ubNumberPurchased, line.bItemQuality, price);

@@ -774,6 +774,31 @@ namespace
 		entry->ubItemQuality = RollBRUsedCondition();
 		entry->ubSellerPercent = RollBRUsedSellerPercent();
 	}
+
+	bool RollUsedSupply(int supply, UINT8 chance)
+	{
+		for (int n = 0; n < supply; ++n)
+			if (Chance(chance))
+				return true;
+		return false;
+	}
+
+	// Draw without replacement. Never put a removed model back in the candidate pool.
+	// When all alternatives are exhausted, the same model gets a fresh seller offer.
+	void RotateOffers(Listings& current, Listings& alternatives, int count)
+	{
+		while (count-- > 0 && !current.empty())
+		{
+			auto* old = TakeListing(current);
+			if (alternatives.empty())
+				StockListing(old);
+			else
+			{
+				old->ubQtyOnHand = 0;
+				StockListing(TakeListing(alternatives));
+			}
+		}
+	}
 }
 
 static void RefreshBRUsedStock(bool initial)
@@ -815,9 +840,7 @@ static void RefreshBRUsedStock(bool initial)
 		}
 		// Estimate shelf size with the same supply rolls as starting stock. Only
 		// change selected slots so surviving listings keep their price and condition.
-		bool selected = false;
-		for (int n = 0; n < supply && !selected; ++n)
-			selected = Chance(chance);
+		const bool selected = RollUsedSupply(supply, chance);
 		if (bounded)
 		{
 			if (entry.ubQtyOnHand && cfg.swaps)
@@ -839,8 +862,8 @@ static void RefreshBRUsedStock(bool initial)
 		}
 		else if (entry.ubQtyOnHand)
 			ordinary.push_back(&entry);
-		else if (selected)
-			available.push_back(&entry);
+		else
+			(selected ? available : reserve).push_back(&entry);
 	}
 
 	int target = cfg.minItems + (cfg.maxItems > cfg.minItems ?
@@ -862,36 +885,40 @@ static void RefreshBRUsedStock(bool initial)
 			next = max(current - cfg.swaps, min(current + cfg.swaps, wanted));
 			next = max(low, min(high, next));
 		}
-		const int growth = max(0, next - current);
-		const int rotate = min(min(current, next), min(normalSupply - max(current, next),
-			max(0, cfg.swaps - max(next - current, current - next))));
-		for (int n = 0; n < rotate + max(0, current - next); ++n)
-			TakeListing(ordinary)->ubQtyOnHand = 0;
-		// Prefer successful supply rolls, then draw from other eligible items.
-		for (int n = 0; n < rotate + growth; ++n)
-			StockListing(TakeListing(available.empty() ? reserve : available));
+		desired = next;
 	}
-	else if (!initial && cfg.swaps)
+	if (bounded || (!initial && cfg.swaps))
 	{
-		const int delta = desired - (int)ordinary.size();
-		int remove = min(cfg.swaps, (int)ordinary.size());
-		int add = min(cfg.swaps, (int)available.size());
-		remove = min(remove, max(0, add - delta));
-		add = min(add, max(0, remove + delta));
-		while (remove-- > 0)
+		const int current = (int)ordinary.size();
+		const int change = desired - current;
+		const int growth = bounded ? max(0, change) : min(cfg.swaps, max(0, change));
+		const int shrink = bounded ? max(0, -change) : min(cfg.swaps, max(0, -change));
+		const int swaps = initial ? 0 : min(current - shrink, max(0, cfg.swaps - growth - shrink));
+
+		// Try unlisted models that missed the first supply roll before reusing a model.
+		// Fixed inventory bounds can draw from all eligible models. Supply-based
+		// inventory gives each remaining model one more set of supply rolls.
+		while (!reserve.empty() && (int)available.size() < growth + swaps)
+		{
+			auto* entry = TakeListing(reserve);
+			const UINT16 item = entry->usItemIndex;
+			if (bounded || RollUsedSupply(StoreInventory[item][BOBBY_RAY_USED],
+				ChanceOfItemTransaction(-1, item, DEALER_BUYING, TRUE)))
+				available.push_back(entry);
+		}
+		for (int n = 0; n < shrink; ++n)
 			TakeListing(ordinary)->ubQtyOnHand = 0;
-		while (add-- > 0)
+		for (int n = 0; n < growth; ++n)
 			StockListing(TakeListing(available));
+		RotateOffers(ordinary, available, swaps);
 	}
 
-	// Rotate one rare listing on partial updates, or all on full refreshes.
-	// Retain enough existing stock when the alternative pool is small.
-	const int keep = max(0, max(target - (int)candidates.size(),
-		cfg.swaps ? min(target, (int)rare.size()) - 1 : 0));
-	while ((int)rare.size() > keep)
+	// Resize first. Rotate only surviving offers, never those just added.
+	while ((int)rare.size() > target)
 		TakeListing(rare)->ubQtyOnHand = 0;
 	for (int n = (int)rare.size(); n < target && !candidates.empty(); ++n)
 		StockListing(TakeListing(candidates));
+	RotateOffers(rare, candidates, cfg.swaps ? 1 : (int)rare.size());
 }
 
 void DailyUpdateOfBobbyRaysUsedInventory()

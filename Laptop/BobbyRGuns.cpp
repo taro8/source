@@ -3033,8 +3033,7 @@ void UnPurchaseBobbyRayItem(UINT16	usItemNumber, BOOLEAN fAllItems )
 			BobbyRayPurchases[ ubPurchaseNumber ].ubNumberPurchased--;
 		else
 		{
-			BobbyRayPurchases[ ubPurchaseNumber ].ubNumberPurchased = 0;
-			BobbyRayPurchases[ ubPurchaseNumber ].usBobbyItemIndex = 0;
+			BobbyRayPurchases[ubPurchaseNumber] = BobbyRayPurchaseStruct{};
 		}
 	}
 }

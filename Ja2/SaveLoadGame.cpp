@@ -7404,8 +7404,7 @@ BOOLEAN LoadSavedGame( int ubSavedGameID )
 	//Dealtar's Airport Externalization
 	if( SaveGameHeader.uiSavedGameVersion >= AIRPORT_SAVEGAME_DATATYPE_CHANGE )
 	{
-		gPostalService.LoadShipmentListFromSaveGame(&fileBuffer);
-		if ( gfBufferLoadFailed )
+		if (!gPostalService.LoadShipmentListFromSaveGame(&fileBuffer) || gfBufferLoadFailed)
 		{
 			DebugMsg(TOPIC_JA2, DBG_LEVEL_3, String("gPostalService.LoadShipmentListFromSaveGame failed"));
 			MemFree(gpLoadBufferStart);
