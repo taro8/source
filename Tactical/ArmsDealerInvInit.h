@@ -41,6 +41,9 @@ INT8	GetDealersMaxItemAmount( UINT8 ubDealerID, UINT16 usItemIndex );
 
 DEALER_POSSIBLE_INV *GetPointerToDealersPossibleInventory( UINT16 ubArmsDealerID );
 
+UINT8 RollBRUsedCondition();
+UINT8 RollBRUsedSellerPercent();
+UINT16 BRUsedPrice(UINT16 item, UINT8 condition, UINT8 sellerPercent);
 UINT8 GetCurrentSuitabilityForItem( INT8 bArmsDealer, UINT16 usItemIndex );
 UINT8 ChanceOfItemTransaction( INT8 bArmsDealer, UINT16 usItemIndex, BOOLEAN fDealerSelling, BOOLEAN fUsed );
 BOOLEAN ItemTransactionOccurs( INT8 bArmsDealer, UINT16 usItemIndex, BOOLEAN fDealerSelling, BOOLEAN fUsed );

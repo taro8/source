@@ -12,6 +12,9 @@
 	#include "Game Clock.h"
 	#include "LaptopSave.h"
 	#include "random.h"
+	#include "BRUsedStock.h"
+	#include "connect.h"
+	#include <vector>
 	#include "Text.h"
 	#include "Multi Language Graphic Utils.h"
 //	#include "Utility.h"
@@ -597,6 +600,8 @@ void HandleBobbyRUnderConstructionAni( BOOLEAN fReset )
 
 
 
+static void RefreshBRUsedStock(bool initial);
+
 void InitBobbyRayInventory()
 {
 	//Initializes which NEW items can be bought at Bobby Rays
@@ -609,7 +614,10 @@ void InitBobbyRayInventory()
 	InitBobbyRayUsedInventory();
 
 	//Initializes the starting values for Bobby Rays USED Inventory
-	SetupStoreInventory( LaptopSaveInfo.BobbyRayUsedInventory, TRUE);
+	if (brUsedStock.maxTotal < 0 || is_networked)
+		SetupStoreInventory( LaptopSaveInfo.BobbyRayUsedInventory, TRUE);
+	if (brUsedStock.maxItems >= 0 && !is_networked)
+		RefreshBRUsedStock(true);
 }
 
 
@@ -746,8 +754,159 @@ void DailyUpdateOfBobbyRaysNewInventory()
 }
 
 
+namespace
+{
+	using Listings = std::vector<STORE_INVENTORY*>;
+
+	STORE_INVENTORY* TakeListing(Listings& pool)
+	{
+		const auto index = Random((UINT32)pool.size());
+		auto* entry = pool[index];
+		pool[index] = pool.back();
+		pool.pop_back();
+		return entry;
+	}
+
+	void StockListing(STORE_INVENTORY* entry)
+	{
+		entry->ubQtyOnHand = 1;
+		entry->fPreviouslyEligible = TRUE;
+		entry->ubItemQuality = RollBRUsedCondition();
+		entry->ubSellerPercent = RollBRUsedSellerPercent();
+	}
+}
+
+static void RefreshBRUsedStock(bool initial)
+{
+	const auto& cfg = brUsedStock;
+	Listings ordinary, available, reserve, rare, candidates;
+	const bool bounded = cfg.maxTotal >= 0;
+	int desired = 0;
+	for (int i = 0; i < LaptopSaveInfo.usInventoryListLength[BOBBY_RAY_USED]; ++i)
+	{
+		auto& entry = LaptopSaveInfo.BobbyRayUsedInventory[i];
+		const UINT16 item = entry.usItemIndex;
+		// Old saves may still have delayed orders. This mode fills slots immediately.
+		entry.ubQtyOnOrder = 0;
+		const int supply = StoreInventory[item][BOBBY_RAY_USED];
+		if (!supply || !CanDealerItemBeSoldUsed(item))
+		{
+			entry.ubQtyOnHand = 0;
+			continue;
+		}
+
+		const int gap = BRUsedLevelsAhead(item);
+		if (gap)
+		{
+			if (gap < cfg.minLevels || gap > cfg.maxLevels)
+				entry.ubQtyOnHand = 0;
+			else
+				(entry.ubQtyOnHand ? rare : candidates).push_back(&entry);
+			continue;
+		}
+		if (initial && !bounded)
+			continue;
+
+		const UINT8 chance = ChanceOfItemTransaction(-1, item, DEALER_BUYING, TRUE);
+		if (!chance)
+		{
+			entry.ubQtyOnHand = 0;
+			continue;
+		}
+		// Estimate shelf size with the same supply rolls as starting stock. Only
+		// change selected slots so surviving listings keep their price and condition.
+		bool selected = false;
+		for (int n = 0; n < supply && !selected; ++n)
+			selected = Chance(chance);
+		if (bounded)
+		{
+			if (entry.ubQtyOnHand && cfg.swaps)
+				ordinary.push_back(&entry);
+			else
+			{
+				entry.ubQtyOnHand = 0;
+				(selected ? available : reserve).push_back(&entry);
+			}
+			continue;
+		}
+		if (selected)
+			++desired;
+		if (!cfg.swaps)
+		{
+			entry.ubQtyOnHand = 0;
+			if (selected)
+				StockListing(&entry);
+		}
+		else if (entry.ubQtyOnHand)
+			ordinary.push_back(&entry);
+		else if (selected)
+			available.push_back(&entry);
+	}
+
+	int target = cfg.minItems + (cfg.maxItems > cfg.minItems ?
+		(int)Random(cfg.maxItems - cfg.minItems + 1) : 0);
+	if (bounded)
+	{
+		const int normalSupply = (int)(ordinary.size() + available.size() + reserve.size());
+		const int rareSupply = min(cfg.maxItems, (int)(rare.size() + candidates.size()));
+		// If ordinary supply is scarce, use extra rare slots only within their own cap.
+		target = min(rareSupply, max(target, cfg.minTotal - normalSupply));
+		const int low = min(normalSupply, max(0, cfg.minTotal - target));
+		const int high = min(normalSupply, cfg.maxTotal - target);
+		const int current = (int)ordinary.size();
+		const int wanted = low + (high > low ? (int)Random(high - low + 1) : 0);
+		int next = wanted;
+		if (!initial && cfg.swaps)
+		{
+			// Limit routine changes, but enforce the bounds after purchases or INI edits.
+			next = max(current - cfg.swaps, min(current + cfg.swaps, wanted));
+			next = max(low, min(high, next));
+		}
+		const int growth = max(0, next - current);
+		const int rotate = min(min(current, next), min(normalSupply - max(current, next),
+			max(0, cfg.swaps - max(next - current, current - next))));
+		for (int n = 0; n < rotate + max(0, current - next); ++n)
+			TakeListing(ordinary)->ubQtyOnHand = 0;
+		// Prefer successful supply rolls, then draw from other eligible items.
+		for (int n = 0; n < rotate + growth; ++n)
+			StockListing(TakeListing(available.empty() ? reserve : available));
+	}
+	else if (!initial && cfg.swaps)
+	{
+		const int delta = desired - (int)ordinary.size();
+		int remove = min(cfg.swaps, (int)ordinary.size());
+		int add = min(cfg.swaps, (int)available.size());
+		remove = min(remove, max(0, add - delta));
+		add = min(add, max(0, remove + delta));
+		while (remove-- > 0)
+			TakeListing(ordinary)->ubQtyOnHand = 0;
+		while (add-- > 0)
+			StockListing(TakeListing(available));
+	}
+
+	// Rotate one rare listing on partial updates, or all on full refreshes.
+	// Retain enough existing stock when the alternative pool is small.
+	const int keep = max(0, max(target - (int)candidates.size(),
+		cfg.swaps ? min(target, (int)rare.size()) - 1 : 0));
+	while ((int)rare.size() > keep)
+		TakeListing(rare)->ubQtyOnHand = 0;
+	for (int n = (int)rare.size(); n < target && !candidates.empty(); ++n)
+		StockListing(TakeListing(candidates));
+}
+
 void DailyUpdateOfBobbyRaysUsedInventory()
 {
+	if (!is_networked)
+	{
+		if (GetWorldDay() % brUsedStock.days != 0)
+			return;
+		if (brUsedStock.maxItems >= 0)
+		{
+			RefreshBRUsedStock(false);
+			return;
+		}
+	}
+
 	INT16 i;
 	UINT16 usItemIndex;
 	BOOLEAN fPrevElig;
@@ -787,7 +946,7 @@ void DailyUpdateOfBobbyRaysUsedInventory()
 					{
 						// eliminate the ordering delay and stock the items instantly!
 						// This is just a way to reward the player right away for making progress without the reordering lag...
-						AddFreshBobbyRayInventory( usItemIndex );
+						AddFreshBobbyRayInventory( usItemIndex + BOBBY_R_USED_PURCHASE_OFFSET );
 					}
 					else
 					{
@@ -862,7 +1021,7 @@ void AddFreshBobbyRayInventory( UINT16 usItemIndex )
 		usItemIndex -= BOBBY_R_USED_PURCHASE_OFFSET;
 		pInventoryArray = LaptopSaveInfo.BobbyRayUsedInventory;
 		fUsed = BOBBY_RAY_USED;
-		ubItemQuality = 20 + (UINT8) Random( 60 );
+		ubItemQuality = RollBRUsedCondition();
 	}
 	else
 	{
@@ -883,8 +1042,16 @@ void AddFreshBobbyRayInventory( UINT16 usItemIndex )
 
 	DebugMsg(TOPIC_JA2, DBG_LEVEL_3,String("AddFreshBobbyRayInventory: item = %d, qty on hand = %d, qty on order = %d", usItemIndex,pInventoryArray[ sInventorySlot ].ubQtyOnHand, pInventoryArray[ sInventorySlot ].ubQtyOnOrder ));
 
+	if (fUsed && brUsedStock.maxItems >= 0 && !is_networked)
+	{
+		pInventoryArray[sInventorySlot].ubQtyOnOrder = 0;
+		return;
+	}
+
 	pInventoryArray[ sInventorySlot ].ubQtyOnHand += pInventoryArray[ sInventorySlot ].ubQtyOnOrder;
 	pInventoryArray[ sInventorySlot ].ubItemQuality = ubItemQuality;
+	if (fUsed)
+		pInventoryArray[ sInventorySlot ].ubSellerPercent = RollBRUsedSellerPercent();
 
 #ifdef BR_INVENTORY_TURNOVER_DEBUG
 	if ( usItemIndex == ROCKET_LAUNCHER && !fUsed )

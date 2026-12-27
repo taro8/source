@@ -12,7 +12,7 @@ typedef struct
 	UINT8		ubItemQuality;							// the % damaged listed from 0 to 100
 	BOOLEAN fPreviouslyEligible;				// whether or not dealer has been eligible to sell this item in days prior to today
 
-	UINT8		filler;
+	UINT8		ubSellerPercent; // Former filler. Used listings only, zero means legacy pricing.
 
 } STORE_INVENTORY;
 

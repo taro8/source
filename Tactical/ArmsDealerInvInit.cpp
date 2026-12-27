@@ -9,6 +9,7 @@
 	#include "LaptopSave.h"
 	#include "BobbyR.h"
 	#include "random.h"
+	#include "BRUsedStock.h"
 	#include "connect.h"
 	#include "Rebel Command.h"
 
@@ -925,11 +926,12 @@ DEALER_POSSIBLE_INV *GetPointerToDealersPossibleInventory( UINT16 ubArmsDealerID
 }
 
 //Madd: added boolean fUsed
-static UINT8 GetCurrentSuitabilityForItem( INT8 bArmsDealer, UINT16 usItemIndex, BOOLEAN fUsed )
+static UINT8 GetCurrentSuitabilityForItem( INT8 bArmsDealer, UINT16 usItemIndex, BOOLEAN fUsed, UINT8& levelsAhead )
 {
 	unsigned ubItemCoolness;
 	unsigned ubMinCoolness, ubMaxCoolness;
 
+	levelsAhead = 0;
 	const int bobbyRaysID = -1;
 	
 	// item suitability varies with the player's maximum progress through the game.  The farther he gets, the better items
@@ -1051,6 +1053,11 @@ static UINT8 GetCurrentSuitabilityForItem( INT8 bArmsDealer, UINT16 usItemIndex,
 	// if item is too cool for current level of progress
 	if (ubItemCoolness > ubMaxCoolness)
 	{
+		// Only the progression gate may admit rare used stock. Preserve earlier exclusions.
+		if (bArmsDealer == bobbyRaysID && fUsed && ubItemCoolness <= 10 &&
+			(brUsedStock.maxItems >= 0 || (gGameExternalOptions.ubBRUsedRareChance &&
+			 ubItemCoolness - ubMaxCoolness <= gGameExternalOptions.ubBRUsedExtraLevels)))
+			levelsAhead = (UINT8)(ubItemCoolness - ubMaxCoolness);
 		return(ITEM_SUITABILITY_NONE);
 	}
 
@@ -1068,6 +1075,50 @@ static UINT8 GetCurrentSuitabilityForItem( INT8 bArmsDealer, UINT16 usItemIndex,
 
 	// item is way uncool for player's current progress, but it's still possible for it to make an appearance
 	return(ITEM_SUITABILITY_LOW);
+}
+
+BRUsedStockSettings brUsedStock;
+
+int BRUsedLevelsAhead(UINT16 item)
+{
+	UINT8 gap;
+	GetCurrentSuitabilityForItem(-1, item, TRUE, gap);
+	return gap;
+}
+
+UINT8 RollBRUsedCondition()
+{
+	const auto& options = gGameExternalOptions;
+	const int low = options.ubBRUsedMinCondition;
+	const int high = options.ubBRUsedMaxCondition;
+	return (UINT8)(low + Random(high > low ? high - low + 1 : 1));
+}
+
+UINT8 RollBRUsedSellerPercent()
+{
+	const auto& options = gGameExternalOptions;
+	const int low = options.ubBRUsedSellerMin;
+	const int high = options.ubBRUsedSellerMax;
+	return high > low ? (UINT8)(low + Random(high - low + 1)) : (UINT8)low;
+}
+
+UINT16 BRUsedPrice(UINT16 item, UINT8 condition, UINT8 sellerPercent)
+{
+	const auto& options = gGameExternalOptions;
+	UINT8 levelsAhead = 0;
+	if ((brUsedStock.maxItems >= 0 || options.ubBRUsedRareChance) && options.ubBRUsedPremium)
+		GetCurrentSuitabilityForItem(-1, item, TRUE, levelsAhead);
+
+	const int floorPercent = options.ubBRUsedPriceFloor;
+	const int rate = 100 * (floorPercent + levelsAhead * options.ubBRUsedPremium)
+		+ (100 - floorPercent) * condition;
+	// Round once after all discounts. Old saves have a zero in the former filler byte.
+	const UINT32 percent = sellerPercent ? sellerPercent : 100;
+	const UINT64 scaled = (UINT64)Item[item].usPrice * rate * percent;
+	const UINT32 price = (UINT32)((scaled + 500000) / 1000000);
+	if (!price && sellerPercent && sellerPercent < 100 && Item[item].usPrice)
+		return 1;
+	return (UINT16)(price > 65535 ? 65535 : price);
 }
 
 UINT8 ChanceOfItemTransaction( INT8 bArmsDealer, UINT16 usItemIndex, BOOLEAN fDealerIsSelling, BOOLEAN fUsed )
@@ -1088,7 +1139,12 @@ UINT8 ChanceOfItemTransaction( INT8 bArmsDealer, UINT16 usItemIndex, BOOLEAN fDe
 
 	ubItemCoolness = Item[ usItemIndex ].ubCoolness;
 
-	switch (GetCurrentSuitabilityForItem( bArmsDealer, usItemIndex, fUsed ) )
+	UINT8 levelsAhead;
+	const UINT8 suitability = GetCurrentSuitabilityForItem(bArmsDealer, usItemIndex, fUsed, levelsAhead);
+	if (levelsAhead && !fDealerIsSelling)
+		return brUsedStock.maxItems >= 0 ? 0 : gGameExternalOptions.ubBRUsedRareChance;
+
+	switch (suitability)
 	{
 		case ITEM_SUITABILITY_NONE:
 			if (fDealerIsSelling)

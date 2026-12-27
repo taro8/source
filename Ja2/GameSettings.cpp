@@ -12,6 +12,7 @@
 	#include "HelpScreen.h"
 	#include "INIReader.h"
 	#include "random.h"
+	#include "BRUsedStock.h"
 	#include "SaveLoadGame.h"
 	#include "sgp.h"
 	#include "screenids.h"
@@ -2243,6 +2244,31 @@ void LoadGameExternalOptions()
 	gGameExternalOptions.fBobbyRayTooltipsShowAttachments	= iniReader.ReadBoolean("Bobby Ray Settings","BOBBY_RAY_TOOLTIPS_SHOW_POSSIBLE_ATTACHMENTS", FALSE);
 	//JMich - Maximum Purchase Amount for Bobby Ray
 	gGameExternalOptions.ubBobbyRayMaxPurchaseAmount		= iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_MAX_PURCHASE_AMOUNT", 10, 10, 100);
+	gGameExternalOptions.ubBRUsedMinCondition = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MIN_CONDITION", 20, 1, 99);
+	gGameExternalOptions.ubBRUsedMaxCondition = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MAX_CONDITION", 79, 1, 99);
+	gGameExternalOptions.ubBRUsedPriceFloor = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_PRICE_FLOOR", 50, 0, 100);
+	gGameExternalOptions.ubBRUsedRareChance = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_RARE_CHANCE", 0, 0, 100);
+	gGameExternalOptions.ubBRUsedExtraLevels = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_EXTRA_LEVELS", 2, 0, 9);
+	brUsedStock.days = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_REFRESH_DAYS", 1, 1, 365);
+	brUsedStock.swaps = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_REFRESH_ITEMS", 0, 0, MAXITEMS);
+	brUsedStock.minItems = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MIN_RARE_ITEMS", 0, 0, MAXITEMS);
+	brUsedStock.maxItems = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MAX_RARE_ITEMS", -1, -1, MAXITEMS);
+	brUsedStock.minLevels = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MIN_EXTRA_LEVELS", 1, 1, 9);
+	brUsedStock.maxLevels = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MAX_EXTRA_LEVELS", 2, 1, 9);
+	brUsedStock.minTotal = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MIN_TOTAL_ITEMS", 0, 0, MAXITEMS);
+	brUsedStock.maxTotal = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_MAX_TOTAL_ITEMS", -1, -1, MAXITEMS);
+	if (brUsedStock.maxTotal >= 0)
+	{
+		brUsedStock.minTotal = min(brUsedStock.minTotal, brUsedStock.maxTotal);
+		brUsedStock.maxItems = max(0, min(brUsedStock.maxItems, brUsedStock.maxTotal));
+	}
+	if (brUsedStock.maxItems >= 0 && brUsedStock.minItems > brUsedStock.maxItems)
+		brUsedStock.minItems = brUsedStock.maxItems;
+	if (brUsedStock.minLevels > brUsedStock.maxLevels)
+		brUsedStock.minLevels = brUsedStock.maxLevels;
+	gGameExternalOptions.ubBRUsedPremium = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_PREMIUM_PER_LEVEL", 20, 0, 100);
+	gGameExternalOptions.ubBRUsedSellerMin = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_SELLER_MIN_PERCENT", 100, 1, 255);
+	gGameExternalOptions.ubBRUsedSellerMax = iniReader.ReadInteger("Bobby Ray Settings", "BOBBY_RAY_USED_SELLER_MAX_PERCENT", 100, 1, 255);
 	// WDS - Option to turn off stealing
 	gGameExternalOptions.fStealingDisabled					= iniReader.ReadBoolean("Bobby Ray Settings","STEALING_FROM_SHIPMENTS_DISABLED",FALSE);
 	// WANNE - Chance of shipment lost

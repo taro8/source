@@ -805,7 +805,8 @@ void SetupStoreInventory( STORE_INVENTORY *pInventoryArray, BOOLEAN fUsed )
 			{
 				// then there should only be 1 of them, and it's damaged
 				pInventoryArray[i].ubQtyOnHand = 1;
-				pInventoryArray[i].ubItemQuality = 20 + (UINT8) Random( 60 );
+				pInventoryArray[i].ubItemQuality = RollBRUsedCondition();
+				pInventoryArray[i].ubSellerPercent = RollBRUsedSellerPercent();
 			}
 			else	// new
 			{

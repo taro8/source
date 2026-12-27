@@ -1232,6 +1232,14 @@ typedef struct
 
 	//JMich Externalized gGameExternalOptions.ubBobbyRayMaxPurchaseAmount for BobbyRay
 	UINT8 ubBobbyRayMaxPurchaseAmount;
+	UINT8 ubBRUsedMinCondition;
+	UINT8 ubBRUsedMaxCondition;
+	UINT8 ubBRUsedPriceFloor;
+	UINT8 ubBRUsedRareChance;
+	UINT8 ubBRUsedExtraLevels;
+	UINT8 ubBRUsedPremium;
+	UINT8 ubBRUsedSellerMin;
+	UINT8 ubBRUsedSellerMax;
 
 	// CHRISL: Converts the AutoFireToHitBonus value to a percentage for CTH calculations
 	UINT8 ubFlatAFTHBtoPrecentMultiplier;

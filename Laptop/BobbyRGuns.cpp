@@ -1,6 +1,7 @@
 	#include "laptop.h"
 	#include "BobbyRGuns.h"
 	#include "BobbyR.h"
+	#include "ArmsDealerInvInit.h"
 	#include "Utilities.h"
 	#include "WCheck.h"
 	#include "WordWrap.h"
@@ -3410,8 +3411,10 @@ UINT16 CalcBobbyRayCost( UINT16 usIndex, UINT16 usBobbyIndex, BOOLEAN fUsed)
 {
 	DOUBLE value;
 	if( fUsed )
-		value = Item[ LaptopSaveInfo.BobbyRayUsedInventory[ usBobbyIndex ].usItemIndex ].usPrice *
-								( .5 + .5 * ( LaptopSaveInfo.BobbyRayUsedInventory[ usBobbyIndex ].ubItemQuality ) / 100 ) + .5;
+	{
+		const auto& stock = LaptopSaveInfo.BobbyRayUsedInventory[usBobbyIndex];
+		return BRUsedPrice(stock.usItemIndex, stock.ubItemQuality, stock.ubSellerPercent);
+	}
 	else
 		value = Item[ LaptopSaveInfo.BobbyRayInventory[ usBobbyIndex ].usItemIndex ].usPrice;
 
